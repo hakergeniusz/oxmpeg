@@ -228,7 +228,7 @@ pub fn codebook_trellis_rate(
 ///
 /// `pns` mirrors `s->options.pns`: it gates the noise-band bit estimate and
 /// the band-zeroing pass, which rely on `can_pns` from
-/// [`crate::pns::mark_pns`].
+/// `crate::pns::mark_pns`.
 #[allow(clippy::too_many_arguments)]
 pub fn search_for_quantizers_twoloop(
     sce: &mut SingleChannelElement,

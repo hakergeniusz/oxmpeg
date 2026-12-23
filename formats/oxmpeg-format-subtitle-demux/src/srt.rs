@@ -489,4 +489,67 @@ mod tests {
         };
         assert_eq!(factory.probe(&extension_only), 1);
     }
+
+    fn srt_document(payload: &[u8]) -> Vec<u8> {
+        let mut doc = b"1\n00:00:01,000 --> 00:00:02,000\n".to_vec();
+        doc.extend_from_slice(payload);
+        doc.push(b'\n');
+        doc
+    }
+
+    fn first_cue(data: &[u8]) -> Vec<u8> {
+        let (_, packets) = demux(data);
+        assert_eq!(packets.len(), 1);
+        packets[0].data.data().to_vec()
+    }
+
+    fn utf16_document(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut out = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            let bytes = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn cue_text_is_decoded_from_supported_charsets() {
+        let cue = "Zażółć gęślą jaźń";
+        let expected = cue.as_bytes();
+
+        // Plain UTF-8.
+        assert_eq!(first_cue(&srt_document(cue.as_bytes())), expected);
+
+        // UTF-8 with BOM.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(&srt_document(cue.as_bytes()));
+        assert_eq!(first_cue(&utf8_bom), expected);
+
+        // UTF-16 LE and BE, BOM included: both are converted to UTF-8.
+        let document = String::from_utf8(srt_document(cue.as_bytes())).unwrap();
+        assert_eq!(first_cue(&utf16_document(&document, false)), expected);
+        assert_eq!(first_cue(&utf16_document(&document, true)), expected);
+
+        // Latin-1: "Café déjà vu" (é = 0xE9, à = 0xE0).
+        assert_eq!(
+            first_cue(&srt_document(b"Caf\xE9 d\xE9j\xE0 vu")),
+            "Café déjà vu".as_bytes()
+        );
+
+        // CP1250 (Windows-1250): the Polish cue again, one byte per character.
+        assert_eq!(
+            first_cue(&srt_document(
+                b"Za\xBF\xF3\xB3\xE6 g\xEA\x9Cl\xB9 ja\x9F\xF1"
+            )),
+            expected
+        );
+    }
 }

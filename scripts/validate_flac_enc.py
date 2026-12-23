@@ -23,6 +23,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 def run(cmd):
@@ -105,7 +106,7 @@ def main():
         print(__doc__)
         return 2
     binary = os.path.abspath(sys.argv[1])
-    work = sys.argv[2] if len(sys.argv) > 2 else "/var/cache/zstd5/flac-enc/validate"
+    work = sys.argv[2] if len(sys.argv) > 2 else os.path.join(tempfile.gettempdir(), "oxmpeg-flac-validate")
     os.makedirs(work, exist_ok=True)
     failures = []
     print(f"{'case':38s} {'ours':>8s} {'ref5':>8s} {'ratio':>7s}  result")

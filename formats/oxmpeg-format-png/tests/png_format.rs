@@ -11,7 +11,7 @@ use oxmpeg_codec::decoder::{CodecParameters, DecoderBuilder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::context::InputContext;
@@ -297,4 +297,95 @@ fn apng_decode_matches_ffmpeg() {
         }
     }
     assert_eq!(got.as_slice(), APNG_MIXED3_FFMPEG_RGBA);
+}
+
+// ---------------------------------------------------------------------------
+// EXIF / text metadata
+// ---------------------------------------------------------------------------
+
+/// Minimal TIFF: little-endian header and an empty IFD0. The eXIf payload
+/// is the Exif profile itself (no "Exif\0\0" prefix).
+fn exif_payload() -> Vec<u8> {
+    vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn insert_after_ihdr(png: &[u8], kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    // 8-byte signature + 25-byte IHDR chunk.
+    let mut out = png[..33].to_vec();
+    chunk(&mut out, kind, data);
+    out.extend_from_slice(&png[33..]);
+    out
+}
+
+fn insert_before_idat(png: &[u8], kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let at = png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+    let mut out = png[..at].to_vec();
+    chunk(&mut out, kind, data);
+    out.extend_from_slice(&png[at..]);
+    out
+}
+
+fn mux_one_png(path: &str, packet: &Packet) {
+    let factory = find_muxer_by_name("png").unwrap();
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path).unwrap()));
+    let mut muxer = factory.create().unwrap();
+    let params = CodecParameters::new(CodecId::Png, MediaType::Video);
+    muxer
+        .write_header(&mut io, &[Stream::new(0, params)])
+        .unwrap();
+    muxer.write_packet(&mut io, packet).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+}
+
+#[test]
+fn exif_and_text_survive_demux_and_mux() {
+    let exif = exif_payload();
+    let with_meta = insert_before_idat(
+        &insert_after_ihdr(FIXTURE_3X2_RGB8, b"eXIf", &exif),
+        b"tEXt",
+        b"Comment\0from tEXt",
+    );
+    let path = temp_png("exif-input.png");
+    std::fs::write(&path, &with_meta).unwrap();
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+
+    // tEXt lands in header metadata; the raw eXIf bytes ride on the packet
+    // as Exif side data (the workspace's raw-bytes metadata channel).
+    assert_eq!(input.metadata.get("Comment"), Some("from tEXt"));
+    let pkt = input.read_packet().unwrap();
+    let sd = pkt
+        .side_data
+        .iter()
+        .find(|sd| sd.data_type == PacketSideDataType::Exif)
+        .expect("Exif side data on the packet");
+    assert_eq!(sd.data, exif);
+
+    // Muxing the demuxed packet keeps the file byte-identical: the eXIf
+    // chunk (and its payload) is already in the packet bytes.
+    let out_path = temp_png("exif-output.png");
+    mux_one_png(out_path.to_str().unwrap(), &pkt);
+    let written = std::fs::read(&out_path).unwrap();
+    assert_eq!(written, with_meta);
+    let exif_chunk = &written[33..33 + 12 + exif.len()];
+    assert_eq!(&exif_chunk[4..8], b"eXIf");
+    assert_eq!(&exif_chunk[8..8 + exif.len()], exif.as_slice());
+}
+
+#[test]
+fn muxer_writes_exif_side_data_when_chunk_missing() {
+    let exif = exif_payload();
+    let mut pkt = Packet::from_slice(FIXTURE_3X2_RGB8);
+    pkt.side_data.push(PacketSideData {
+        data_type: PacketSideDataType::Exif,
+        data: exif.clone(),
+    });
+    let out_path = temp_png("exif-injected.png");
+    mux_one_png(out_path.to_str().unwrap(), &pkt);
+    let written = std::fs::read(&out_path).unwrap();
+
+    // eXIf was spliced right after IHDR, payload verbatim, rest untouched.
+    assert_eq!(&written[..33], &FIXTURE_3X2_RGB8[..33]);
+    assert_eq!(&written[37..41], b"eXIf");
+    assert_eq!(&written[41..41 + exif.len()], exif.as_slice());
+    assert_eq!(&written[33 + 12 + exif.len()..], &FIXTURE_3X2_RGB8[33..]);
 }

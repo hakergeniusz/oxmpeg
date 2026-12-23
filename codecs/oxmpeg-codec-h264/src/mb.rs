@@ -634,9 +634,13 @@ pub struct FrameDecodeContext {
     pub cur_ref_enc_field_l0: [Vec<i32>; 2],
     pub cur_ref_enc_field_l1: [Vec<i32>; 2],
     /// Pre-computed implicit weights for weighted_bipred_idc=2.
-    /// `implicit_weight[ref0][ref1]` = w0 weight for biweight formula.
-    /// w1 = 64 - w0, log2_denom = 5, offset = 0.
-    pub implicit_weight: Vec<Vec<i32>>,
+    /// `implicit_weight[ref0][ref1][field]` = w0 weight for the biweight
+    /// formula (w1 = 64 - w0, log2_denom = 5, offset = 0), mirroring FFmpeg's
+    /// `H264SliceContext.pwt.implicit_weight[48][48][2]`. For MBAFF pictures
+    /// refs 16 + 2*i + p are the p-th field of reference i, and `field` is the
+    /// current MB parity (`mb_y & 1`); field-coded MBs address the table with
+    /// `(16 + raw) ^ (mb_y & 1)` (h264_mb_template.c:83-90, h264_mb.c:425).
+    pub implicit_weight: Vec<Vec<[i32; 2]>>,
     /// Previous macroblock's qscale_diff (used by CABAC to select mb_qp_delta context).
     pub last_qscale_diff: i32,
     /// Per-slice deblocking filter parameters.
@@ -843,45 +847,97 @@ impl FrameDecodeContext {
 
     /// Compute implicit weights for weighted_bipred_idc=2.
     ///
+    /// Mirrors FFmpeg's `implicit_weight_table()` (h264_slice.c:695-760).
     /// For each (ref0, ref1) pair, computes w0 from POC distances:
     ///   td = clip(-128, 127, POC[ref1] - POC[ref0])
     ///   tb = clip(-128, 127, POC[current] - POC[ref0])
     ///   dist_scale_factor = (tb * ((16384 + abs(td)/2) / td) + 32) >> 8
     ///   w0 = 64 - dist_scale_factor  (if in range [-64, 128])
     ///
-    /// Reference: FFmpeg h264_slice.c:688-747 implicit_weight_table()
-    pub fn compute_implicit_weights(&mut self) {
+    /// `ref0_field_poc`/`ref1_field_poc` are the parent pictures' field POCs for
+    /// each reference list entry; they are only used for MBAFF, where the table
+    /// gets per-field entries indexed `16 + 2*i + p` (FFmpeg's
+    /// `h264_fill_mbaff_ref_list` field views) computed from the current
+    /// field's POC.
+    pub fn compute_implicit_weights(
+        &mut self,
+        ref0_field_poc: &[[i32; 2]],
+        ref1_field_poc: &[[i32; 2]],
+    ) {
         let cur_poc = self.cur_poc;
         let ref_count0 = self.cur_l0_ref_poc.len();
         let ref_count1 = self.cur_l1_ref_poc.len();
+        // FFmpeg FRAME_MBAFF(h): frame picture with MB-adaptive frame/field
+        // coding. Only then are the per-field tables built.
+        let frame_mbaff = self.is_mbaff;
 
-        // Early exit: single ref on each list with symmetric POC → no weighting
-        if ref_count0 == 1
+        // Early exit: single ref on each list with symmetric POC → no
+        // weighting. FFmpeg skips this shortcut for MBAFF: the frame POCs can
+        // be symmetric while the field POCs (and thus the field weights) are
+        // not.
+        if !frame_mbaff
+            && ref_count0 == 1
             && ref_count1 == 1
             && self.cur_l0_ref_poc[0] as i64 + self.cur_l1_ref_poc[0] as i64 == 2 * cur_poc as i64
         {
-            self.implicit_weight = vec![vec![32; ref_count1]; ref_count0];
+            self.implicit_weight = vec![vec![[32, 32]; ref_count1]; ref_count0];
             return;
         }
 
-        let mut weights = vec![vec![32i32; ref_count1]; ref_count0];
+        // FFmpeg sizes the table [48][48][2]. Entries not covered by a table
+        // init keep the neutral weight 32; a valid ref index never addresses
+        // them.
+        let (n0, n1) = if frame_mbaff {
+            (16 + 2 * ref_count0, 16 + 2 * ref_count1)
+        } else {
+            (ref_count0, ref_count1)
+        };
+        let mut weights = vec![vec![[32i32; 2]; n1]; n0];
+
+        let weight = |cur: i32, poc0: i32, poc1: i32| -> i32 {
+            let td = (poc1 - poc0).clamp(-128, 127);
+            if td == 0 {
+                return 32;
+            }
+            let tb = (cur - poc0).clamp(-128, 127);
+            let tx = (16384 + (td.abs() >> 1)) / td;
+            let dist_scale_factor = (tb * tx + 32) >> 8;
+            if (-64..=128).contains(&dist_scale_factor) {
+                64 - dist_scale_factor
+            } else {
+                32
+            }
+        };
+
+        // Frame table (FFmpeg field == -1): frame POCs, current picture POC.
         for (r0, &poc0) in self.cur_l0_ref_poc.iter().enumerate() {
             for (r1, &poc1) in self.cur_l1_ref_poc.iter().enumerate() {
-                let td = (poc1 - poc0).clamp(-128, 127);
-                if td != 0 {
-                    let tb = (cur_poc - poc0).clamp(-128, 127);
-                    let tx = (16384 + (td.abs() >> 1)) / td;
-                    let dist_scale_factor = (tb * tx + 32) >> 8;
-                    if (-64..=128).contains(&dist_scale_factor) {
-                        weights[r0][r1] = 64 - dist_scale_factor;
+                let w = weight(cur_poc, poc0, poc1);
+                weights[r0][r1] = [w, w];
+            }
+        }
+
+        // Per-field tables (FFmpeg field == 0/1): field POCs of each
+        // reference, current field POC.
+        if frame_mbaff {
+            for field in 0..2usize {
+                let cur_field_poc = self.dct.cur_field_poc[field];
+                for r0 in 0..2 * ref_count0 {
+                    let poc0 = ref0_field_poc.get(r0 >> 1).map_or(0, |p| p[r0 & 1]);
+                    for r1 in 0..2 * ref_count1 {
+                        let poc1 = ref1_field_poc.get(r1 >> 1).map_or(0, |p| p[r1 & 1]);
+                        weights[16 + r0][16 + r1][field] = weight(cur_field_poc, poc0, poc1);
                     }
                 }
             }
         }
+
         trace!(
             cur_poc,
             l0 = ?self.cur_l0_ref_poc,
             l1 = ?self.cur_l1_ref_poc,
+            field_poc0 = ?ref0_field_poc,
+            field_poc1 = ?ref1_field_poc,
             weights = ?weights,
             "implicit weight table"
         );
@@ -2663,6 +2719,22 @@ fn field_view_parity(ctx: &FrameDecodeContext, ref_pic: &RefPic, mb_y: u32, raw_
         return 1 + ((raw_parity ^ (mb_y as u8)) & 1);
     }
     ref_pic.parity
+}
+
+/// Index into `FrameDecodeContext::implicit_weight` for one reference entry.
+///
+/// FFmpeg remaps references of field-coded MBAFF MBs to the field view
+/// `(16 + ref) ^ (mb_y & 1)` (h264_mb_template.c:83-90) before looking up the
+/// implicit weight; other MBs keep the list index. `raw` is the own-domain
+/// (`ref_cache`) reference index, which equals the frame index outside field
+/// MBs.
+#[inline]
+pub(crate) fn implicit_weight_ref_index(ctx: &FrameDecodeContext, raw: u8, mb_y: u32) -> usize {
+    if ctx.mb_field && ctx.is_mbaff {
+        16 + ((raw as usize) ^ (mb_y as usize & 1))
+    } else {
+        raw as usize
+    }
 }
 
 /// Raw FFmpeg `ref_cache` index for 4x4 block `i4` of a direct prediction.
@@ -4494,6 +4566,24 @@ fn apply_mc_bi_partition(
     let luma_offset = luma_mb_off + px_offset_y as usize * luma_dst_stride + px_offset_x as usize;
     let l0_idx = ref_idx_l0.max(0) as usize;
     let l1_idx = ref_idx_l1.max(0) as usize;
+    // Implicit weights live in FFmpeg's field-view domain: field-coded MBAFF
+    // MBs remap refs as `(16 + ref) ^ (mb_y & 1)` and select the per-field
+    // table with `mb_y & 1` (h264_mb_template.c:83-90, h264_mb.c:425).
+    let implicit_field = if ctx.mb_field && ctx.is_mbaff {
+        (mb_y as usize) & 1
+    } else {
+        0
+    };
+    let implicit_w0 = if slice_hdr.weighted_bipred_idc == 2 {
+        let iw0 = implicit_weight_ref_index(ctx, raw_l0, mb_y);
+        let iw1 = implicit_weight_ref_index(ctx, raw_l1, mb_y);
+        ctx.implicit_weight
+            .get(iw0)
+            .and_then(|row| row.get(iw1))
+            .map(|w| w[implicit_field])
+    } else {
+        None
+    };
 
     let plane_count = if ctx.pic.chroma_format_idc == 3 { 3 } else { 1 };
     for p in 0..plane_count {
@@ -4516,11 +4606,7 @@ fn apply_mc_bi_partition(
         );
 
         let dst = plane8_mut(&mut ctx.pic, p);
-        if slice_hdr.weighted_bipred_idc == 2
-            && l0_idx < ctx.implicit_weight.len()
-            && l1_idx < ctx.implicit_weight.get(l0_idx).map_or(0, |v| v.len())
-        {
-            let w0 = ctx.implicit_weight[l0_idx][l1_idx];
+        if let Some(w0) = implicit_w0 {
             let w1 = 64 - w0;
             biweight_pixels(
                 &mut dst[luma_offset..],
@@ -4644,9 +4730,7 @@ fn apply_mc_bi_partition(
     };
 
     // Check if weighted bi-prediction is needed (requires temp buffers)
-    let use_implicit_weight = slice_hdr.weighted_bipred_idc == 2
-        && l0_idx < ctx.implicit_weight.len()
-        && l1_idx < ctx.implicit_weight.get(l0_idx).map_or(0, |v| v.len());
+    let use_implicit_weight = implicit_w0.is_some();
     let use_explicit_weight = slice_hdr.use_weight_chroma
         && l0_idx < slice_hdr.chroma_weight_l0.len()
         && l1_idx < slice_hdr.chroma_weight_l1.len();
@@ -4687,8 +4771,7 @@ fn apply_mc_bi_partition(
             chroma_pic_h,
         );
 
-        if use_implicit_weight {
-            let w0 = ctx.implicit_weight[l0_idx][l1_idx];
+        if let Some(w0) = implicit_w0 {
             let w1 = 64 - w0;
             biweight_pixels(
                 &mut ctx.pic.u[chroma_off..],

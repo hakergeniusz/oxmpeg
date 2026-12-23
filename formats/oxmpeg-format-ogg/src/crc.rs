@@ -49,9 +49,55 @@ pub fn page_crc(page: &[u8]) -> u32 {
     crc_update(0, page)
 }
 
+/// Bit-by-bit reference implementation of the Ogg page CRC as specified:
+/// polynomial 0x04C11DB7, initial value 0, no final XOR, MSB-first over the
+/// bytes.
+///
+/// Ogg stores this value little-endian in the page header. FFmpeg's
+/// `av_crc(AV_CRC_32_IEEE, ...)` returns the byte-swapped value and writes it
+/// big-endian, so both describe the same four on-disk bytes:
+/// `page_crc(data) == ogg_crc_reference(data).swap_bytes()`.
+///
+/// Test-only: it exists to check the table-driven implementation and the
+/// muxer output against an algorithm written directly from the definition.
+#[cfg(test)]
+pub(crate) fn ogg_crc_reference(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_implementation_matches_bitwise_reference() {
+        let long = [0x5au8; 1000];
+        let cases: [&[u8]; 5] = [
+            b"",
+            b"OggS",
+            b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00",
+            &long,
+            b"The quick brown fox jumps over the lazy dog",
+        ];
+        for case in cases {
+            assert_eq!(
+                page_crc(case),
+                ogg_crc_reference(case).swap_bytes(),
+                "table and bitwise CRC disagree for {case:?}"
+            );
+        }
+    }
 
     #[test]
     fn known_ogg_crc_values() {

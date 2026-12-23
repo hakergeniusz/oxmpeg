@@ -1,0 +1,4 @@
+{1}{1}25.000
+{25}{50}Hello|World
+{75}{100}{y:i}Italic line
+{125}{150}{c:$0000ff}Blue|text

@@ -451,6 +451,36 @@ fn intra_stream_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
 }
 
+/// Slice segmentation (`slices` option) must keep cross-decoder identity:
+/// for every setting Oxmpeg and FFmpeg reconstruct the same pictures, in
+/// display order, for intra-only and IBBP streams (equal frames imply equal
+/// framecrc).
+#[test]
+fn multi_slice_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 4);
+    for (slices, bframes) in [("1", "0"), ("2", "0"), ("4", "0"), ("2", "2")] {
+        let mut b = builder(64, 48);
+        b.options.set("slices", slices);
+        b.options.set("bframes", bframes);
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let stream: Vec<u8> = packets.concat();
+        let decoded = decode_packets(&packets);
+        assert_eq!(decoded.len(), frames.len());
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("slices-{slices}-b{bframes}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(
+                oxmpeg, ffmpeg,
+                "slices={slices} bframes={bframes}: Oxmpeg and FFmpeg decodes differ"
+            );
+        }
+    }
+}
+
 /// A rate-control target is a quota only while the controller can still spend
 /// bits: at the QP floor the encoder is at its maximum quality and the target
 /// becomes a ceiling. Overshooting the target is always a failure.
@@ -506,6 +536,29 @@ fn p_slice_multi_frame_roundtrips() {
         let psnr = luma_psnr(&frames[i], frame);
         eprintln!("frame {i}: luma PSNR {psnr:.2} dB");
         assert!(psnr > 25.0, "frame {i}: PSNR {psnr:.2} dB");
+    }
+}
+
+/// The full sub-pel search produces a stream both decoders reconstruct
+/// identically (the option is opt-in, so no quality assertion here).
+#[test]
+fn full_subpel_search_cross_decoder() {
+    let frames = moving_clip(64, 48, 4);
+    let mut b = builder(64, 48);
+    b.options.set("me_subpel", "full");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "subpel-full") {
+        assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
     }
 }
 

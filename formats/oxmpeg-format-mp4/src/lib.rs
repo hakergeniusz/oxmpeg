@@ -3,6 +3,7 @@ mod atoms;
 mod boxes;
 pub mod demuxer;
 mod hvcc;
+mod metadata;
 pub mod muxer;
 
 use oxmpeg_core::codec_id::CodecId;

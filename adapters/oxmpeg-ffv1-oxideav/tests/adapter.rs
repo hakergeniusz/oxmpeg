@@ -155,3 +155,44 @@ fn lossless_round_trip_10bit() {
         v.planes[0].linesize
     );
 }
+
+/// Generic codec options (`threads`, `q:v`, ...) belong to other codecs and
+/// must not reach oxideav-ffv1's strict option parser (`unknown option`),
+/// while FFV1's own options still configure the stream.
+#[test]
+fn unrelated_codec_options_are_ignored() {
+    let mut b = EncoderBuilder::new(CodecId::Ffv1, MediaType::Video);
+    b.width = 64;
+    b.height = 48;
+    b.pixel_format = PixelFormat::Yuv420p;
+    b.time_base = Rational::new(1, 25);
+    b.options.set("threads", "4");
+    b.options.set("q:v", "2");
+    b.options.set("version", "3");
+    let mut enc = find_encoder(CodecId::Ffv1)
+        .unwrap()
+        .create(b)
+        .expect("encoder opens despite unrelated options");
+    assert!(
+        enc.extradata().is_some_and(|e| !e.is_empty()),
+        "the FFV1 option (version=3) still reaches the codec"
+    );
+
+    let frame = make_frame(64, 48, 0);
+    enc.send_frame(Some(&frame)).expect("send_frame");
+    enc.send_frame(None).expect("flush");
+    let pkt = enc.receive_packet().expect("one packet");
+
+    let mut params = DecoderParams::new(CodecId::Ffv1, MediaType::Video);
+    params.width = 64;
+    params.height = 48;
+    params.pixel_format = PixelFormat::Yuv420p;
+    params.extradata = enc.extradata().unwrap();
+    let mut dec = find_decoder(CodecId::Ffv1)
+        .unwrap()
+        .create(params)
+        .expect("decoder opens");
+    dec.send_packet(Some(&pkt)).expect("send_packet");
+    dec.send_packet(None).expect("drain decoder");
+    dec.receive_frame().expect("frame decodes back");
+}

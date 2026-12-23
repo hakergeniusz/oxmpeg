@@ -17,6 +17,8 @@ use crate::demuxer::OggDemuxerFactory;
 struct MemIo {
     data: Vec<u8>,
     pos: usize,
+    /// `false` models a pipe: no seeking, like a non-seekable AVIOContext.
+    seekable: bool,
 }
 
 impl IoContext for MemIo {
@@ -31,6 +33,9 @@ impl IoContext for MemIo {
         Ok(buf.len())
     }
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        if !self.seekable {
+            return Err(Error::InvalidArgument);
+        }
         self.pos = match pos {
             SeekFrom::Start(p) => p as usize,
             SeekFrom::Current(p) => (self.pos as i64 + p).max(0) as usize,
@@ -45,7 +50,7 @@ impl IoContext for MemIo {
         Ok(self.data.len() as u64)
     }
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 }
 
@@ -109,7 +114,20 @@ fn flac_streaminfo() -> Vec<u8> {
 }
 
 fn buffered_io(data: Vec<u8>) -> BufferedIo {
-    BufferedIo::new(Box::new(MemIo { data, pos: 0 }))
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: true,
+    }))
+}
+
+/// Like [`buffered_io`], but the source refuses to seek, like a pipe.
+fn pipe_io(data: Vec<u8>) -> BufferedIo {
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: false,
+    }))
 }
 
 fn vorbis_id_header() -> Vec<u8> {
@@ -360,6 +378,47 @@ fn invalid_crc_page_is_rejected() {
     assert!(demuxer.read_header(&mut io).is_err());
 }
 
+#[test]
+fn corrupted_payload_byte_is_rejected() {
+    // Keep the stored CRC field intact and corrupt the body instead: the
+    // recomputed CRC must disagree with the stored one.
+    let mut page = make_page(0, 2, 0, 1, 0, &flac_streaminfo());
+    let body = 27 + 1; // header + one lacing value
+    page[body] ^= 0xff;
+    let mut io = buffered_io(page);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    assert!(demuxer.read_header(&mut io).is_err());
+}
+
+#[test]
+fn large_corrupted_page_in_a_pipe_is_skipped() {
+    // The page is larger than BufferedIo's 32 KiB read buffer, so a
+    // non-seekable source cannot rewind to it unless the page tail is pushed
+    // back into the buffer (FFmpeg's ffio_ensure_seekback + avio_seek).
+    let serial = 0x99;
+    let mut data = Vec::new();
+    let mut bad = make_page(0, 2, 0, serial, 0, &vec![0x55u8; 40_000]);
+    bad[22] ^= 0xff; // corrupt the stored CRC
+    data.extend(bad);
+    // The valid stream that follows must still be demuxed.
+    data.extend(make_page(0, 2, 0, serial, 0, &flac_streaminfo()));
+    data.extend(make_page(0, 0, 0, serial, 1, b"\x04comment"));
+    data.extend(make_page(
+        0,
+        4,
+        256,
+        serial,
+        2,
+        &[0xff, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+
+    let mut io = pipe_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Flac);
+}
+
 // ---------------------------------------------------------------------------
 // Chained streams (concatenated Ogg files: a new serial and BOS after EOS)
 // ---------------------------------------------------------------------------
@@ -565,4 +624,69 @@ fn chained_theora_link_keeps_the_timeline_monotonic() {
         pts[2] + 1,
         "second link does not continue the first: {pts:?}"
     );
+}
+
+/// A Speex identification header (Ogg mapping, 80 bytes).
+fn speex_header(
+    rate: u32,
+    mode: u32,
+    channels: u32,
+    frame_size: u32,
+    frames_per_packet: u32,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(b"Speex   ");
+    p.extend_from_slice(b"1.2.0");
+    p.resize(28, 0); // version string is 20 bytes
+    p.extend_from_slice(&1u32.to_le_bytes()); // speex_version_id
+    p.extend_from_slice(&80u32.to_le_bytes()); // header_size
+    p.extend_from_slice(&rate.to_le_bytes());
+    p.extend_from_slice(&mode.to_le_bytes());
+    p.extend_from_slice(&4u32.to_le_bytes()); // bitstream version
+    p.extend_from_slice(&channels.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // bitrate
+    p.extend_from_slice(&frame_size.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // vbr
+    p.extend_from_slice(&frames_per_packet.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // extra_headers
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    assert_eq!(p.len(), 80);
+    p
+}
+
+#[test]
+fn synthetic_speex_stream_demux() {
+    let serial = 0x5150_5358;
+    let header = speex_header(16_000, 1, 2, 320, 1);
+    let mut data = Vec::new();
+    data.extend(make_page(0, 2, 0, serial, 0, &header));
+    data.extend(make_page(
+        0,
+        0,
+        0,
+        serial,
+        1,
+        &vorbis_comments(&["TITLE=speex"]),
+    ));
+    data.extend(make_page(0, 0, 320, serial, 2, &[0x11; 20]));
+    data.extend(make_page(0, 4, 640, serial, 3, &[0x22; 20]));
+
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let h = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(h.streams.len(), 1);
+    assert_eq!(h.streams[0].codec_params.codec_id, CodecId::Speex);
+    assert_eq!(h.streams[0].codec_params.sample_rate, 16_000);
+    assert_eq!(h.streams[0].codec_params.channel_layout.nb_channels, 2);
+    assert_eq!(h.streams[0].codec_params.extradata, header);
+    assert_eq!(h.streams[0].time_base, Rational::new(1, 16_000));
+
+    // packet_size = frame_size * frames_per_packet = 320.
+    let p1 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p1.pts, 0);
+    assert_eq!(p1.duration, 320);
+    let p2 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p2.pts, 320);
+    assert_eq!(p2.duration, 320);
 }

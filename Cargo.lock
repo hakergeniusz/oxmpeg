@@ -2462,12 +2462,15 @@ dependencies = [
  "oxmpeg-ac3-oxideav",
  "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-extract-extradata",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-bsf-vp9-superframe",
  "oxmpeg-bsf-vp9-superframe-split",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-adpcm",
+ "oxmpeg-codec-bmp",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2484,11 +2487,15 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-speex",
+ "oxmpeg-codec-theora",
+ "oxmpeg-codec-tiff",
  "oxmpeg-codec-tta",
  "oxmpeg-codec-vc1",
  "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
+ "oxmpeg-codec-wavpack",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-encoder-aac",
@@ -2500,12 +2507,14 @@ dependencies = [
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
  "oxmpeg-filter-format",
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
  "oxmpeg-filter-transpose",
@@ -2515,23 +2524,32 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
+ "oxmpeg-format-asf-mux",
+ "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
+ "oxmpeg-format-bmp",
  "oxmpeg-format-caf",
+ "oxmpeg-format-concat",
+ "oxmpeg-format-dash",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
+ "oxmpeg-format-hls",
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mjpeg-mux",
  "oxmpeg-format-mp2-mux",
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
@@ -2540,10 +2558,13 @@ dependencies = [
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
+ "oxmpeg-format-tiff",
  "oxmpeg-format-tta",
+ "oxmpeg-format-voc",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
+ "oxmpeg-format-wv",
  "oxmpeg-h264-rusty",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
@@ -2606,6 +2627,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-bsf-extract-extradata"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-bsf-h264-mp4toannexb"
 version = "0.4.0"
 dependencies = [
@@ -2650,10 +2680,13 @@ dependencies = [
  "oxmpeg-ac3-oxideav",
  "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-extract-extradata",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-adpcm",
+ "oxmpeg-codec-bmp",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2670,8 +2703,12 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-speex",
+ "oxmpeg-codec-tiff",
+ "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
+ "oxmpeg-codec-wavpack",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-encoder-aac",
@@ -2683,14 +2720,18 @@ dependencies = [
  "oxmpeg-encoder-mp3",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
+ "oxmpeg-filter-fade",
  "oxmpeg-filter-format",
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
+ "oxmpeg-filter-setpts",
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
@@ -2698,22 +2739,32 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
+ "oxmpeg-format-asf-mux",
+ "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-bmp",
  "oxmpeg-format-caf",
+ "oxmpeg-format-concat",
+ "oxmpeg-format-dash",
+ "oxmpeg-format-ffmetadata",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
+ "oxmpeg-format-hls",
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mjpeg-mux",
  "oxmpeg-format-mp2-mux",
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
@@ -2723,9 +2774,12 @@ dependencies = [
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-sup-demux",
+ "oxmpeg-format-tiff",
+ "oxmpeg-format-voc",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
+ "oxmpeg-format-wv",
  "oxmpeg-h264-rusty",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
@@ -2762,6 +2816,28 @@ dependencies = [
  "oxmpeg-core",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-codec-adpcm"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-bmp"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2947,6 +3023,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-speex"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-theora"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-tiff"
+version = "0.4.0"
+dependencies = [
+ "flate2",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-tta"
 version = "0.4.0"
 dependencies = [
@@ -2997,6 +3108,18 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-wavpack"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-wv",
  "tracing",
 ]
 
@@ -3177,21 +3300,25 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
- "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
+ "oxmpeg-codec-wavpack",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-vp8",
  "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
+ "oxmpeg-filter-fade",
  "oxmpeg-filter-format",
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
  "oxmpeg-filter-transpose",
@@ -3224,6 +3351,7 @@ dependencies = [
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
+ "oxmpeg-format-wv",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
  "oxmpeg-nvcodec",
@@ -3258,6 +3386,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-filter-colorspace"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
 name = "oxmpeg-filter-copy"
 version = "0.4.0"
 dependencies = [
@@ -3268,6 +3405,15 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-crop"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-fade"
 version = "0.4.0"
 dependencies = [
  "inventory",
@@ -3316,6 +3462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-filter-hue"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
 name = "oxmpeg-filter-pad"
 version = "0.4.0"
 dependencies = [
@@ -3329,6 +3484,16 @@ name = "oxmpeg-filter-scale"
 version = "0.4.0"
 dependencies = [
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter-setpts"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+ "tracing",
 ]
 
 [[package]]
@@ -3413,6 +3578,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-asf-demux"
+version = "0.4.0"
+dependencies = [
+ "adler2",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-asf-mux"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mjpeg",
+ "oxmpeg-format",
+ "oxmpeg-format-asf-demux",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-au"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-avi-demux"
 version = "0.4.0"
 dependencies = [
@@ -3420,6 +3621,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "oxmpeg-format-mp3-demux",
  "tracing",
 ]
 
@@ -3435,7 +3637,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-bmp"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-bmp",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-caf"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-concat"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-dash"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-mpegts-mux",
+ "quick-xml",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ffmetadata"
 version = "0.4.0"
 dependencies = [
  "inventory",
@@ -3518,6 +3768,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-hls"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-mpegts-demux",
+ "oxmpeg-format-mpegts-mux",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-ivf"
 version = "0.4.0"
 dependencies = [
@@ -3563,6 +3826,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mjpeg-mux"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-mjpeg",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mjpeg",
+ "oxmpeg-format",
+]
+
+[[package]]
 name = "oxmpeg-format-mp2-mux"
 version = "0.4.0"
 dependencies = [
@@ -3602,9 +3877,21 @@ name = "oxmpeg-format-mp4"
 version = "0.4.0"
 dependencies = [
  "inventory",
+ "md-5",
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-mpegps"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]
@@ -3646,8 +3933,11 @@ version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
  "oxmpeg-core",
+ "oxmpeg-encoder-flac",
  "oxmpeg-format",
+ "oxmpeg-format-wav",
  "tracing",
 ]
 
@@ -3707,7 +3997,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-tiff"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-tiff",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-tta"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-voc"
 version = "0.4.0"
 dependencies = [
  "inventory",
@@ -3741,6 +4054,18 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-webp"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "md-5",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-wv"
 version = "0.4.0"
 dependencies = [
  "inventory",
@@ -3838,6 +4163,7 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-vp8",
+ "oxmpeg-codec-wavpack",
  "oxmpeg-core",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
@@ -3858,11 +4184,13 @@ dependencies = [
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
+ "oxmpeg-format-wv",
  "oxmpeg-h265-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-resample",

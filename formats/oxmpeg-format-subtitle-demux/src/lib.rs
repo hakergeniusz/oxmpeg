@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Raw subtitle demuxers: SubRip (SRT), WebVTT, ASS/SSA, TTML and EBU STL.
+//! Raw subtitle demuxers: SubRip (SRT), WebVTT, ASS/SSA, TTML, EBU STL,
+//! MicroDVD and SCC.
 //!
 //! Translated from FFmpeg's `libavformat/srtdec.c`,
 //! `libavformat/webvttdec.c` and `libavformat/assdec.c`, with the shared text
@@ -20,14 +21,30 @@
 //! 1, 1000)`) and centiseconds for ASS (`avpriv_set_pts_info(st, 64, 1,
 //! 100)`).
 //!
+//! MicroDVD (`libavformat/microdvddec.c`) and SCC (`libavformat/sccdec.c`)
+//! follow the same "parse the whole file in read_header, serve a queue"
+//! pattern. Both convert their payload to plain text inside the demuxer -
+//! MicroDVD frame text to lines, EIA-608 caption pairs to characters - so
+//! they can be exposed as SubRip text: oxmpeg has no MicroDVD or EIA-608
+//! decoder yet, and the existing text subtitle decoders can then consume
+//! the packets.
+//!
 //! Every demuxer registers itself through `inventory`; link the crate (or
-//! reference it as `_`) to get the `srt`, `webvtt`, `ass` and `ttml` input
-//! formats. The oxmpeg CLI links this crate so `-i in.srt` opens a SubRip
-//! file, and the SRT decoder (`oxmpeg-subtitle-oxideav`) turns the packets
-//! into cue frames.
+//! reference it as `_`) to get the `srt`, `webvtt`, `ass`, `ttml`, `stl`,
+//! `microdvd` and `scc` input formats. The oxmpeg CLI links this crate so
+//! `-i in.srt` opens a SubRip file, and the SRT decoder
+//! (`oxmpeg-subtitle-oxideav`) turns the packets into cue frames.
+//!
+//! The crate also carries the CEA-708 (DTVCC) caption decoder used for
+//! digital-television caption data: [`Cea708Decoder`] turns `cc_data()`
+//! triplets into timed text cues.
 
 mod ass;
+mod cea608;
+mod cea708;
+mod microdvd;
 mod queue;
+mod scc;
 mod srt;
 mod stl;
 mod text;
@@ -35,6 +52,9 @@ mod ttml;
 mod webvtt;
 
 pub use ass::AssDemuxer;
+pub use cea708::{CaptionCue, Cea708Decoder, DEFAULT_SERVICE};
+pub use microdvd::MicroDvdDemuxer;
+pub use scc::SccDemuxer;
 pub use srt::SrtDemuxer;
 pub use stl::StlDemuxer;
 pub use ttml::TtmlDemuxer;
@@ -94,5 +114,16 @@ pub(crate) mod test_support {
         fn is_seekable(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn decodes_utf16_and_strips_boms() {
+        use crate::text::decode_file;
+        assert_eq!(decode_file(b"hello"), "hello");
+        assert_eq!(decode_file(b"\xEF\xBB\xBFhello"), "hello");
+        assert_eq!(decode_file(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
+        assert_eq!(decode_file(&[0xFE, 0xFF, 0, b'h', 0, b'i']), "hi");
+        // Unpaired surrogate -> replacement character.
+        assert_eq!(decode_file(&[0xFF, 0xFE, 0x3D, 0xD8]), "\u{FFFD}");
     }
 }

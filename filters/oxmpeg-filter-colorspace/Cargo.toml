@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-filter-colorspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FFmpeg vf_colorspace.c port: BT.601<->BT.709 and limited<->full range conversion"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

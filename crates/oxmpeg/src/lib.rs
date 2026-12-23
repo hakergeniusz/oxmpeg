@@ -104,6 +104,8 @@
 use oxmpeg_aac_oxideav as _;
 #[cfg(feature = "aac")]
 use oxmpeg_codec_aac as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_codec_bmp as _;
 #[cfg(feature = "h264")]
 use oxmpeg_codec_h264 as _;
 #[cfg(feature = "hevc")]
@@ -118,6 +120,10 @@ use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
 #[cfg(feature = "pcm")]
 use oxmpeg_codec_pcm as _;
+#[cfg(feature = "speex")]
+use oxmpeg_codec_speex as _;
+#[cfg(feature = "tiff")]
+use oxmpeg_codec_tiff as _;
 #[cfg(feature = "vp8")]
 use oxmpeg_codec_vp8 as _;
 #[cfg(feature = "aac-encoder")]
@@ -128,6 +134,8 @@ use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 #[cfg(feature = "mp2-encoder")]
 use oxmpeg_encoder_mp2 as _;
+#[cfg(feature = "concat")]
+use oxmpeg_format_concat as _;
 #[cfg(feature = "h264-rusty")]
 use oxmpeg_h264_rusty as _;
 #[cfg(feature = "h265-oxideav")]
@@ -158,14 +166,26 @@ use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 #[cfg(feature = "png")]
 use oxmpeg_codec_png as _;
+#[cfg(feature = "full")]
+use oxmpeg_codec_theora as _;
 #[cfg(feature = "vc1")]
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
 use oxmpeg_codec_vp9 as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_codec_wavpack as _;
 #[cfg(feature = "webp")]
 use oxmpeg_codec_webp as _;
 #[cfg(feature = "ffv1-oxideav")]
 use oxmpeg_ffv1_oxideav as _;
+#[cfg(feature = "au")]
+use oxmpeg_format_au as _;
+#[cfg(feature = "tiff")]
+use oxmpeg_format_tiff as _;
+#[cfg(feature = "voc")]
+use oxmpeg_format_voc as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_format_wv as _;
 #[cfg(feature = "mpeg4-oxideav")]
 use oxmpeg_mpeg4_oxideav as _;
 #[cfg(feature = "opus-enc")]
@@ -212,10 +232,16 @@ use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 #[cfg(feature = "aiff")]
 use oxmpeg_format_aiff as _;
+#[cfg(feature = "asf-demux")]
+use oxmpeg_format_asf_demux as _;
+#[cfg(feature = "asf-mux")]
+use oxmpeg_format_asf_mux as _;
 #[cfg(feature = "avi-demux")]
 use oxmpeg_format_avi_demux as _;
 #[cfg(feature = "avi-mux")]
 use oxmpeg_format_avi_mux as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_format_bmp as _;
 #[cfg(feature = "caf")]
 use oxmpeg_format_caf as _;
 #[cfg(feature = "flac")]
@@ -230,6 +256,8 @@ use oxmpeg_format_gif as _;
 use oxmpeg_format_h264 as _;
 #[cfg(feature = "hevc-format")]
 use oxmpeg_format_hevc as _;
+#[cfg(feature = "hls")]
+use oxmpeg_format_hls as _;
 #[cfg(feature = "ivf")]
 use oxmpeg_format_ivf as _;
 #[cfg(feature = "ivf-mux")]
@@ -238,6 +266,8 @@ use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_format_mjpeg_demux as _;
+#[cfg(feature = "mjpeg")]
+use oxmpeg_format_mjpeg_mux as _;
 #[cfg(feature = "mp2-mux")]
 use oxmpeg_format_mp2_mux as _;
 #[cfg(feature = "mp3-demux")]
@@ -303,8 +333,9 @@ use oxmpeg_vkvideo as _;
 
 pub use oxmpeg_core::{
     Buffer, ChannelLayout, ChromaLocation, CodecId, ColorPrimaries, ColorTransferCharacteristic,
-    Error, Frame, FrameSideData, FrameSideDataType, MediaType, Metadata, NOPTS_VALUE, Packet,
-    PixelFormat, Rational, Result, SampleFormat, TIME_BASE, TIME_BASE_Q,
+    Error, FilmGrainAomParams, FilmGrainParams, Frame, FrameSideData, FrameSideDataType, MediaType,
+    Metadata, NOPTS_VALUE, Packet, PixelFormat, Rational, Result, SampleFormat, TIME_BASE,
+    TIME_BASE_Q,
 };
 
 // Submodule types that users commonly need.

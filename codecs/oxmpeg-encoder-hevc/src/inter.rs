@@ -18,6 +18,7 @@ use oxmpeg_codec_hevc_refs::{
 };
 
 use crate::intra::Picture;
+use crate::params::SubpelSearch;
 
 /// Padding around reference planes, matching `oxmpeg-codec-hevc`'s `Picture`.
 pub const PAD: usize = 16;
@@ -736,17 +737,141 @@ fn ssd_luma(source: &[u8], stride: usize, pred: &[u16], w: usize, h: usize) -> u
     sum
 }
 
-/// Integer diamond search followed by a quarter-pel refinement.
+/// Sum of absolute transformed differences: a 4x4 Hadamard on every 4x4
+/// block of the residual, then the sum of the absolute coefficients.
+///
+/// Unlike SSD, a flat residual that only shifted by a fraction of a sample
+/// concentrates into few coefficients, so SATD ranks sub-pel candidates by
+/// what the transform will actually have to code instead of by raw energy.
+fn satd_luma(source: &[u8], stride: usize, pred: &[u16], w: usize, h: usize) -> u64 {
+    debug_assert!(
+        w.is_multiple_of(4) && h.is_multiple_of(4),
+        "SATD blocks are 4x4 aligned"
+    );
+    let mut sum = 0u64;
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let mut blk = [0i32; 16];
+            for y in 0..4 {
+                for x in 0..4 {
+                    blk[y * 4 + x] = i32::from(source[(by + y) * stride + bx + x])
+                        - i32::from(pred[(by + y) * w + bx + x]);
+                }
+            }
+            // Rows, then columns of the 4x4 Hadamard.
+            for row in blk.chunks_exact_mut(4) {
+                let (a0, a1, a2, a3) = (
+                    row[0] + row[1],
+                    row[0] - row[1],
+                    row[2] + row[3],
+                    row[2] - row[3],
+                );
+                row[0] = a0 + a2;
+                row[1] = a1 + a3;
+                row[2] = a0 - a2;
+                row[3] = a1 - a3;
+            }
+            for col in 0..4 {
+                let (a0, a1, a2, a3) = (
+                    blk[col] + blk[4 + col],
+                    blk[col] - blk[4 + col],
+                    blk[8 + col] + blk[12 + col],
+                    blk[8 + col] - blk[12 + col],
+                );
+                blk[col] = a0 + a2;
+                blk[4 + col] = a1 + a3;
+                blk[8 + col] = a0 - a2;
+                blk[12 + col] = a1 - a3;
+            }
+            sum += blk.iter().map(|v| u64::from(v.unsigned_abs())).sum::<u64>();
+        }
+    }
+    sum
+}
+
+/// SATD of the luma prediction at a quarter-pel vector.
+fn satd_at(reference: &RefPicture, source: &[u8], stride: usize, block: Block, mv: Mv) -> u64 {
+    let pred = mc_predict_luma(reference, mv, block);
+    satd_luma(source, stride, &pred, block.w, block.h)
+}
+
+/// The eight half-pel neighbours (2 quarter-pel units) of a vector.
+const HALF_PEL_STEPS: [(i16, i16); 8] = [
+    (2, 0),
+    (-2, 0),
+    (0, 2),
+    (0, -2),
+    (2, 2),
+    (2, -2),
+    (-2, 2),
+    (-2, -2),
+];
+
+/// The eight quarter-pel neighbours (1 quarter-pel unit) of a vector.
+const QUARTER_PEL_STEPS: [(i16, i16); 8] = [
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (1, -1),
+    (-1, 1),
+    (-1, -1),
+];
+
+/// Full sub-pel refinement around the integer best: the eight half-pel
+/// neighbours, then the eight quarter-pel neighbours of the half-pel winner,
+/// both scored by SATD.
+fn refine_subpel_full(
+    reference: &RefPicture,
+    source: &[u8],
+    stride: usize,
+    block: Block,
+    integer: Mv,
+) -> Mv {
+    let mut best = integer;
+    let mut best_satd = satd_at(reference, source, stride, block, integer);
+    let mut base = integer;
+    for (dx, dy) in HALF_PEL_STEPS {
+        let cand = Mv {
+            x: base.x.wrapping_add(dx),
+            y: base.y.wrapping_add(dy),
+        };
+        let satd = satd_at(reference, source, stride, block, cand);
+        if satd < best_satd {
+            best_satd = satd;
+            best = cand;
+        }
+    }
+    base = best;
+    for (dx, dy) in QUARTER_PEL_STEPS {
+        let cand = Mv {
+            x: base.x.wrapping_add(dx),
+            y: base.y.wrapping_add(dy),
+        };
+        let satd = satd_at(reference, source, stride, block, cand);
+        if satd < best_satd {
+            best_satd = satd;
+            best = cand;
+        }
+    }
+    best
+}
+
+/// Integer diamond search followed by a sub-pel refinement.
 ///
 /// Starts from the merge/zero predictors, walks the integer-pel grid while
-/// the luma SAD improves, then evaluates all 16 quarter-pel positions around
-/// the best integer vector with the real MC kernel and picks the lowest SSD.
+/// the luma SAD improves, then refines the fractional part with the real MC
+/// kernel: [`SubpelSearch::Legacy`] scores the nine quarter-pel positions of
+/// the positive quadrant by SSD, [`SubpelSearch::Full`] the complete half-pel
+/// and quarter-pel neighbourhood by SATD.
 pub fn motion_estimate(
     source: &[u8],
     stride: usize,
     reference: &RefPicture,
     predictors: &[Mv],
     block: Block,
+    subpel: SubpelSearch,
 ) -> Mv {
     let mut best = Mv::ZERO;
     let mut best_sad = sad_at(reference, source, stride, block, Mv::ZERO);
@@ -806,30 +931,35 @@ pub fn motion_estimate(
             break;
         }
     }
-    // Quarter-pel refinement with the real interpolation filter.
-    let mut best_ssd = ssd_luma(
-        source,
-        stride,
-        &mc_predict_luma(reference, best, block),
-        block.w,
-        block.h,
-    );
-    let mut best_frac = best;
-    for fy in 1..4i16 {
-        for fx in 1..4i16 {
-            let cand = Mv {
-                x: best.x + fx,
-                y: best.y + fy,
-            };
-            let pred = mc_predict_luma(reference, cand, block);
-            let ssd = ssd_luma(source, stride, &pred, block.w, block.h);
-            if ssd < best_ssd {
-                best_ssd = ssd;
-                best_frac = cand;
+    // Sub-pel refinement with the real interpolation filter.
+    match subpel {
+        SubpelSearch::Legacy => {
+            let mut best_ssd = ssd_luma(
+                source,
+                stride,
+                &mc_predict_luma(reference, best, block),
+                block.w,
+                block.h,
+            );
+            let mut best_frac = best;
+            for fy in 1..4i16 {
+                for fx in 1..4i16 {
+                    let cand = Mv {
+                        x: best.x + fx,
+                        y: best.y + fy,
+                    };
+                    let pred = mc_predict_luma(reference, cand, block);
+                    let ssd = ssd_luma(source, stride, &pred, block.w, block.h);
+                    if ssd < best_ssd {
+                        best_ssd = ssd;
+                        best_frac = cand;
+                    }
+                }
             }
+            best_frac
         }
+        SubpelSearch::Full => refine_subpel_full(reference, source, stride, block, best),
     }
-    best_frac
 }
 
 /// Everything the merge and AMVP derivations read from the stream state.
@@ -977,5 +1107,57 @@ mod tests {
         assert!(small.estimate().is_none());
         let flat = sums(16, 16, |_, _| (100, 100));
         assert!(flat.estimate().is_none());
+    }
+
+    /// A textured reference picture with an integer pattern in luma.
+    fn textured_reference(width: usize, height: usize) -> RefPicture {
+        let mut pic = Picture::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                pic.planes[0][y * width + x] = ((x * 37 + y * 91 + x * y * 13) % 256) as u16;
+            }
+        }
+        RefPicture::from_picture(&pic, 0)
+    }
+
+    /// SATD is zero for a perfect prediction and grows with the error.
+    #[test]
+    fn satd_is_zero_only_for_an_exact_prediction() {
+        let source: Vec<u8> = (0..16).map(|i| (i * 11) as u8).collect();
+        let exact: Vec<u16> = source.iter().map(|&s| u16::from(s)).collect();
+        assert_eq!(satd_luma(&source, 4, &exact, 4, 4), 0);
+        let shifted: Vec<u16> = source.iter().map(|&s| u16::from(s) + 3).collect();
+        assert!(satd_luma(&source, 4, &shifted, 4, 4) > 0);
+    }
+
+    /// The full refinement recovers the half-pel shift it was given.
+    #[test]
+    fn full_subpel_recovers_a_half_pel_shift() {
+        let block = Block::new(0, 0, 16, 16);
+        let reference = textured_reference(32, 32);
+        let want = Mv { x: 2, y: 2 };
+        let pred = mc_predict_luma(&reference, want, block);
+        let source: Vec<u8> = pred.iter().map(|&p| p as u8).collect();
+        assert_eq!(
+            refine_subpel_full(&reference, &source, block.w, block, Mv::ZERO),
+            want
+        );
+    }
+
+    /// The full refinement improves on the integer vector and stays in the
+    /// quarter-pel neighbourhood it is allowed to search.
+    #[test]
+    fn full_subpel_improves_integer_and_stays_local() {
+        let block = Block::new(4, 4, 16, 16);
+        let reference = textured_reference(32, 32);
+        let pred = mc_predict_luma(&reference, Mv { x: 2, y: -2 }, block);
+        let source: Vec<u8> = pred.iter().map(|&p| p as u8).collect();
+        let integer = Mv::ZERO;
+        let got = refine_subpel_full(&reference, &source, block.w, block, integer);
+        assert!(
+            satd_at(&reference, &source, block.w, block, got)
+                < satd_at(&reference, &source, block.w, block, integer)
+        );
+        assert!((got.x - integer.x).abs() <= 3 && (got.y - integer.y).abs() <= 3);
     }
 }

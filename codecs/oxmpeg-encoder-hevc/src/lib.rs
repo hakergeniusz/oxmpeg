@@ -1,7 +1,9 @@
 //! HEVC / H.265 encoder for oxmpeg: IDR intra, P and B pictures.
 //!
-//! Pictures are single-slice 16x16-CTU pictures, producing Annex B output
-//! with in-band VPS/SPS/PPS. The first picture is an IDR_W_RADL intra
+//! Pictures are 16x16-CTU pictures, producing Annex B output with in-band
+//! VPS/SPS/PPS. By default each picture is one slice; the `slices` option
+//! splits it into independent slice segments along CTB rows (see below).
+//! The first picture is an IDR_W_RADL intra
 //! picture; later anchors are P pictures and, with the `bframes` option set,
 //! the pictures between two anchors are B pictures coded in a pyramid (the
 //! second B predicts from the first), with L0/L1 reference lists derived
@@ -57,6 +59,15 @@
 //!   own motion search, AMVP derivation and `ref_idx` RD cost; 1 is the
 //!   single-reference encoder, 2 the historical default. The VPS DPB size is
 //!   derived from it.
+//! - `slices` (1..=CTB rows, default 1): number of slice segments per
+//!   picture, each covering a contiguous group of CTB rows. The segments are
+//!   independent (the PPS keeps `dependent_slice_segments_enabled_flag` 0):
+//!   every segment is its own NAL unit with a full slice header, its own
+//!   CABAC engine and freshly initialised context models, and prediction
+//!   does not cross a segment boundary (neighbour availability follows
+//!   `CtbAddrRs - SliceAddrRs`, H.265 6.4.1). No tiles or WPP are used, so
+//!   no entry-point offsets are signalled. More than one segment per CTB row
+//!   is impossible; the value is clamped to the picture height in CTBs.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
@@ -83,11 +94,22 @@
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
 //! - `deblock` (default on): run the in-loop deblocking filter.
+//! - `deblock_search` (default on): after coding each picture, run the real
+//!   deblocking filter over its reconstruction with every beta/tc offset
+//!   pair in -6..=6 (div2 units, the slice header syntax range) and keep
+//!   the SSD-minimal pair; the slice header signals it. `deblock_beta` /
+//!   `deblock_tc` (-6..=6 div2) pin explicit PPS offsets and turn the
+//!   search off.
 //! - `sao` (default on): enable sample adaptive offset.
 //! - `weighted_pred` (default off): enable weighted prediction. The PPS then
 //!   allows a `pred_weight_table` in P and B slices: each picture estimates
 //!   luma and chroma weights per reference by least squares over its coded
 //!   prediction and only signals them when they beat the identity table.
+//! - `me_subpel` (`legacy` or `full`, default `legacy`): sub-pel motion
+//!   refinement. `legacy` scores the nine quarter-pel positions of the
+//!   positive quadrant around the integer best with SSD; `full` searches the
+//!   eight half-pel neighbours and then the eight quarter-pel neighbours of
+//!   the half-pel winner with SATD, the complete HEVC sub-pel neighbourhood.
 //! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
 //!   rate-distortion comparison.
 //! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).
@@ -112,5 +134,5 @@ mod sao;
 mod transform;
 
 pub use encoder::HevcEncoder;
-pub use params::EncoderParams;
+pub use params::{EncoderParams, SubpelSearch};
 pub use rate_control::{PictureKind, RateControl};

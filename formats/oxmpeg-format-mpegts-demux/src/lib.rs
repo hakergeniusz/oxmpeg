@@ -3,16 +3,18 @@
 //!
 //! Ported from FFmpeg's `libavformat/mpegts.c` (with `mpegts.h`) with the same
 //! architecture: 188-byte packet synchronisation, PSI section reassembly for
-//! PAT/PMT/SDT, PID-to-stream mapping, and a PES assembly state machine
+//! PAT/PMT/SDT/EIT, PID-to-stream mapping, and a PES assembly state machine
 //! carrying PTS/DTS.
 //!
 //! Fibre to the home:
 //!  - `constants.rs` - FFmpeg's TS constants copied verbatim
 //!  - `section.rs` - PSI section reassembly and CRC
+//!  - `eit.rs` - DVB Event Information Table (EPG) parsing
 //!  - `pes.rs` - PES assembly and timestamp parsing
-//!  - this file - TS packet handling, PAT/PMT/SDT callbacks, `Demuxer` trait
+//!  - this file - TS packet handling, PAT/PMT/SDT/EIT callbacks, `Demuxer` trait
 
 mod constants;
+mod eit;
 mod pes;
 mod section;
 
@@ -28,7 +30,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    Program, SeekFlags, Stream,
+    Program, ProgramEvent, SeekFlags, Stream,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -37,6 +39,7 @@ use tracing::{debug, trace, warn};
 use constants::{
     SYNC_BYTE, TS_DVHS_PACKET_SIZE, TS_FEC_PACKET_SIZE, TS_PACKET_SIZE, descriptor, stream_type,
 };
+use eit::parse_eit_section;
 use pes::PesContext;
 use section::{SectionFilter, SectionKind, parse_section_header};
 
@@ -70,6 +73,8 @@ struct MpegTsDemuxer {
     pmt_pids: Vec<u16>,
     /// Programs declared by the PAT, enriched by their PMT.
     programs: Vec<Program>,
+    /// EPG events parsed from EIT sections, one per service/event id.
+    program_events: Vec<ProgramEvent>,
     pes: HashMap<u16, PesContext>,
     sections: HashMap<u16, SectionFilter>,
     pending_packets: VecDeque<Packet>,
@@ -90,6 +95,7 @@ impl MpegTsDemuxer {
             stream_to_pid: Vec::new(),
             pmt_pids: Vec::new(),
             programs: Vec::new(),
+            program_events: Vec::new(),
             pes: HashMap::new(),
             sections: HashMap::new(),
             pending_packets: VecDeque::new(),
@@ -231,6 +237,7 @@ impl MpegTsDemuxer {
             SectionKind::Pat => self.handle_pat(&h, &section),
             SectionKind::Pmt => self.handle_pmt(&h, &section, pid),
             SectionKind::Sdt => self.handle_sdt(&h, &section),
+            SectionKind::Eit => self.handle_eit(&h, &section),
         }
     }
 
@@ -456,6 +463,59 @@ impl MpegTsDemuxer {
                 p += len;
             }
             p = desc_list_end;
+        }
+    }
+
+    /// `eit_cb()` in FFmpeg `mpegts.c`, extended to parse the events FFmpeg
+    /// forwards as EPG data. Table ids 0x4E..=0x6F cover present/following
+    /// and schedule, for the actual transport stream and for others.
+    fn handle_eit(&mut self, h: &section::SectionHeader, section: &[u8]) {
+        if !(constants::EIT_TID..=constants::OEITS_END_TID).contains(&h.tid) || h.current_next == 0
+        {
+            return;
+        }
+        for event in parse_eit_section(section) {
+            self.absorb_event(event);
+        }
+    }
+
+    /// Keep one event per (service id, event id): present/following and
+    /// schedule sections repeat the same events, and their descriptors may
+    /// arrive split. A different start time replaces the old entry, otherwise
+    /// the newly known fields are merged in.
+    fn absorb_event(&mut self, event: ProgramEvent) {
+        let Some(existing) = self
+            .program_events
+            .iter_mut()
+            .find(|e| e.service_id == event.service_id && e.event_id == event.event_id)
+        else {
+            trace!(
+                service_id = event.service_id,
+                event_id = event.event_id,
+                "EIT event"
+            );
+            self.program_events.push(event);
+            return;
+        };
+        if existing.start_time != event.start_time {
+            *existing = event;
+            return;
+        }
+        existing.running_status = event.running_status;
+        if event.duration != 0 {
+            existing.duration = event.duration;
+        }
+        if event.title.is_some() {
+            existing.title = event.title;
+        }
+        if event.description.is_some() {
+            existing.description = event.description;
+        }
+        if event.extended_description.is_some() {
+            existing.extended_description = event.extended_description;
+        }
+        if event.content_genre.is_some() {
+            existing.content_genre = event.content_genre;
         }
     }
 
@@ -795,6 +855,10 @@ fn stream_type_to_codec(
     let av1_reg = u32::from_le_bytes(*b"AV01");
     let opus_reg = u32::from_le_bytes(*b"Opus");
     let ac3_reg = u32::from_le_bytes(*b"AC-3");
+    // `mpegts_set_stream_info()` consults HDMV_types[] only when the
+    // *program* registration descriptor is "HDMV" or "HDPR".
+    let is_hdmv = prog_reg_desc == u32::from_le_bytes(*b"HDMV")
+        || prog_reg_desc == u32::from_le_bytes(*b"HDPR");
     match stream_type {
         stream_type::VIDEO_MPEG1 | stream_type::VIDEO_MPEG2 => {
             (CodecId::Mpeg2video, MediaType::Video)
@@ -816,6 +880,8 @@ fn stream_type_to_codec(
         stream_type::PRIVATE_DATA if reg_desc == av1_reg => (CodecId::Av1, MediaType::Video),
         stream_type::PRIVATE_DATA if reg_desc == opus_reg => (CodecId::Opus, MediaType::Audio),
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
+        stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
+        stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
         _ => (CodecId::None, MediaType::Data),
     }
 }
@@ -885,6 +951,10 @@ impl Demuxer for MpegTsDemuxer {
         self.sections.insert(
             constants::SDT_PID,
             SectionFilter::new(SectionKind::Sdt, true),
+        );
+        self.sections.insert(
+            constants::EIT_PID,
+            SectionFilter::new(SectionKind::Eit, true),
         );
 
         let max_packets = if size > 0 {
@@ -1027,6 +1097,15 @@ impl Demuxer for MpegTsDemuxer {
     /// same under `AVSEEK_FLAG_BYTE`).
     fn supports_byte_seek(&self) -> bool {
         true
+    }
+
+    /// EIT events parsed so far, exposed on [`InputContext`] as
+    /// `program_events()`. The list grows as EIT sections arrive, so it is
+    /// live during playback, not just after the header scan.
+    ///
+    /// [`InputContext`]: oxmpeg_format::context::InputContext
+    fn program_events(&self) -> &[ProgramEvent] {
+        &self.program_events
     }
 
     /// `mpegts_read_close()`: `mpegts_free()` releases the PID filters, which
@@ -1187,6 +1266,42 @@ mod tests {
         let mut body = Vec::new();
         body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
         body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
+    /// PMT whose stream entries carry raw ES descriptors.
+    fn pmt_with_es_info(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid, desc) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
+    /// PMT with a program-level registration descriptor.
+    fn pmt_with_registration(entries: &[(u8, u16)], registration: &[u8; 4]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        let desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            registration[0],
+            registration[1],
+            registration[2],
+            registration[3],
+        ];
+        body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+        body.extend_from_slice(&desc);
         for &(st, pid) in entries {
             body.push(st);
             body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
@@ -1420,6 +1535,159 @@ mod tests {
         assert_eq!(radio.metadata.get("service_type"), Some("2"));
     }
 
+    /// One EIT event entry: id, UTC start (MJD + BCD hh:mm:ss), BCD duration,
+    /// running status and descriptor bytes.
+    fn eit_event(
+        event_id: u16,
+        mjd: u16,
+        hms: [u8; 3],
+        dur: [u8; 3],
+        running_status: u8,
+        desc: &[u8],
+    ) -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend_from_slice(&event_id.to_be_bytes());
+        e.extend_from_slice(&mjd.to_be_bytes());
+        e.extend_from_slice(&hms);
+        e.extend_from_slice(&dur);
+        e.push((running_status << 5) | ((desc.len() >> 8) as u8 & 0x0f));
+        e.push(desc.len() as u8);
+        e.extend_from_slice(desc);
+        e
+    }
+
+    /// One EIT section (present/following, actual TS) for `service_id`.
+    fn eit(service_id: u16, events: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes()); // transport_stream_id
+        body.extend_from_slice(&1u16.to_be_bytes()); // original_network_id
+        body.push(0); // segment_last_section_number
+        body.push(constants::EIT_TID); // last_table_id
+        for event in events {
+            body.extend_from_slice(event);
+        }
+        section(constants::EIT_TID, service_id, &body)
+    }
+
+    /// A short event descriptor (0x4D).
+    fn short_event_desc(lang: &[u8; 3], name: &str, text: &str) -> Vec<u8> {
+        let mut payload = lang.to_vec();
+        payload.extend_from_slice(&str8(name));
+        payload.extend_from_slice(&str8(text));
+        let mut d = vec![constants::descriptor::SHORT_EVENT, payload.len() as u8];
+        d.extend_from_slice(&payload);
+        d
+    }
+
+    /// An extended event descriptor (0x4E) with no item list.
+    fn extended_event_desc(number: u8, last: u8, lang: &[u8; 3], text: &str) -> Vec<u8> {
+        let mut payload = vec![(number << 4) | last];
+        payload.extend_from_slice(lang);
+        payload.push(0); // length_of_items
+        payload.extend_from_slice(&str8(text));
+        let mut d = vec![constants::descriptor::EXTENDED_EVENT, payload.len() as u8];
+        d.extend_from_slice(&payload);
+        d
+    }
+
+    /// A content descriptor (0x54) from 2-byte genre entries.
+    fn content_desc(entries: &[u8]) -> Vec<u8> {
+        let mut d = vec![constants::descriptor::CONTENT, entries.len() as u8];
+        d.extend_from_slice(entries);
+        d
+    }
+
+    #[test]
+    fn parses_eit_events() {
+        let mut desc1 = short_event_desc(b"eng", "Evening News", "The evening bulletin.");
+        desc1.extend_from_slice(&content_desc(&[0x21, 0x00]));
+        let mut desc2 = short_event_desc(b"eng", "Late Movie", "A film.");
+        desc2.extend_from_slice(&extended_event_desc(0, 0, b"eng", "Director: Someone."));
+        let events = [
+            // 2026-12-22 20:15:00 UTC, one hour, running.
+            eit_event(
+                100,
+                61396,
+                [0x20, 0x15, 0x00],
+                [0x01, 0x00, 0x00],
+                4,
+                &desc1,
+            ),
+            // Same day 22:45:30 UTC, 30 minutes, not running.
+            eit_event(
+                101,
+                61396,
+                [0x22, 0x45, 0x30],
+                [0x00, 0x30, 0x00],
+                1,
+                &desc2,
+            ),
+        ];
+        let eit_section = eit(1, &events);
+        let mut eit_payload = vec![0u8]; // pointer_field
+        eit_payload.extend_from_slice(&eit_section);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_packet(constants::EIT_PID, true, 0, &eit_payload));
+        // A repeated identical section is skipped, not duplicated.
+        data.extend_from_slice(&ts_packet(constants::EIT_PID, true, 1, &eit_payload));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        let parsed = demuxer.program_events();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].service_id, 1);
+        assert_eq!(parsed[0].event_id, 100);
+        assert_eq!(parsed[0].start_time, Some(1_797_970_500));
+        assert_eq!(parsed[0].duration, 3600);
+        assert_eq!(parsed[0].running_status, 4);
+        assert_eq!(parsed[0].title.as_deref(), Some("Evening News"));
+        assert_eq!(
+            parsed[0].description.as_deref(),
+            Some("The evening bulletin.")
+        );
+        assert_eq!(parsed[0].content_genre, Some(0x21));
+        assert_eq!(parsed[0].extended_description, None);
+
+        assert_eq!(parsed[1].event_id, 101);
+        assert_eq!(
+            parsed[1].start_time,
+            Some(1_797_970_500 + 2 * 3600 + 30 * 60 + 30)
+        );
+        assert_eq!(parsed[1].duration, 1800);
+        assert_eq!(parsed[1].running_status, 1);
+        assert_eq!(parsed[1].title.as_deref(), Some("Late Movie"));
+        assert_eq!(
+            parsed[1].extended_description.as_deref(),
+            Some("Director: Someone.")
+        );
+    }
+
+    #[test]
+    fn rejects_eit_with_bad_crc() {
+        let events = [eit_event(
+            100,
+            61396,
+            [0x20, 0x15, 0x00],
+            [0x01, 0x00, 0x00],
+            4,
+            &short_event_desc(b"eng", "Evening News", "Text."),
+        )];
+        let mut bad = eit(1, &events);
+        bad[16] ^= 0xff; // inside the event, CRC no longer matches
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(constants::EIT_PID, &bad));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        assert!(demuxer.program_events().is_empty());
+    }
+
     #[test]
     fn decodes_dvb_strings() {
         assert_eq!(decode_dvb_string(b"plain"), "plain");
@@ -1444,6 +1712,86 @@ mod tests {
             stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0).0,
             CodecId::Aac
         );
+    }
+
+    #[test]
+    fn av1_registration_descriptor_creates_stream() {
+        // A DVB AV1 stream: private data (0x06) plus an "AV01" registration
+        // descriptor in the PMT ES info.
+        let av1_desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            b'A',
+            b'V',
+            b'0',
+            b'1',
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_es_info(&[(constants::stream_type::PRIVATE_DATA, 0x100, &av1_desc)]),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Av1);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Video);
+    }
+
+    #[test]
+    fn maps_hdmv_subtitle_stream_types() {
+        // HDMV_types[] is only consulted when the *program* registration
+        // descriptor is "HDMV" or "HDPR" (mpegts_set_stream_info()).
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_PGS,
+                u32::from_le_bytes(*b"HDMV"),
+                0
+            ),
+            (CodecId::SubPgs, MediaType::Subtitle)
+        );
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_TEXT,
+                u32::from_le_bytes(*b"HDPR"),
+                0
+            ),
+            (CodecId::SubHdmvText, MediaType::Subtitle)
+        );
+        // Without the HDMV registration the types stay unknown.
+        assert_eq!(
+            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0),
+            (CodecId::None, MediaType::Data)
+        );
+    }
+
+    #[test]
+    fn parses_pmt_with_hdmv_pgs_subtitle() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_registration(
+                &[
+                    (stream_type::BLURAY_SUBTITLE_PGS, 0x120),
+                    (stream_type::BLURAY_SUBTITLE_TEXT, 0x121),
+                ],
+                b"HDMV",
+            ),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 2);
+        let pgs = &header.streams[0].codec_params;
+        assert_eq!(pgs.codec_id, CodecId::SubPgs);
+        assert_eq!(pgs.media_type, MediaType::Subtitle);
+        assert_eq!(pgs.codec_tag, u32::from(stream_type::BLURAY_SUBTITLE_PGS));
+        let text = &header.streams[1].codec_params;
+        assert_eq!(text.codec_id, CodecId::SubHdmvText);
+        assert_eq!(text.media_type, MediaType::Subtitle);
     }
 
     #[test]

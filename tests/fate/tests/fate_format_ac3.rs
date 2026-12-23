@@ -8,7 +8,10 @@
 //! There are no AC-3 samples in the FATE suite, so the input is generated;
 //! the test skips when ffmpeg is not installed.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::TempDir;
+use std::path::Path;
 use std::process::Command;
 
 // Ensure the format registrations are linked into the test binary.
@@ -22,27 +25,6 @@ fn ffmpeg_available() -> bool {
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
-}
-
-/// Scratch directory under `TMPDIR`, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("oxmpeg-fate-ac3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn generate(path: &Path, codec: &str) {
@@ -123,23 +105,29 @@ fn check_raw(name: &str, codec: &str, demuxer: &str, muxer: &str) {
     assert!(find_demuxer_by_name(demuxer).is_some(), "missing demuxer");
     assert!(find_muxer_by_name(muxer).is_some(), "missing muxer");
 
-    let dir = TempDir::new();
+    // `name` is unique per test, so the shared helper gives each test its own
+    // directory even when they run concurrently in one binary.
+    let dir = TempDir::new(name);
     let source = dir.path(&format!("{name}.{demuxer}"));
-    generate(&source, codec);
+    generate(Path::new(&source), codec);
 
-    let reference = ffmpeg_crcs(&source);
+    let reference = ffmpeg_crcs(Path::new(&source));
     assert!(!reference.is_empty(), "ffmpeg demuxed no packets");
-    assert_eq!(oxmpeg_crcs(&source), reference, "packet checksums differ");
+    assert_eq!(
+        oxmpeg_crcs(Path::new(&source)),
+        reference,
+        "packet checksums differ"
+    );
 
     // Remux: passthrough means the output must equal the input bytes.
-    let mut input = InputContext::open(source.to_str().unwrap()).unwrap();
+    let mut input = InputContext::open(&source).unwrap();
     let streams = input.streams.clone();
     let mut packets = Vec::new();
     while let Ok(packet) = input.read_packet() {
         packets.push(packet);
     }
     let remuxed = dir.path(&format!("{name}-remuxed.{muxer}"));
-    let mut output = OutputContext::create(remuxed.to_str().unwrap(), muxer, &streams).unwrap();
+    let mut output = OutputContext::create(&remuxed, muxer, &streams).unwrap();
     for packet in &packets {
         output.write_packet(packet).unwrap();
     }

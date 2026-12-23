@@ -10,7 +10,10 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{ColorRange, ColorSpace};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
@@ -26,6 +29,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 
 use crate::boxes;
+use crate::metadata::{TagKind, tag_info};
 
 // ---------------------------------------------------------------------------
 // Sample index
@@ -46,6 +50,9 @@ struct SampleEntry {
     duration: u32,
     /// Whether this sample is a sync (keyframe) sample.
     is_keyframe: bool,
+    /// Whether this sample is disposable, from sdtp (FFmpeg's
+    /// AV_PKT_FLAG_DISPOSABLE when sample_is_depended_on is NO).
+    is_disposable: bool,
     /// 1-based sample description index from stsc (0 when unknown).
     stsd_index: u32,
     /// Decoded samples to drop from the start of this packet, from the edit
@@ -56,20 +63,34 @@ struct SampleEntry {
     trim_end: u32,
 }
 
+/// Sample table boxes of one track, as parsed from `stbl`.
+struct SampleTables<'a> {
+    stts: &'a [(u32, u32)],
+    stsc: &'a [(u32, u32, u32)],
+    fixed_sample_size: u32,
+    sample_sizes: &'a [u32],
+    chunk_offsets: &'a [u64],
+    sync_samples: &'a [u32],
+    ctts: &'a [(u32, i32)],
+    sdtp: &'a [u8],
+}
+
 /// Build the flat sample index from the parsed sample table boxes.
 ///
 /// Combines stts (time-to-sample), stsc (sample-to-chunk), stsz (sample sizes),
-/// stco/co64 (chunk offsets), stss (sync samples), and ctts (composition offsets)
-/// into a single Vec<SampleEntry>.
-fn build_sample_index(
-    stts: &[(u32, u32)],
-    stsc: &[(u32, u32, u32)],
-    fixed_sample_size: u32,
-    sample_sizes: &[u32],
-    chunk_offsets: &[u64],
-    sync_samples: &[u32],
-    ctts: &[(u32, i32)],
-) -> Vec<SampleEntry> {
+/// stco/co64 (chunk offsets), stss (sync samples), ctts (composition offsets)
+/// and sdtp (sample dependencies) into a single Vec<SampleEntry>.
+fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
+    let SampleTables {
+        stts,
+        stsc,
+        fixed_sample_size,
+        sample_sizes,
+        chunk_offsets,
+        sync_samples,
+        ctts,
+        sdtp,
+    } = *tables;
     // Count total samples from stts
     let total_samples: u64 = stts.iter().map(|&(count, _)| count as u64).sum();
     let total_samples = total_samples as usize;
@@ -90,6 +111,7 @@ fn build_sample_index(
                 cts_offset: 0,
                 duration: delta,
                 is_keyframe: false,
+                is_disposable: false,
                 stsd_index: 0,
                 trim_start: 0,
                 trim_end: 0,
@@ -153,18 +175,36 @@ fn build_sample_index(
         }
     }
 
-    // Step 4: Mark keyframes from stss (1-indexed).
-    // If stss is absent, all samples are keyframes.
+    // Step 4: Mark keyframes from stss, mirroring mov_build_index() in
+    // FFmpeg's mov.c. Entries are 1-indexed, but a table whose first entry is
+    // 0 is treated as 0-indexed (`key_off`), and the cursor advances only when
+    // an entry matches, so a malformed unsorted table marks the same samples
+    // FFmpeg would. If stss is absent (or present but empty), every sample is
+    // a sync sample (ISO/IEC 14496-12 8.6.6).
     if sync_samples.is_empty() {
         for s in &mut samples {
             s.is_keyframe = true;
         }
     } else {
-        for &sync_idx in sync_samples {
-            let idx = sync_idx.saturating_sub(1) as usize;
-            if idx < samples.len() {
-                samples[idx].is_keyframe = true;
+        let key_off = usize::from(sync_samples[0] > 0);
+        let mut stss_index = 0;
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i + key_off == sync_samples[stss_index] as usize {
+                s.is_keyframe = true;
+                if stss_index + 1 < sync_samples.len() {
+                    stss_index += 1;
+                }
             }
+        }
+    }
+
+    // Step 5: Mark disposable samples from sdtp. FFmpeg's mov_read_packet()
+    // sets AV_PKT_FLAG_DISPOSABLE when sample_is_depended_on is NO; sdtp may
+    // be shorter than the sample table, so only covered samples are marked.
+    for (i, s) in samples.iter_mut().enumerate() {
+        if let Some(&flags) = sdtp.get(i) {
+            let is_depended_on = (flags >> 2) & 0x3;
+            s.is_disposable = is_depended_on == boxes::SDTP_DEPENDENCY_NO;
         }
     }
 
@@ -195,6 +235,8 @@ struct TrackParseState {
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
+    /// Per-sample dependency bytes from sdtp, in sample order.
+    sdtp: Vec<u8>,
     /// Edit list entries from `edts/elst`, if present.
     elst: Vec<boxes::ElstEntry>,
     /// ISO 639-2/T language from `mdhd`, if specified.
@@ -224,6 +266,7 @@ impl TrackParseState {
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
             ctts: Vec::new(),
+            sdtp: Vec::new(),
             elst: Vec::new(),
             language: None,
             title: None,
@@ -233,6 +276,20 @@ impl TrackParseState {
 
     fn is_video(&self) -> bool {
         &self.handler_type == b"vide"
+    }
+
+    /// The sample table boxes collected for this track.
+    fn sample_tables(&self) -> SampleTables<'_> {
+        SampleTables {
+            stts: &self.stts,
+            stsc: &self.stsc,
+            fixed_sample_size: self.fixed_sample_size,
+            sample_sizes: &self.sample_sizes,
+            chunk_offsets: &self.chunk_offsets,
+            sync_samples: &self.sync_samples,
+            ctts: &self.ctts,
+            sdtp: &self.sdtp,
+        }
     }
 
     /// DTS of the end of the moov-provided sample table (0 when empty).
@@ -360,6 +417,18 @@ impl Demuxer for Mp4Demuxer {
         // described by the moof/trun boxes that follow (or precede) it.
         if fragmented {
             scan_fragments(io, file_size, &trex, &mut track_states)?;
+            // FFmpeg disables advanced edit lists for fragmented MP4: the edit
+            // list only shifts the fragment timestamps by its media time
+            // (`MOVStreamContext::time_offset`).
+            for tps in &mut track_states {
+                let (time_offset, _) =
+                    fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                if time_offset != 0 {
+                    for sample in &mut tps.frag_samples {
+                        sample.dts = sample.dts.saturating_sub(time_offset);
+                    }
+                }
+            }
         }
 
         // Build streams and sample indices from parsed tracks
@@ -389,15 +458,7 @@ impl Demuxer for Mp4Demuxer {
                 - 1;
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
-            let mut samples = build_sample_index(
-                &tps.stts,
-                &tps.stsc,
-                tps.fixed_sample_size,
-                &tps.sample_sizes,
-                &tps.chunk_offsets,
-                &tps.sync_samples,
-                &tps.ctts,
-            );
+            let mut samples = build_sample_index(&tps.sample_tables());
             samples.extend_from_slice(&tps.frag_samples);
 
             let nb_frames = samples.len() as i64;
@@ -429,6 +490,29 @@ impl Demuxer for Mp4Demuxer {
                 };
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
+                // `mov_read_colr`: reserved code points carry no colour
+                // information and are reset to unspecified.
+                if let Some(color) = stsd.color {
+                    params.color_primaries = match ColorPrimaries::from_code_point(color.primaries)
+                    {
+                        ColorPrimaries::Reserved0 | ColorPrimaries::Reserved => {
+                            ColorPrimaries::Unspecified
+                        }
+                        primaries => primaries,
+                    };
+                    params.color_trc =
+                        match ColorTransferCharacteristic::from_code_point(color.transfer) {
+                            ColorTransferCharacteristic::Reserved0
+                            | ColorTransferCharacteristic::Reserved => {
+                                ColorTransferCharacteristic::Unspecified
+                            }
+                            trc => trc,
+                        };
+                    params.color_space = ColorSpace::from_code_point(color.matrix);
+                    if let Some(full_range) = color.full_range {
+                        params.color_range = ColorRange::from_full_range(full_range);
+                    }
+                }
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
@@ -458,20 +542,46 @@ impl Demuxer for Mp4Demuxer {
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
 
-                // Edit list: trim encoder priming and padding from the
-                // decoded samples (FFmpeg's mov_fix_index skip_samples).
-                apply_edit_list(
-                    &mut samples,
-                    &tps.elst,
-                    movie_timescale,
-                    tps.timescale,
-                    stsd.sample_rate,
-                );
+                if fragmented {
+                    // The edit list's media time is the AAC decoder's
+                    // initial padding (mov_read_header): hand it over as the
+                    // first packets' trim, like FFmpeg's skip_samples.
+                    if codec_id == CodecId::Aac {
+                        let (_, start_time) =
+                            fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                        let mut priming =
+                            rescale_samples(start_time, stsd.sample_rate, tps.timescale);
+                        for sample in samples.iter_mut() {
+                            if priming == 0 {
+                                break;
+                            }
+                            let take = priming.min(sample.duration);
+                            sample.trim_start = sample.trim_start.saturating_add(take);
+                            priming -= take;
+                        }
+                    }
+                } else {
+                    // Edit list: trim encoder priming and padding from the
+                    // decoded samples (FFmpeg's mov_fix_index skip_samples).
+                    apply_edit_list(
+                        &mut samples,
+                        &tps.elst,
+                        movie_timescale,
+                        tps.timescale,
+                        stsd.sample_rate,
+                    );
+                }
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
-                stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
-                    .map_or(track_duration, |total| track_duration.min(total));
+                // The simple fragmented edit list does not shorten the
+                // stream; the fragments carry its duration.
+                stream.duration = if fragmented {
+                    track_duration
+                } else {
+                    edit_list_total(&tps.elst, movie_timescale, tps.timescale)
+                        .map_or(track_duration, |total| track_duration.min(total))
+                };
                 stream.nb_frames = nb_frames;
                 apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
@@ -583,6 +693,9 @@ impl Demuxer for Mp4Demuxer {
         pkt.pos = sample.offset as i64;
         if sample.is_keyframe {
             pkt.flags = PacketFlags::KEY;
+        }
+        if sample.is_disposable {
+            pkt.flags |= PacketFlags::DISPOSABLE;
         }
 
         // FFmpeg's mov_change_extradata(): when the sample description
@@ -758,8 +871,13 @@ fn parse_mvex(io: &mut BufferedIo, end_pos: u64, trex: &mut Vec<TrexEntry>) -> R
     Ok(())
 }
 
-/// Parse a `udta` box: the Nero chapter list (`chpl`) and the iTunes
-/// metadata (`meta/ilst`).
+/// Largest tag payload accepted from `udta`; metadata strings are tiny and a
+/// corrupt box must not trigger a huge allocation.
+const MAX_TAG_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Parse a `udta` box: the Nero chapter list (`chpl`), the iTunes metadata
+/// (`meta/ilst`) and QuickTime-style string tags (`mov_read_udta_string()` in
+/// FFmpeg's mov.c).
 fn parse_udta(
     io: &mut BufferedIo,
     end_pos: u64,
@@ -787,7 +905,7 @@ fn parse_udta(
                 }
             }
             b"meta" => parse_meta(io, box_end, metadata)?,
-            _ => {}
+            atom => parse_udta_string(io, box_end, atom, metadata)?,
         }
 
         let current = io.tell()?;
@@ -798,13 +916,62 @@ fn parse_udta(
     Ok(())
 }
 
-/// Parse an iTunes `meta` box (a full box holding `hdlr` and `ilst`).
+/// Parse one QuickTime-style `udta` string tag: 16-bit length, 16-bit
+/// language code, then the text. Falls back to the raw payload when the
+/// length field does not fit (mov_read_udta_string's "retry raw" path).
+fn parse_udta_string(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    atom: &[u8; 4],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    let Some((key, TagKind::Text)) = tag_info(atom) else {
+        return Ok(());
+    };
+    let start = io.tell()?;
+    let remaining = end_pos.saturating_sub(start);
+    if remaining <= 4 || remaining > MAX_TAG_SIZE {
+        return Ok(());
+    }
+    let len = io.read_u16be()? as u64;
+    let _lang = io.read_u16be()?;
+    let available = end_pos.saturating_sub(io.tell()?);
+    let text = if len <= available {
+        io.read_bytes(len as usize)?
+    } else {
+        io.seek(start)?;
+        io.read_bytes(remaining as usize)?
+    };
+    set_text(metadata, key, &text, false);
+    Ok(())
+}
+
+/// Parse an iTunes `meta` box inside `udta`. `meta` is a full box in ISO
+/// BMFF but a plain container in QuickTime, so scan for the `hdlr` child and
+/// parse boxes from there, like mov_read_meta().
 fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
-    io.skip(4)?; // version/flags
+    let mut word_pos = io.tell()?;
+    while word_pos + 8 <= end_pos {
+        io.seek(word_pos)?;
+        let word = io.read_u32be()?;
+        if &word.to_be_bytes() == b"hdlr" {
+            // Rewind to the size field of the hdlr box and parse children.
+            io.seek(word_pos.saturating_sub(4))?;
+            return parse_meta_children(io, end_pos, metadata);
+        }
+        word_pos += 4;
+    }
+    Ok(())
+}
+
+fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
-        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
-        let box_end = box_end.min(end_pos);
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
 
         if &header.box_type == b"ilst" {
             parse_ilst(io, box_end, metadata)?;
@@ -818,58 +985,20 @@ fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
     Ok(())
 }
 
-/// Parse an iTunes `ilst`: one atom per tag (`©nam` title, ...), each holding
-/// a `data` box whose payload is the value after the 4-byte type and locale
-/// fields. Key mapping follows FFmpeg's mov_read_udta_string().
+/// Parse an `ilst` box: one tag atom per metadata entry, each holding one or
+/// more `data` boxes (mov_read_ilst() and the iTunes branch of
+/// mov_read_udta_string()).
 fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
-        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
-        let box_end = box_end.min(end_pos);
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
 
-        let key = match &header.box_type {
-            b"\xa9nam" => Some("title"),
-            b"\xa9ART" => Some("artist"),
-            b"aART" => Some("album_artist"),
-            b"\xa9wrt" => Some("composer"),
-            b"\xa9alb" => Some("album"),
-            b"\xa9day" => Some("date"),
-            b"\xa9too" => Some("encoding_tool"),
-            b"\xa9cmt" => Some("comment"),
-            b"\xa9gen" => Some("genre"),
-            b"cprt" => Some("copyright"),
-            b"\xa9grp" => Some("grouping"),
-            b"\xa9lyr" => Some("lyrics"),
-            b"desc" => Some("description"),
-            b"ldes" => Some("synopsis"),
-            b"tvsh" => Some("show"),
-            b"tven" => Some("episode_id"),
-            b"tvnn" => Some("network"),
-            b"keyw" => Some("keywords"),
-            _ => None,
-        };
-        if let Some(key) = key {
-            while io.tell()? + 8 <= box_end {
-                let data_header = boxes::read_box_header(io)?;
-                let data_end = io
-                    .tell()?
-                    .saturating_sub(data_header.header_size as u64)
-                    .saturating_add(data_header.size)
-                    .min(box_end);
-                if &data_header.box_type == b"data" {
-                    let _type = io.read_u32be()?; // 1 = UTF-8
-                    let _locale = io.read_u32be()?;
-                    let len = data_end.saturating_sub(io.tell()?);
-                    let value = io.read_up_to(len as usize)?;
-                    if !value.is_empty() {
-                        metadata.set(key, String::from_utf8_lossy(&value).into_owned());
-                    }
-                }
-                let current = io.tell()?;
-                if current < data_end {
-                    io.skip(data_end - current)?;
-                }
-            }
+        if tag_info(&header.box_type).is_some() {
+            parse_ilst_tag(io, box_end, &header.box_type, metadata)?;
         }
 
         let current = io.tell()?;
@@ -878,6 +1007,137 @@ fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
         }
     }
     Ok(())
+}
+
+fn parse_ilst_tag(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    atom: &[u8; 4],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    let Some((key, kind)) = tag_info(atom) else {
+        return Ok(());
+    };
+    loop {
+        let remaining = end_pos.saturating_sub(io.tell()?);
+        if remaining < 8 {
+            break;
+        }
+        let data_size = io.read_u32be()? as u64;
+        let mut fourcc = [0u8; 4];
+        io.read_exact(&mut fourcc)?;
+        // A `data` box with a 16-byte header (size, tag, type, locale).
+        if &fourcc != b"data" || data_size < 16 || data_size > remaining || data_size > MAX_TAG_SIZE
+        {
+            break;
+        }
+        let data_type = io.read_u32be()?;
+        let _locale = io.read_u32be()?;
+        let payload = io.read_bytes((data_size - 16) as usize)?;
+        apply_ilst_value(metadata, key, kind, data_type, &payload);
+    }
+    Ok(())
+}
+
+/// Store one `data` payload under its metadata key, mirroring the value
+/// conversions of mov_read_udta_string().
+fn apply_ilst_value(
+    metadata: &mut Metadata,
+    key: &str,
+    kind: TagKind,
+    data_type: u32,
+    payload: &[u8],
+) {
+    match kind {
+        TagKind::Text => match data_type {
+            // 1 = UTF-8, 4 = UTF-8 sort; 0 is treated as text too.
+            0 | 1 | 4 => set_text(metadata, key, payload, true),
+            21 => {
+                if let Some(value) = be_int(payload) {
+                    metadata.set(key, value.to_string());
+                }
+            }
+            22 => {
+                if let Some(value) = be_uint(payload) {
+                    metadata.set(key, value.to_string());
+                }
+            }
+            23 if payload.len() >= 4 => {
+                let bits = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                metadata.set(key, format!("{:.6}", f32::from_bits(bits)));
+            }
+            _ => {}
+        },
+        TagKind::Int8 => {
+            if let Some(&value) = payload.first() {
+                metadata.set(key, value.to_string());
+            }
+        }
+        TagKind::Int8Bypass => {
+            if let Some(&value) = payload.get(3) {
+                metadata.set(key, value.to_string());
+            }
+        }
+        TagKind::TrackDisc => {
+            if payload.len() >= 4 {
+                let current = u16::from_be_bytes([payload[2], payload[3]]);
+                let total = if payload.len() >= 6 {
+                    u16::from_be_bytes([payload[4], payload[5]])
+                } else {
+                    0
+                };
+                let value = if total == 0 {
+                    current.to_string()
+                } else {
+                    format!("{current}/{total}")
+                };
+                metadata.set(key, value);
+            }
+        }
+    }
+}
+
+/// Store a text payload. iTunes tags append to an existing value with ';'
+/// (FFmpeg's AV_DICT_APPEND), QuickTime tags replace it.
+fn set_text(metadata: &mut Metadata, key: &str, bytes: &[u8], append: bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_end_matches('\0');
+    if text.is_empty() {
+        return;
+    }
+    if append && let Some(existing) = metadata.get(key) {
+        let joined = format!("{existing};{text}");
+        metadata.set(key, joined);
+        return;
+    }
+    metadata.set(key, text);
+}
+
+/// Big-endian signed integer of 1 to 4 bytes.
+fn be_int(payload: &[u8]) -> Option<i32> {
+    let len = payload.len().min(4);
+    if len == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &payload[..len] {
+        value = (value << 8) | byte as u32;
+    }
+    let bits = len as u32 * 8;
+    Some(((value << (32 - bits)) as i32) >> (32 - bits))
+}
+
+/// Big-endian unsigned integer of 1 to 4 bytes.
+fn be_uint(payload: &[u8]) -> Option<u32> {
+    let len = payload.len().min(4);
+    if len == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &payload[..len] {
+        value = (value << 8) | byte as u32;
+    }
+    Some(value)
 }
 
 fn parse_trak(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
@@ -1074,6 +1334,13 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"ctts" => {
                 tps.ctts = boxes::parse_ctts(io)?;
+            }
+            b"sdtp" => {
+                // Payload minus the 4-byte version/flags header is one byte
+                // per sample; there is no entry count.
+                let entries = usize::try_from(payload_size.saturating_sub(4))
+                    .map_err(|_| Error::InvalidData)?;
+                tps.sdtp = boxes::parse_sdtp(io, entries)?;
             }
             _ => {
                 let current = io.tell()?;
@@ -1456,6 +1723,7 @@ fn parse_trun(
             is_keyframe: sample_flags
                 & (FRAG_SAMPLE_FLAG_IS_NON_SYNC | FRAG_SAMPLE_FLAG_DEPENDS_YES)
                 == 0,
+            is_disposable: false,
             stsd_index: traf.stsd_id,
             trim_start: 0,
             trim_end: 0,
@@ -1504,15 +1772,7 @@ fn read_qt_chapters(
         if tps.is_video() {
             continue;
         }
-        let samples = build_sample_index(
-            &tps.stts,
-            &tps.stsc,
-            tps.fixed_sample_size,
-            &tps.sample_sizes,
-            &tps.chunk_offsets,
-            &tps.sync_samples,
-            &tps.ctts,
-        );
+        let samples = build_sample_index(&tps.sample_tables());
         if samples.is_empty() {
             continue;
         }
@@ -1676,6 +1936,42 @@ fn edit_list_total(elst: &[boxes::ElstEntry], movie_timescale: u32, timescale: u
             })
             .sum(),
     )
+}
+
+/// Edit-list times of a fragmented track, mirroring FFmpeg's
+/// `mov_build_index()` when `advanced_editlist` is disabled (it always is for
+/// fragmented MP4): `(time_offset, start_time)` in track timescale units.
+///
+/// `time_offset` is the media time of the first non-empty edit minus the
+/// duration of a leading empty edit; fragment timestamps are shifted by it.
+/// `start_time` is that media time itself, exposed as the AAC decoder's
+/// initial padding.
+fn fragment_edit_times(
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+) -> (i64, i64) {
+    if elst.is_empty() || movie_timescale == 0 || timescale == 0 {
+        return (0, 0);
+    }
+    let mut empty_duration = 0i64;
+    let mut start_time = 0i64;
+    let mut edit_start_index = 0usize;
+    for (i, edit) in elst.iter().enumerate() {
+        if i == 0 && edit.media_time == -1 {
+            // The first empty edit is the stream start relative to the
+            // presentation; its duration is in movie timescale units.
+            empty_duration = rescale_units(
+                edit.duration,
+                i64::from(timescale),
+                i64::from(movie_timescale),
+            );
+            edit_start_index = 1;
+        } else if i == edit_start_index && edit.media_time >= 0 {
+            start_time = edit.media_time;
+        }
+    }
+    (start_time.saturating_sub(empty_duration), start_time)
 }
 
 /// Translate an edit list into per-sample priming/padding trims.
@@ -1867,7 +2163,16 @@ mod tests {
         let stsc = [(1u32, 2u32, 1u32), (2, 2, 2)];
         let sizes = [10u32, 20, 30, 40];
         let chunks = [100u64, 200];
-        let samples = build_sample_index(&stts, &stsc, 0, &sizes, &chunks, &[], &[]);
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
 
         assert_eq!(samples.len(), 4);
         assert_eq!(samples[0].stsd_index, 1);
@@ -1880,6 +2185,114 @@ mod tests {
         assert_eq!(samples[3].offset, 230);
     }
 
+    #[test]
+    fn test_sample_index_marks_sdtp_disposable() {
+        // Three samples: sync, plain P, disposable B (sample_is_depended_on=NO).
+        let stts = [(3u32, 1u32)];
+        let stsc = [(1u32, 3u32, 1u32)];
+        let sizes = [10u32, 10, 10];
+        let chunks = [100u64];
+        let sync = [1u32];
+        let sdtp = [0x20u8, 0x10, 0x18];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &sdtp,
+        });
+
+        assert!(samples[0].is_keyframe);
+        assert!(!samples[0].is_disposable);
+        assert!(!samples[1].is_keyframe);
+        assert!(!samples[1].is_disposable);
+        assert!(!samples[2].is_keyframe);
+        assert!(samples[2].is_disposable);
+
+        // A short sdtp table leaves the uncovered samples non-disposable.
+        let short = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[0x20],
+        });
+        assert!(short.iter().all(|s| !s.is_disposable));
+    }
+
+    #[test]
+    fn test_sample_index_marks_stss_sync_samples() {
+        // Five samples, stss (1-indexed) at positions 1 and 4.
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let sync = [1u32, 4];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [true, false, false, true, false]
+        );
+
+        // Absent stss: every sample is a sync sample.
+        let absent = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert!(absent.iter().all(|s| s.is_keyframe));
+    }
+
+    #[test]
+    fn test_sample_index_stss_ffmpeg_quirks() {
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let build = |sync: &[u32]| {
+            build_sample_index(&SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: sync,
+                ctts: &[],
+                sdtp: &[],
+            })
+            .iter()
+            .map(|s| s.is_keyframe)
+            .collect::<Vec<_>>()
+        };
+
+        // mov_build_index() treats a table whose first entry is 0 as
+        // 0-indexed (key_off = 0), so [0, 3] marks samples 1 and 4.
+        assert_eq!(build(&[0, 3]), [true, false, false, true, false]);
+        // The stss cursor only advances on a match: an unsorted [4, 2] marks
+        // sample 4, then never finds the already-passed 2.
+        assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
+    }
+
     fn sample(dts: i64, duration: u32) -> SampleEntry {
         SampleEntry {
             offset: 0,
@@ -1888,6 +2301,7 @@ mod tests {
             cts_offset: 0,
             duration,
             is_keyframe: true,
+            is_disposable: false,
             stsd_index: 1,
             trim_start: 0,
             trim_end: 0,
@@ -1919,6 +2333,39 @@ mod tests {
         assert_eq!(samples[2].trim_end, 0);
         // Frame 3 is past the edit end: dropped.
         assert_eq!(samples[3].trim_start, 1024);
+    }
+
+    /// Fragmented edit lists only shift timestamps: media time minus a
+    /// leading empty edit is the offset, media time itself is the padding.
+    #[test]
+    fn test_fragment_edit_times() {
+        // AAC priming: one open-ended edit at 1024.
+        let priming = [boxes::ElstEntry {
+            duration: 0,
+            media_time: 1024,
+        }];
+        assert_eq!(fragment_edit_times(&priming, 1000, 44100), (1024, 1024));
+
+        // Start delay: empty edit of 1 s (movie timescale 1000) then the
+        // real edit at 0. The offset is negative, so timestamps move forward.
+        let delay = [
+            boxes::ElstEntry {
+                duration: 1000,
+                media_time: -1,
+            },
+            boxes::ElstEntry {
+                duration: 0,
+                media_time: 0,
+            },
+        ];
+        assert_eq!(
+            fragment_edit_times(&delay, 1000, 44100),
+            (-44100, 0),
+            "the empty edit is rescaled to track timescale"
+        );
+
+        // No edit list: no shift.
+        assert_eq!(fragment_edit_times(&[], 1000, 44100), (0, 0));
     }
 
     #[test]
@@ -1991,6 +2438,135 @@ mod tests {
         }
 
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn test_metadata_roundtrip() {
+        let path = "/tmp/oxmpeg_test_mp4_metadata_roundtrip.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        muxer.set_metadata("title", "Metadata Title").unwrap();
+        muxer.set_metadata("artist", "Some Artist").unwrap();
+        muxer.set_metadata("album", "An Album").unwrap();
+        muxer.set_metadata("comment", "A comment").unwrap();
+        muxer.set_metadata("date", "2026").unwrap();
+        muxer.set_metadata("genre", "Electronic").unwrap();
+        muxer.set_metadata("copyright", "(c) 2026").unwrap();
+        muxer.set_metadata("track", "3/11").unwrap();
+        muxer.set_metadata("disc", "1/2").unwrap();
+        muxer.set_metadata("media_type", "9").unwrap();
+        muxer.set_metadata("compilation", "1").unwrap();
+        muxer.set_metadata("episode_sort", "4").unwrap();
+        // ©too is read back under FFmpeg's demux name "encoder".
+        muxer.set_metadata("encoding_tool", "oxmpeg").unwrap();
+
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&[0xAA; 100]);
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 1;
+        pkt.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+
+        assert_eq!(header.metadata.get("title"), Some("Metadata Title"));
+        assert_eq!(header.metadata.get("artist"), Some("Some Artist"));
+        assert_eq!(header.metadata.get("album"), Some("An Album"));
+        assert_eq!(header.metadata.get("comment"), Some("A comment"));
+        assert_eq!(header.metadata.get("date"), Some("2026"));
+        assert_eq!(header.metadata.get("genre"), Some("Electronic"));
+        assert_eq!(header.metadata.get("copyright"), Some("(c) 2026"));
+        assert_eq!(header.metadata.get("track"), Some("3/11"));
+        assert_eq!(header.metadata.get("disc"), Some("1/2"));
+        assert_eq!(header.metadata.get("media_type"), Some("9"));
+        assert_eq!(header.metadata.get("compilation"), Some("1"));
+        assert_eq!(header.metadata.get("episode_sort"), Some("4"));
+        assert_eq!(header.metadata.get("encoder"), Some("oxmpeg"));
+
+        // ffprobe must see the same tags.
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                path,
+            ])
+            .output();
+        std::fs::remove_file(path).ok();
+        if let Ok(result) = output {
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            for expected in [
+                "\"title\": \"Metadata Title\"",
+                "\"artist\": \"Some Artist\"",
+                "\"album\": \"An Album\"",
+                "\"comment\": \"A comment\"",
+                "\"date\": \"2026\"",
+                "\"genre\": \"Electronic\"",
+                "\"track\": \"3/11\"",
+                "\"disc\": \"1/2\"",
+            ] {
+                assert!(
+                    stdout.contains(expected),
+                    "ffprobe output missing {expected}: {stdout}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_quicktime_udta_string() {
+        let path = "/tmp/oxmpeg_test_mp4_qt_udta.mp4";
+        let text = b"QuickTime Title";
+
+        // A QuickTime-style udta string: atom size, atom type, 16-bit string
+        // length, 16-bit language, then the text.
+        let mut content = Vec::new();
+        content.extend_from_slice(&((8 + 4 + text.len()) as u32).to_be_bytes());
+        content.extend_from_slice(b"\xa9nam");
+        content.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        content.extend_from_slice(&0x55C4u16.to_be_bytes());
+        content.extend_from_slice(text);
+
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        io.write_bytes(&content).unwrap();
+        io.flush().unwrap();
+        drop(io);
+
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mut metadata = Metadata::new();
+        let mut chapters = Vec::new();
+        parse_udta(&mut io, content.len() as u64, &mut chapters, &mut metadata).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(metadata.get("title"), Some("QuickTime Title"));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //!
 //! Pictures are coded as single-slice IDR I pictures, P pictures, or (with
 //! the `bframes` option) B pictures. The first picture is an IDR; later
-//! pictures are P pictures (unless the `gop` option asks for periodic IDRs)
+//! pictures are P pictures (unless the `gop` option asks for periodic IDRs,
+//! or `intra_refresh` replaces them with a rolling intra band)
 //! that predict from the decoded picture buffer, with B pictures between them
 //! when enabled. The `refs` option keeps several references and lets P
 //! partitions select among them by rate-distortion.
@@ -118,7 +119,20 @@
 //!   enabled an IDR lands on the first reference picture whose display index
 //!   is a multiple of `gop`, and the frames between the previous reference
 //!   and it are coded as a P chain (a B picture cannot reference a picture
-//!   the IDR flushes).
+//!   the IDR flushes). With `intra_refresh` the periodic IDRs are disabled
+//!   and `gop` only supplies the default refresh period.
+//! - `intra_refresh` (default off): rolling intra refresh instead of periodic
+//!   IDR pictures (x264's `--intra-refresh`). Every reference picture codes
+//!   one band of macroblock rows entirely intra and keeps the rest inter, so
+//!   the whole picture is refreshed once per cycle while the bitrate stays
+//!   smooth: no IDR flush, no keyframe spike, and a decoder joining mid-stream
+//!   converges within one cycle. A recovery point SEI marks the first picture
+//!   of every cycle (`exact_match_flag` 0: it is a hint, not a guarantee).
+//!   Progressive frame pictures only.
+//! - `intra_refresh_period` (default: `gop` when set, else 30): number of
+//!   reference pictures one full refresh cycle covers. The band is
+//!   `ceil(mb_height / period)` rows, so a period longer than the picture
+//!   height refreshes one row per picture.
 //! - `refs` (1..=8, default 1): reference frames kept in the DPB and activated
 //!   in P slices. Entries are the default list order (most recent first), so
 //!   no `ref_pic_list_modification` is signalled. B pictures still use one
@@ -143,6 +157,16 @@
 //!   rate-distortion cost is kept, so a bad fit is never trusted. Big wins on
 //!   fades (BD-rate -37% P-only, -16% with B pictures measured on a synthetic
 //!   fade), neutral on ordinary content. Progressive streams only.
+//! - `b_weight` (`0`/`1`, or `implicit`/`explicit`, default off): weighted
+//!   prediction for B pictures. `1`/`implicit` sets PPS
+//!   `weighted_bipred_idc = 2`: bi-predicted blocks derive their weights from
+//!   the POC distances of the two references (H.264 8.4.2.3.2).
+//!   `explicit` sets `weighted_bipred_idc = 1` and codes a
+//!   `pred_weight_table` in every B slice with luma and chroma weights fitted
+//!   from the source and each reference picture; each B picture is then coded
+//!   both with and without them and the lower rate-distortion cost is kept.
+//!   `explicit` is for progressive streams only (field-coded pairs and PAFF
+//!   are rejected).
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two

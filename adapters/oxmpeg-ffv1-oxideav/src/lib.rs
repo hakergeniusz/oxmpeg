@@ -106,10 +106,30 @@ fn encoder_params(b: &EncoderBuilder) -> OParams {
     p.width = Some(b.width);
     p.height = Some(b.height);
     p.pixel_format = Some(to_oxideav_pixel(b.pixel_format));
-    for (k, v) in b.options.iter() {
+    for (k, v) in encoder_options(b).iter() {
         p.options.insert(k, v);
     }
     p
+}
+
+/// The options of `b` that belong to FFV1's own encoder schema.
+///
+/// [`EncoderBuilder::options`] carries every codec-private option the caller
+/// parsed, including generic ones (`threads`, `q:v`, ...) aimed at other
+/// codecs. `oxideav-ffv1`'s encoder rejects keys outside its own schema with
+/// `unknown option`, so forward only the keys it declares - the same
+/// filtering the decode side gets from the crate's internal `own_options`.
+fn encoder_options(b: &EncoderBuilder) -> oxideav_core::CodecOptions {
+    let mut own = oxideav_core::CodecOptions::default();
+    for (key, value) in b.options.iter() {
+        if <oxideav_ffv1::Ffv1EncoderOptions as oxideav_core::CodecOptionsStruct>::SCHEMA
+            .iter()
+            .any(|field| field.name == key)
+        {
+            own.insert(key, value);
+        }
+    }
+    own
 }
 
 fn time_base(tb: Rational) -> oxideav_core::TimeBase {

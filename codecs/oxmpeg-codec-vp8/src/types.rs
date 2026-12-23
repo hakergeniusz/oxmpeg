@@ -114,7 +114,7 @@ pub struct Probabilities {
     pub golden: u8,
     pub pred16x16: [u8; 4],
     pub pred8x8c: [u8; 3],
-    /// [type][coeff_index][context][token]
+    /// `[type][coeff_index][context][token]`
     pub token: [[[[u8; 11]; 3]; 16]; 4],
     pub mvc: [[u8; 19]; 2],
     pub scan: [u8; 16],
@@ -140,9 +140,9 @@ impl Default for Probabilities {
 /// Per-segment quantiser multipliers (FFmpeg `VP8Context.qmat[seg]`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QMat {
-    /// [0] DC qmul, [1] AC qmul.
+    /// `[0]` DC qmul, `[1]` AC qmul.
     pub luma_qmul: [i32; 2],
-    /// [0] DC-only luma DC qmul, [1] AC qmul.
+    /// `[0]` DC-only luma DC qmul, `[1]` AC qmul.
     pub luma_dc_qmul: [i32; 2],
     pub chroma_qmul: [i32; 2],
 }

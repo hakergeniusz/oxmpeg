@@ -1,7 +1,7 @@
 # `oxmpeg-filter-crop`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_crop.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_crop.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

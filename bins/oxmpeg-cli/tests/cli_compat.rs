@@ -11,21 +11,24 @@
 mod cli;
 
 use cli::{
-    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputStreamInfo,
-    MapTarget, MetadataTarget, OptionScope, StreamMetadataEntry, apply_stream_metadata,
-    aresample_rate, build_graph, metadata_target_matches, parse_args_from, parse_filter_chain,
-    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_metadata_target,
-    parse_stream_label, parse_time, resolve_filter_complex,
+    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputMetadataView,
+    InputStreamInfo, MapTarget, MetadataMap, MetadataOption, MetadataSpec, OptionScope,
+    StreamSource, StreamSpec, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
+    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
+    resolve_filter_complex, resolve_output_metadata,
 };
-
+use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::frame::{Frame, FramePlane};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_filter_graph::FilterFormat;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 
 fn args(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|s| (*s).to_string()).collect()
@@ -613,6 +616,16 @@ fn frame_rate_values_are_parsed() {
 }
 
 #[test]
+fn subfps_option_is_parsed() {
+    let opts = ok(&["-subfps", "25", "-i", "in.sub", "out.srt"]);
+    assert_eq!(opts.subfps.as_deref(), Some("25"));
+    assert_eq!(opts.inputs, vec!["in.sub"]);
+    assert!(err(&["-subfps", "abc", "-i", "in.sub", "out.srt"]).contains("-subfps"));
+    // Unset by default.
+    assert_eq!(ok(&["-i", "in.sub", "out.srt"]).subfps, None);
+}
+
+#[test]
 fn video_filter_chains_are_parsed_into_named_options() {
     assert_eq!(
         parse_filter_chain("hflip,vflip", true).unwrap(),
@@ -673,7 +686,57 @@ fn video_filter_chains_are_parsed_into_named_options() {
             args: vec![("w".into(), "100".into()), ("h".into(), "80".into())],
         }]
     );
+    assert_eq!(
+        parse_filter_chain("hue=h=90:s=1.5", true).unwrap(),
+        vec![FilterSpec {
+            name: "hue".into(),
+            args: vec![("h".into(), "90".into()), ("s".into(), "1.5".into())],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("eq=contrast=2:brightness=0.3", true).unwrap(),
+        vec![FilterSpec {
+            name: "eq".into(),
+            args: vec![
+                ("contrast".into(), "2".into()),
+                ("brightness".into(), "0.3".into()),
+            ],
+        }]
+    );
     assert_eq!(parse_filter_chain("anull,copy", false).unwrap().len(), 2);
+}
+
+#[test]
+fn setpts_and_asetpts_chains_are_parsed() {
+    assert_eq!(
+        parse_filter_chain("setpts=PTS*2", true).unwrap(),
+        vec![FilterSpec {
+            name: "setpts".into(),
+            args: vec![("expr".into(), "PTS*2".into())],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("setpts=expr=PTS-STARTPTS:strip_fps=1", true).unwrap(),
+        vec![FilterSpec {
+            name: "setpts".into(),
+            args: vec![
+                ("expr".into(), "PTS-STARTPTS".into()),
+                ("strip_fps".into(), "1".into()),
+            ],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("asetpts=PTS*2", false).unwrap(),
+        vec![FilterSpec {
+            name: "asetpts".into(),
+            args: vec![("expr".into(), "PTS*2".into())],
+        }]
+    );
+    // setpts is a video filter and asetpts an audio filter.
+    assert!(parse_filter_chain("setpts=PTS", false).is_err());
+    assert!(parse_filter_chain("asetpts=PTS", true).is_err());
+    // Unknown option names are rejected like av_opt_set().
+    assert!(parse_filter_chain("setpts=bogus=1", true).is_err());
 }
 
 #[test]
@@ -684,6 +747,7 @@ fn unsupported_filter_chains_fail_clearly() {
         ("transpose=dir=banana", true),
         ("fps=abc", true),
         ("hflip=x", true),
+        ("hue=z=1", true),
         ("crop=w=1:bogus=2", true),
         ("hflip", false),
         ("", true),
@@ -726,7 +790,11 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
     assert!(has("threads", "4"));
     assert_eq!(
         opts.metadata,
-        vec![("title".to_string(), "demo".to_string())]
+        vec![MetadataOption {
+            spec: MetadataSpec::Global,
+            key: "title".to_string(),
+            value: "demo".to_string(),
+        }]
     );
     assert_eq!(opts.movflags, vec!["faststart"]);
     assert_eq!(
@@ -736,157 +804,149 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
 }
 
 #[test]
-fn metadata_stream_specifiers_are_parsed() {
+fn metadata_and_chapter_mapping_specifiers_are_parsed() {
     let opts = ok(&[
         "-i",
-        "in.wav",
+        "a.mkv",
+        "-i",
+        "b.mkv",
         "-metadata",
         "title=global",
         "-metadata:g",
-        "artist=someone",
+        "artist=second",
         "-metadata:s:a:0",
-        "language=eng",
-        "-metadata:s:a:0",
-        "title=English audio",
-        "-metadata:s:s:1",
-        "language=fra",
-        "-metadata:s:2",
-        "foo=bar",
-        "-metadata:s",
-        "comment=all",
+        "title=audio",
+        "-metadata:c:1",
+        "title=chapter",
+        "-map_metadata",
+        "1",
+        "-map_metadata:g",
+        "0",
+        "-map_metadata:s:a:0",
+        "1",
+        "-map_chapters",
+        "-1",
+        "out.mkv",
+    ]);
+    assert_eq!(opts.metadata.len(), 4);
+    assert_eq!(opts.metadata[0].spec, MetadataSpec::Global);
+    assert_eq!(opts.metadata[1].spec, MetadataSpec::Global);
+    assert_eq!(
+        opts.metadata[2].spec,
+        MetadataSpec::Stream(StreamSpec {
+            media_type: Some(MediaType::Audio),
+            index: Some(0),
+        })
+    );
+    assert_eq!(opts.metadata[3].spec, MetadataSpec::Chapter(Some(1)));
+    assert_eq!(opts.map_metadata.len(), 3);
+    assert_eq!(
+        opts.map_metadata[0],
+        MetadataMap {
+            out_spec: None,
+            input: 1,
+            in_spec: None,
+        }
+    );
+    assert_eq!(
+        opts.map_metadata[1],
+        MetadataMap {
+            out_spec: Some(MetadataSpec::Global),
+            input: 0,
+            in_spec: None,
+        }
+    );
+    assert_eq!(
+        opts.map_metadata[2],
+        MetadataMap {
+            out_spec: Some(MetadataSpec::Stream(StreamSpec {
+                media_type: Some(MediaType::Audio),
+                index: Some(0),
+            })),
+            input: 1,
+            in_spec: None,
+        }
+    );
+    assert_eq!(opts.map_chapters, Some(-1));
+}
+
+#[test]
+fn map_metadata_accepts_an_input_side_specifier() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-map_metadata",
+        "0:s:a:0",
+        "-map_chapters",
+        "0",
         "out.mkv",
     ]);
     assert_eq!(
-        opts.metadata,
-        vec![
-            ("title".to_string(), "global".to_string()),
-            ("artist".to_string(), "someone".to_string()),
-        ]
+        opts.map_metadata[0],
+        MetadataMap {
+            out_spec: None,
+            input: 0,
+            in_spec: Some(MetadataSpec::Stream(StreamSpec {
+                media_type: Some(MediaType::Audio),
+                index: Some(0),
+            })),
+        }
     );
-    let entry = |target, key: &str, value: &str| StreamMetadataEntry {
-        target,
-        key: key.to_string(),
-        value: value.to_string(),
-    };
-    assert_eq!(
-        opts.stream_metadata,
-        vec![
-            entry(
-                MetadataTarget::StreamType {
-                    media_type: MediaType::Audio,
-                    index: Some(0),
-                },
-                "language",
-                "eng"
-            ),
-            entry(
-                MetadataTarget::StreamType {
-                    media_type: MediaType::Audio,
-                    index: Some(0),
-                },
-                "title",
-                "English audio"
-            ),
-            entry(
-                MetadataTarget::StreamType {
-                    media_type: MediaType::Subtitle,
-                    index: Some(1),
-                },
-                "language",
-                "fra"
-            ),
-            entry(MetadataTarget::StreamIndex(2), "foo", "bar"),
-            entry(MetadataTarget::AllStreams, "comment", "all"),
-        ]
-    );
+    assert_eq!(opts.map_chapters, Some(0));
 }
 
 #[test]
-fn metadata_target_grammar() {
-    assert_eq!(parse_metadata_target("g").unwrap(), None);
-    assert_eq!(parse_metadata_target("").unwrap(), None);
-    assert_eq!(
-        parse_metadata_target("s").unwrap(),
-        Some(MetadataTarget::AllStreams)
-    );
-    assert_eq!(
-        parse_metadata_target("s:v").unwrap(),
-        Some(MetadataTarget::StreamType {
-            media_type: MediaType::Video,
-            index: None,
-        })
-    );
-    assert_eq!(
-        parse_metadata_target("s:a:3").unwrap(),
-        Some(MetadataTarget::StreamType {
-            media_type: MediaType::Audio,
-            index: Some(3),
-        })
-    );
-    assert_eq!(
-        parse_metadata_target("s:0").unwrap(),
-        Some(MetadataTarget::StreamIndex(0))
-    );
-    assert!(parse_metadata_target("x:0").is_err());
-    assert!(parse_metadata_target("s:a:x").is_err());
-    assert!(parse_metadata_target("s:a:0:1").is_err());
-}
-
-#[test]
-fn invalid_metadata_specifier_is_rejected() {
-    let opts = parse_args_from(&args(&["-i", "in.wav", "-metadata:x", "a=b", "out.mkv"]));
-    assert!(
-        opts.parse_error
-            .expect("expected an error")
-            .contains("metadata specifier")
-    );
-}
-
-#[test]
-fn stream_metadata_targets_output_streams() {
-    use oxmpeg_codec::decoder::CodecParameters;
-    use oxmpeg_core::codec_id::CodecId;
-    use oxmpeg_format::demuxer::Stream;
-
-    let stream = |codec_id, media_type| Stream::new(0, CodecParameters::new(codec_id, media_type));
-    let mut streams = vec![
-        stream(CodecId::Aac, MediaType::Audio),
-        stream(CodecId::SubSrt, MediaType::Subtitle),
-        stream(CodecId::Aac, MediaType::Audio),
-    ];
-    let entry = |target, key: &str, value: &str| StreamMetadataEntry {
-        target,
-        key: key.to_string(),
-        value: value.to_string(),
-    };
-    let entries = vec![
-        // Second audio stream (type-relative index counts audio only).
-        entry(
-            MetadataTarget::StreamType {
-                media_type: MediaType::Audio,
-                index: Some(1),
-            },
-            "language",
-            "fra",
-        ),
-        // Absolute stream index 1 (the subtitle).
-        entry(MetadataTarget::StreamIndex(1), "title", "subs"),
-        entry(MetadataTarget::AllStreams, "comment", "all"),
-    ];
-    apply_stream_metadata(&mut streams, &entries);
-
-    assert_eq!(streams[0].metadata.get("language"), None);
-    assert_eq!(streams[2].metadata.get("language"), Some("fra"));
-    assert_eq!(streams[1].metadata.get("title"), Some("subs"));
-    assert_eq!(streams[0].metadata.get("title"), None);
-    for stream in &streams {
-        assert_eq!(stream.metadata.get("comment"), Some("all"));
+fn invalid_metadata_and_chapter_specifiers_are_rejected() {
+    for bad in [
+        &["-i", "in.mp4", "-metadata:x", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-metadata:s:q", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-metadata:s:a:zero", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata:q", "0", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata", "nope", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata", "0:q", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_chapters", "nope", "out.mkv"][..],
+    ] {
+        let message = err(bad);
+        assert!(!message.is_empty(), "empty error for {bad:?}");
     }
+}
 
-    assert!(!metadata_target_matches(&entries[0].target, &streams, 0));
-    assert!(metadata_target_matches(&entries[0].target, &streams, 2));
-    assert!(metadata_target_matches(&entries[1].target, &streams, 1));
-    assert!(!metadata_target_matches(&entries[1].target, &streams, 2));
+#[test]
+fn map_metadata_is_parsed_with_ffmpeg_semantics() {
+    let opts = ok(&[
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "-map_metadata",
+        "1",
+        "-map_metadata:g",
+        "-1",
+        "out.mp4",
+    ]);
+    assert_eq!(
+        opts.map_metadata,
+        vec![
+            MetadataMap {
+                out_spec: None,
+                input: 1,
+                in_spec: None,
+            },
+            MetadataMap {
+                out_spec: Some(MetadataSpec::Global),
+                input: -1,
+                in_spec: None,
+            },
+        ]
+    );
+
+    // The input specifier may also sit in the value: infile:metadata_spec_in.
+    let opts = ok(&["-i", "a.mp4", "-map_metadata", "0:g", "out.mp4"]);
+    assert_eq!(opts.map_metadata[0].input, 0);
+    assert_eq!(opts.map_metadata[0].in_spec, Some(MetadataSpec::Global));
+
+    let msg = err(&["-i", "a.mp4", "-map_metadata", "x", "out.mp4"]);
+    assert!(msg.contains("-map_metadata"), "{msg}");
 }
 
 #[test]
@@ -1071,6 +1131,148 @@ fn rawvideo_to_h264_end_to_end() {
         decoded += 1;
     }
     assert_eq!(decoded, FRAMES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw Annex B NAL payloads (start code excluded, emulation prevention bytes
+/// kept), matching what a bitstream filter sees as `H2645NAL.raw_data`.
+fn raw_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = data[pos..].windows(3).position(|w| w == [0, 0, 1]) {
+        let start = pos + rel + 3;
+        let end = data[start..]
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .map(|e| start + e)
+            .unwrap_or(data.len());
+        if start < end {
+            nals.push(&data[start..end]);
+        }
+        pos = end;
+    }
+    nals
+}
+
+/// End-to-end `-bsf:v extract_extradata=remove=1` through the CLI binary:
+/// encode raw YUV to Annex B H.264, remux to Matroska with the filter, and
+/// check that SPS/PPS disappear from the muxed packets while a control run
+/// without the filter keeps them.
+#[test]
+fn extract_extradata_bsf_removes_parameter_sets_end_to_end() {
+    use std::process::Command;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-bsf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let encoded = dir.join("encoded.h264");
+    let filtered = dir.join("filtered.mkv");
+    let control = dir.join("control.mkv");
+
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_oxmpeg-cli");
+    let encode = Command::new(bin)
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "32x32",
+            "-framerate",
+            "25",
+            "-i",
+        ])
+        .arg(&input)
+        .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+        .arg(&encoded)
+        .output()
+        .unwrap();
+    assert!(
+        encode.status.success(),
+        "encode failed: {}",
+        String::from_utf8_lossy(&encode.stderr)
+    );
+
+    let encoded_data = std::fs::read(&encoded).unwrap();
+    let nals = raw_annex_b_nals(&encoded_data);
+    let sps = nals
+        .iter()
+        .find(|nal| nal[0] & 0x1f == 7)
+        .expect("encoded stream has an SPS");
+    let pps = nals
+        .iter()
+        .find(|nal| nal[0] & 0x1f == 8)
+        .expect("encoded stream has a PPS");
+    let sps_prefix = &sps[..sps.len().min(16)];
+    let pps_prefix = &pps[..pps.len().min(8)];
+    let vcl = nals
+        .iter()
+        .find(|nal| matches!(nal[0] & 0x1f, 1 | 5))
+        .expect("encoded stream has a slice");
+    let vcl_prefix = &vcl[..vcl.len().min(8)];
+
+    let remux = |bsf: &[&str], output: &std::path::Path| -> Vec<u8> {
+        let out = Command::new(bin)
+            .arg("-i")
+            .arg(&encoded)
+            .args(bsf)
+            .args(["-c", "copy", "-f", "matroska", "-y"])
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remux failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(output).unwrap()
+    };
+    let with_bsf = remux(&["-bsf:v", "extract_extradata=remove=1"], &filtered);
+    let without_bsf = remux(&[], &control);
+
+    let contains = |data: &[u8], needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        contains(&without_bsf, sps_prefix),
+        "control run should keep the SPS"
+    );
+    assert!(
+        contains(&without_bsf, pps_prefix),
+        "control run should keep the PPS"
+    );
+    assert!(
+        !contains(&with_bsf, sps_prefix),
+        "extract_extradata=remove=1 should strip the SPS"
+    );
+    assert!(
+        !contains(&with_bsf, pps_prefix),
+        "extract_extradata=remove=1 should strip the PPS"
+    );
+    // Slice data survives: the muxed stream still carries the encoded slices.
+    assert!(
+        contains(&with_bsf, vcl_prefix),
+        "extract_extradata=remove=1 should keep slice data"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1782,6 +1984,178 @@ fn cli_af_rate_change_works_end_to_end() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn cli_af_asetpts_keeps_audio_samples_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-asetpts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+
+    let samples: Vec<i16> = (0..4800)
+        .map(|i| ((i as f64 * 0.1).sin() * 8000.0) as i16)
+        .collect();
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "asetpts=PTS*2", "-c:a", "pcm_s16le", "-y"])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    // asetpts rewrites timestamps only: the PCM samples are untouched.
+    let bytes = std::fs::read(&output).unwrap();
+    let (channels, rate, data_len) = read_wav_info(&bytes);
+    assert_eq!((channels, rate), (1, 48000));
+    let expected: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    assert_eq!(data_len as usize, expected.len());
+    let data_start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    assert_eq!(
+        &bytes[data_start..data_start + data_len as usize],
+        &expected[..]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -vf setpts timestamp rewriting
+// ---------------------------------------------------------------------------
+
+/// Presentation timestamps stored in the per-frame headers of an IVF file,
+/// together with the file's time base.
+///
+/// IVF is used because it records each packet timestamp verbatim (unlike
+/// containers that reconstruct timestamps from frame durations), so the
+/// values are exactly what the filter chain produced.
+fn ivf_frame_pts(path: &std::path::Path) -> (Rational, Vec<i64>) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.starts_with(b"DKIF"), "not an IVF file");
+    // Header: 'DKIF', version, size, FourCC, w, h, rate (tb den), scale (tb num).
+    let rate = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let scale = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let mut pts = Vec::new();
+    let mut pos = 32; // IVF file header
+    while pos + 12 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let timestamp = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+        pts.push(timestamp as i64);
+        pos += 12 + size;
+    }
+    (Rational::new(scale as i32, rate as i32), pts)
+}
+
+/// Run system FFmpeg with `-vf <chain> -f framecrc` and return the time base
+/// and presentation timestamps of the filtered frames.
+///
+/// Returns `None` when FFmpeg is missing or fails (the caller skips).
+fn ffmpeg_framecrc_pts(input: &std::path::Path, chain: &str) -> Option<(Rational, Vec<i64>)> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(input)
+        .args(["-vf", chain, "-f", "framecrc", "-"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut time_base = None;
+    let mut pts = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("#tb 0: ") {
+            let (num, den) = rest.split_once('/').unwrap();
+            time_base = Some(Rational::new(num.parse().unwrap(), den.parse().unwrap()));
+        } else if !line.starts_with('#') && !line.is_empty() {
+            // stream_index, dts, pts, duration, size, crc
+            let pts_field = line.split(',').nth(2).unwrap().trim();
+            pts.push(pts_field.parse().unwrap());
+        }
+    }
+    Some((time_base?, pts))
+}
+
+/// `-vf setpts` end-to-end: the CLI rewrites timestamps exactly like FFmpeg's
+/// `setpts` on the same input.
+///
+/// The reference timestamps come from `ffmpeg -vf <chain> -f framecrc`, i.e.
+/// FFmpeg's own filter output, and the oxmpeg timestamps from an IVF file the
+/// CLI wrote after VP9 encoding. The two are compared in seconds because the
+/// framecrc encoder rescales frames to the stream frame rate.
+#[test]
+fn cli_vf_setpts_matches_ffmpeg_timestamps() {
+    use std::process::Command;
+
+    // FFmpeg generates the input and the reference timestamps.
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-setpts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.mp4");
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.5:size=32x32:rate=10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&input)
+        .status();
+    let Ok(status) = generated else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    if !status.success() {
+        // No libx264 in this FFmpeg build: nothing to compare against.
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    for chain in ["setpts=PTS*2", "setpts=PTS+50,setpts=PTS-STARTPTS"] {
+        let ivf = dir.join("out.ivf");
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .arg("-i")
+            .arg(&input)
+            .args(["-vf", chain, "-c:v", "vp9", "-f", "ivf", "-y"])
+            .arg(&ivf)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "oxmpeg-cli failed for {chain}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (ox_tb, ox_pts) = ivf_frame_pts(&ivf);
+        let (ref_tb, ref_pts) =
+            ffmpeg_framecrc_pts(&input, chain).expect("ffmpeg reference timestamps");
+        let ox_times: Vec<f64> = ox_pts.iter().map(|&p| p as f64 * ox_tb.to_f64()).collect();
+        let ref_times: Vec<f64> = ref_pts
+            .iter()
+            .map(|&p| p as f64 * ref_tb.to_f64())
+            .collect();
+        assert_eq!(ox_times.len(), ref_times.len(), "frame count for {chain}");
+        for (index, (ox, reference)) in ox_times.iter().zip(ref_times.iter()).enumerate() {
+            assert!(
+                (ox - reference).abs() < 1e-9,
+                "frame {index} timestamp for {chain}: oxmpeg {ox} vs ffmpeg {reference}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end through the CLI binary: -filter_complex
 // ---------------------------------------------------------------------------
@@ -1973,6 +2347,306 @@ fn cli_filter_complex_works_end_to_end() {
             "graph {graph:?}: stderr {stderr:?} lacks {needle:?}"
         );
     }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Encode through the CLI to MP4 and decode the result back with our own
+/// decoder: every encoded picture must come out.
+///
+/// The H.264 encoder emits Annex B access units while the MP4 sample entry
+/// carries avcC extradata (length-prefixed NAL units). A muxer that writes the
+/// samples verbatim makes the decoder read `00 00 00 01` as a 1-byte NAL and
+/// drop the stream entirely, which this test catches as a frame-count
+/// mismatch instead of an `Eof` deep inside a filter test.
+#[test]
+fn h264_mp4_encode_decode_roundtrip() {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_format::context::InputContext;
+
+    const FRAMES: u32 = 5;
+    let Some(sample) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-h264-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output_path = dir.join("roundtrip.mp4");
+    let frame_limit = FRAMES.to_string();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&sample)
+        .args(["-frames:v", frame_limit.as_str(), "-c:v", "h264", "-y"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut input = InputContext::open(output_path.to_str().unwrap()).expect("open mp4");
+    let (stream_index, codec_params) = input
+        .streams
+        .iter()
+        .find(|s| s.codec_params.media_type == MediaType::Video)
+        .map(|s| (s.index, s.codec_params.clone()))
+        .expect("video stream in mp4");
+    let mut decoder = DecoderBuilder::new(codec_params)
+        .open()
+        .expect("open decoder");
+    let mut decoded = 0;
+    loop {
+        let packet = match input.read_packet() {
+            Ok(packet) => packet,
+            Err(_) => break,
+        };
+        if packet.stream_index != stream_index {
+            continue;
+        }
+        decoder.send_packet(Some(&packet)).expect("send packet");
+        while decoder.receive_frame().is_ok() {
+            decoded += 1;
+        }
+    }
+    decoder.send_packet(None).expect("flush decoder");
+    while decoder.receive_frame().is_ok() {
+        decoded += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(decoded, FRAMES, "every encoded picture must decode back");
+}
+
+/// `-filter_complex_script` must parse to exactly the same graph as the same
+/// text passed inline, and a two-input overlay graph must resolve identically
+/// (this CLI rejects multi-input chains, so the error is the observable).
+#[test]
+fn filter_complex_script_parses_like_inline() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("graph.txt");
+    let graph = "[0:v][1:v]overlay=10:10[v]";
+    // A plain text file usually ends with a newline; the parser must not care.
+    std::fs::write(&script, format!("{graph}\n")).unwrap();
+    let path = script.to_str().unwrap();
+
+    let from_file = ok(&[
+        "-filter_complex_script",
+        path,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    let inline = ok(&[
+        "-filter_complex",
+        graph,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    assert_eq!(from_file.filter_complex, inline.filter_complex);
+    let parsed = from_file.filter_complex.as_ref().unwrap();
+
+    // Resolving the overlay graph fails the same way from both spellings.
+    let inputs = vec![
+        vec![InputStreamInfo {
+            index: 0,
+            media_type: MediaType::Video,
+        }],
+        vec![InputStreamInfo {
+            index: 0,
+            media_type: MediaType::Video,
+        }],
+    ];
+    let inline_resolved =
+        resolve_filter_complex(inline.filter_complex.as_ref().unwrap(), &[], &inputs);
+    let script_resolved = resolve_filter_complex(parsed, &[], &inputs);
+    assert_eq!(
+        format!("{inline_resolved:?}"),
+        format!("{script_resolved:?}"),
+        "inline and script graph must resolve identically"
+    );
+
+    // Both options share one slot: the last one wins, like repeated -vf.
+    let both = ok(&[
+        "-filter_complex",
+        "[0:v]hflip[a]",
+        "-filter_complex_script",
+        path,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    assert_eq!(both.filter_complex, inline.filter_complex);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Missing, empty and malformed graph files are reported cleanly instead of
+/// being silently treated as an empty filter graph.
+#[test]
+fn filter_complex_script_rejects_missing_and_bad_files() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-err-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let parse = |path: &std::path::Path| {
+        err(&[
+            "-filter_complex_script",
+            path.to_str().unwrap(),
+            "-i",
+            "in.mp4",
+            "out.mp4",
+        ])
+    };
+
+    let missing = dir.join("missing.txt");
+    let message = parse(&missing);
+    assert!(
+        message.contains("Could not read filter graph from"),
+        "{message}"
+    );
+    assert!(message.contains("missing.txt"), "{message}");
+
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let message = parse(&empty);
+    assert!(message.contains("filter graph file"), "{message}");
+    assert!(message.contains("is empty"), "{message}");
+
+    let blank = dir.join("blank.txt");
+    std::fs::write(&blank, " \n\t\n").unwrap();
+    let message = parse(&blank);
+    assert!(message.contains("is empty"), "{message}");
+
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, "[0:v]hflip[").unwrap();
+    let message = parse(&bad);
+    assert!(message.contains("Invalid filter graph"), "{message}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `-filter_script` is the file form of `-vf` / `-af`, including `:v` and `:a`.
+#[test]
+fn filter_script_reads_simple_chains() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("video.txt");
+    std::fs::write(&video, "hflip,vflip\n").unwrap();
+    let video_path = video.to_str().unwrap();
+
+    for option in ["-filter_script", "-filter_script:v"] {
+        let opts = ok(&[option, video_path, "-i", "in.mp4", "out.mp4"]);
+        let names: Vec<&str> = opts.video_filters.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["hflip", "vflip"], "{option}");
+        assert!(opts.audio_filters.is_empty(), "{option}");
+    }
+
+    let audio = dir.join("audio.txt");
+    std::fs::write(&audio, "anull\n").unwrap();
+    let opts = ok(&[
+        "-filter_script:a",
+        audio.to_str().unwrap(),
+        "-i",
+        "in.mp4",
+        "out.mp4",
+    ]);
+    assert!(opts.video_filters.is_empty());
+    assert_eq!(opts.audio_filters.len(), 1);
+    assert_eq!(opts.audio_filters[0].name, "anull");
+
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let message = err(&[
+        "-filter_script:v",
+        empty.to_str().unwrap(),
+        "-i",
+        "in.mp4",
+        "out.mp4",
+    ]);
+    assert!(message.contains("is empty"), "{message}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Inline `-filter_complex` and `-filter_complex_script` must produce
+/// byte-identical encoded output for the same graph.
+#[test]
+fn filter_complex_script_matches_inline_output_bytes() {
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let graph = "[0:v]hflip";
+    let script = dir.join("graph.txt");
+    std::fs::write(&script, format!("{graph}\n")).unwrap();
+
+    let run = |filter_args: &[&str], out_name: &str| -> Vec<u8> {
+        let output = dir.join(out_name);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                "32x32",
+                "-framerate",
+                "25",
+                "-i",
+            ])
+            .arg(&input)
+            .args(filter_args)
+            .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed for {filter_args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(&output).unwrap()
+    };
+
+    let inline = run(&["-filter_complex", graph], "inline.h264");
+    let from_script = run(
+        &["-filter_complex_script", script.to_str().unwrap()],
+        "script.h264",
+    );
+    assert!(!inline.is_empty(), "inline encode produced no output");
+    assert_eq!(
+        inline, from_script,
+        "-filter_complex_script must encode the same bytes as inline -filter_complex"
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2890,4 +3564,485 @@ fn probe_default_output_prints_ini_sections() {
     assert!(text.starts_with("[STREAM]\n"), "{text}");
     assert!(text.contains("\n[FORMAT]\n"), "{text}");
     assert!(text.contains("\nformat_name=wav\n"), "{text}");
+}
+
+// End-to-end: MicroDVD and SCC text subtitle demuxers through the CLI binary.
+// ---------------------------------------------------------------------------
+
+/// Demux a `.sub` / `.scc` text subtitle file through the CLI binary and return
+/// the SRT it writes.
+#[test]
+fn converts_microdvd_and_scc_subtitles_to_srt() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-subdemux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |input: &std::path::Path, output: &std::path::Path, extra: &[&str]| -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"));
+        command.args(extra).arg("-i").arg(input);
+        command.arg("-y").arg(output);
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed for {}: {}",
+            input.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(output).unwrap()
+    };
+
+    // MicroDVD with a frame rate header: 25 fps, frame n = n * 40 ms.
+    let sub = dir.join("in.sub");
+    std::fs::write(
+        &sub,
+        "{1}{1}25\n{25}{50}Hello|World\n{75}{100}Second line\n",
+    )
+    .unwrap();
+    let srt = run(&sub, &dir.join("from_sub.srt"), &[]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+    assert!(srt.contains("Hello\nWorld"), "{srt}");
+    assert!(srt.contains("00:00:03,000 --> 00:00:04,000"), "{srt}");
+    assert!(srt.contains("Second line"), "{srt}");
+
+    // Without a frame rate header, -subfps supplies the frame rate.
+    let no_fps = dir.join("nofps.sub");
+    std::fs::write(
+        &no_fps,
+        "{25}{50}Headerless\n{75}{100}Event\n{125}{150}Last\n",
+    )
+    .unwrap();
+    let srt = run(&no_fps, &dir.join("from_subfps.srt"), &["-subfps", "25"]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+    assert!(srt.contains("Headerless"), "{srt}");
+
+    // SCC: a pop-on caption "Hi" displayed at 1 s and erased at 3 s + 12
+    // frames (12 * 33 ms).
+    let scc = dir.join("in.scc");
+    std::fs::write(
+        &scc,
+        "Scenarist_SCC V1.0\r\n\r\n\
+00:00:01:00\t9420 9420 94ae 94ae 94d0 94d0 c8e9 942f\r\n\r\n\
+00:00:03:12\t942c 942c\r\n",
+    )
+    .unwrap();
+    let srt = run(&scc, &dir.join("from_scc.srt"), &[]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:03,396"), "{srt}");
+    assert!(srt.contains("Hi"), "{srt}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Encode SRT to MicroDVD (`.sub`) and remux MicroDVD to MicroDVD.
+#[test]
+fn writes_microdvd_subtitles() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-submux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // SRT -> MicroDVD: -subfps sets the frame rate of the output, frame n is
+    // n * 40 ms at 25 fps.
+    let srt = dir.join("in.srt");
+    std::fs::write(
+        &srt,
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n\
+         2\n00:00:03,000 --> 00:00:04,000\nSecond\nline\n",
+    )
+    .unwrap();
+    let sub = dir.join("out.sub");
+    run(&[
+        "-subfps".as_ref(),
+        "25".as_ref(),
+        "-i".as_ref(),
+        srt.as_os_str(),
+        "-y".as_ref(),
+        sub.as_os_str(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(&sub).unwrap(),
+        "{1}{1}25.000\n{25}{50}Hello\n{75}{100}Second|line\n"
+    );
+
+    // MicroDVD -> MicroDVD with -c:s copy: frame numbers, cue text and the
+    // frame rate header survive.
+    let copied = dir.join("copied.sub");
+    run(&[
+        "-i".as_ref(),
+        sub.as_os_str(),
+        "-c:s".as_ref(),
+        "copy".as_ref(),
+        "-y".as_ref(),
+        copied.as_os_str(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(&copied).unwrap(),
+        "{1}{1}25.000\n{25}{50}Hello\n{75}{100}Second|line\n"
+    );
+
+    // -subfps is only forwarded to the MicroDVD muxer; the SRT muxer must
+    // not reject it.
+    run(&[
+        "-subfps".as_ref(),
+        "25".as_ref(),
+        "-i".as_ref(),
+        srt.as_os_str(),
+        "-y".as_ref(),
+        dir.join("again.srt").as_os_str(),
+    ]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -vf colorspace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_parses_colorspace_filter_options() {
+    let specs = parse_filter_chain(
+        "colorspace=space=bt709:range=tv:ispace=smpte170m:irange=tv",
+        true,
+    )
+    .expect("colorspace must be in the -vf allowlist");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "colorspace");
+    assert_eq!(
+        specs[0].args,
+        vec![
+            ("space".to_string(), "bt709".to_string()),
+            ("range".to_string(), "tv".to_string()),
+            ("ispace".to_string(), "smpte170m".to_string()),
+            ("irange".to_string(), "tv".to_string()),
+        ]
+    );
+}
+
+/// `-vf colorspace` converts matrix and range end to end on a real sample.
+///
+/// The filter itself is verified bit-exactly against FFmpeg's yuv2yuv path in
+/// `tests/fate/tests/fate_filter_colorspace.rs`. Through the CLI the frame is
+/// decoded and re-encoded, so like the neighbouring filter tests the content
+/// comparison to FFmpeg uses the documented mean-absolute-error tolerance
+/// that covers codec rounding (the H.264 encoder runs at 50 Mbit/s).
+#[test]
+fn cli_vf_colorspace_works_end_to_end() {
+    let Some(sample) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-colorspace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output_path = dir.join("colorspace.mp4");
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&sample)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "colorspace=space=bt709:range=tv:ispace=smpte170m:irange=tv",
+            "-c:v",
+            "h264",
+            "-b:v",
+            "50M",
+            "-y",
+        ])
+        .arg(&output_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    let frame = decode_first_video_frame(&output_path);
+    let ours = frame_yuv420p_bytes(&frame);
+
+    // `fast=1` isolates the yuv2yuv path this port implements; matching
+    // primaries/trc keep FFmpeg's RGB pipeline a pass-through.
+    let chain = "colorspace=fast=1:ispace=smpte170m:irange=tv:iprimaries=bt709:itrc=bt709:\
+                 space=bt709:range=tv:primaries=bt709:trc=bt709";
+    let Some(reference) = ffmpeg_reference_yuv420p(&sample, chain) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    assert_eq!(ours.len(), reference.len(), "frame sizes differ");
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!("-vf colorspace mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+// Metadata / chapter mapping resolution
+// ---------------------------------------------------------------------------
+
+fn metadata(pairs: &[(&str, &str)]) -> Metadata {
+    let mut metadata = Metadata::new();
+    for (key, value) in pairs {
+        metadata.set(*key, *value);
+    }
+    metadata
+}
+
+fn test_stream(index: usize, media_type: MediaType, tags: &[(&str, &str)]) -> Stream {
+    let params = CodecParameters::new(CodecId::None, media_type);
+    let mut stream = Stream::new(index, params);
+    stream.metadata = metadata(tags);
+    stream
+}
+
+fn test_chapter(id: i64, title: &str) -> Chapter {
+    let mut chapter = Chapter::new(id, Rational::new(1, 1000), id * 1000, (id + 1) * 1000);
+    chapter.set_title(title);
+    chapter
+}
+
+/// Two inputs (global/stream/chapter tags) and one output audio stream taken
+/// from the second input.
+struct MappingFixture {
+    in0_global: Metadata,
+    in0_streams: Vec<Stream>,
+    in0_chapters: Vec<Chapter>,
+    in1_global: Metadata,
+    in1_streams: Vec<Stream>,
+    in1_chapters: Vec<Chapter>,
+    outputs: Vec<Stream>,
+}
+
+impl MappingFixture {
+    fn new() -> Self {
+        Self {
+            in0_global: metadata(&[("title", "A"), ("artist", "first")]),
+            in0_streams: vec![test_stream(0, MediaType::Audio, &[("title", "streamA")])],
+            in0_chapters: vec![test_chapter(0, "Intro")],
+            in1_global: metadata(&[("title", "B"), ("album", "second")]),
+            in1_streams: vec![test_stream(0, MediaType::Audio, &[("title", "streamB")])],
+            in1_chapters: vec![test_chapter(5, "BIntro")],
+            outputs: vec![test_stream(0, MediaType::Audio, &[])],
+        }
+    }
+
+    fn resolve(&mut self, opts: &CliOptions) -> oxmpeg_core::Result<(Metadata, Vec<Chapter>)> {
+        let inputs = [
+            InputMetadataView {
+                format: &self.in0_global,
+                streams: &self.in0_streams,
+                chapters: &self.in0_chapters,
+            },
+            InputMetadataView {
+                format: &self.in1_global,
+                streams: &self.in1_streams,
+                chapters: &self.in1_chapters,
+            },
+        ];
+        let sources = [StreamSource {
+            output: 0,
+            input_file: 1,
+            input_stream: 0,
+        }];
+        resolve_output_metadata(opts, &inputs, &mut self.outputs, &sources)
+    }
+}
+
+#[test]
+fn metadata_defaults_copy_global_stream_and_chapters() {
+    let opts = ok(&["-i", "a.mkv", "-i", "b.mkv", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    // Global metadata comes from the first input, stream metadata from the
+    // input stream the output stream was created from, chapters from the
+    // first input that has them.
+    assert_eq!(global.get("title"), Some("A"));
+    assert_eq!(global.get("artist"), Some("first"));
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamB"));
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].title(), Some("Intro"));
+}
+
+#[test]
+fn map_metadata_selects_another_input() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    // Only the global copy is remapped; stream metadata and chapters keep
+    // their defaults (FFmpeg's metadata_global_manual flag).
+    assert_eq!(global.get("title"), Some("B"));
+    assert_eq!(global.get("album"), Some("second"));
+    assert_eq!(global.get("artist"), None);
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamB"));
+    assert_eq!(chapters[0].title(), Some("Intro"));
+}
+
+#[test]
+fn map_metadata_minus_one_disables_every_copy() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "-1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    assert!(global.is_empty());
+    assert!(fixture.outputs[0].metadata.is_empty());
+    // Chapters are still copied, but without their metadata.
+    assert_eq!(chapters.len(), 1);
+    assert!(chapters[0].metadata.is_empty());
+}
+
+#[test]
+fn map_metadata_stream_specifier_copies_per_stream() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata:s:a:0",
+        "0:s:a:0",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, _) = fixture.resolve(&opts).unwrap();
+
+    // A stream-targeted map turns off the default stream copy, so the explicit
+    // source (input 0's first audio stream) wins over the stream the output
+    // was made from.
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamA"));
+    // Its global side is untouched, so the first input still provides it.
+    assert_eq!(global.get("title"), Some("A"));
+}
+
+#[test]
+fn map_metadata_explicit_stream_map_wins_over_default_copy() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "-map_metadata:s:a:0",
+        "0:s:a:0",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let _ = fixture.resolve(&opts).unwrap();
+    // The explicit stream map copies input 0's tag; the default copy from the
+    // second input must not overwrite it.
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamA"));
+}
+
+#[test]
+fn map_chapters_selects_the_input() {
+    let map_b = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (_, chapters) = fixture.resolve(&map_b).unwrap();
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].title(), Some("BIntro"));
+
+    let drop = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "-1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (_, chapters) = fixture.resolve(&drop).unwrap();
+    assert!(chapters.is_empty());
+
+    let invalid = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "7",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&invalid).is_err());
+}
+
+#[test]
+fn metadata_overrides_win_over_maps_and_later_wins() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "-metadata",
+        "title=Override",
+        "-metadata",
+        "title=Later",
+        "-metadata:s:a:0",
+        "artist=StreamTag",
+        "-metadata:c:0",
+        "title=ChapterOverride",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+    assert_eq!(global.get("title"), Some("Later"));
+    assert_eq!(global.get("album"), Some("second"));
+    assert_eq!(fixture.outputs[0].metadata.get("artist"), Some("StreamTag"));
+    assert_eq!(chapters[0].title(), Some("ChapterOverride"));
+}
+
+#[test]
+fn empty_metadata_value_removes_the_key() {
+    let opts = ok(&["-i", "a.mkv", "-metadata", "title=", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    let (global, _) = fixture.resolve(&opts).unwrap();
+    assert_eq!(global.get("title"), None);
+}
+
+#[test]
+fn metadata_maps_to_unknown_input_or_chapter_fail() {
+    let bad_input = ok(&["-i", "a.mkv", "-map_metadata", "3", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&bad_input).is_err());
+
+    let bad_chapter = ok(&["-i", "a.mkv", "-metadata:c:4", "title=x", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&bad_chapter).is_err());
 }

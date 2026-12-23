@@ -356,6 +356,35 @@ fn chroma_qp(qp: u8) -> u8 {
     }
 }
 
+/// Lower bound of `mb_qp_delta` (H.264 7.4.5): `-(26 + QpBdOffsetY / 2)`.
+/// The encoder is 8-bit only, so `QpBdOffsetY` is 0.
+pub(crate) const MB_QP_DELTA_MIN: i32 = -26;
+
+/// Upper bound of `mb_qp_delta` (H.264 7.4.5).
+pub(crate) const MB_QP_DELTA_MAX: i32 = 25;
+
+/// Clamps an `mb_qp_delta` to the H.264 7.4.5 range.
+fn clamp_mb_qp_delta(delta: i32) -> i32 {
+    delta.clamp(MB_QP_DELTA_MIN, MB_QP_DELTA_MAX)
+}
+
+/// `mb_qp_delta` that takes the running QP from `last_qp` to `qp`.
+///
+/// A QP pair inside 0..=51 can still differ by more than one delta may
+/// express (the range is asymmetric: -26..=25), so an out-of-range jump is a
+/// caller bug: a per-MB QP mode must clamp the QP it quantizes at before
+/// coding. It is a debug assertion here, and the release build writes the
+/// clamped value rather than an invalid bitstream.
+pub(crate) fn mb_qp_delta(last_qp: i32, qp: i32) -> i32 {
+    let delta = qp - last_qp;
+    debug_assert_eq!(
+        clamp_mb_qp_delta(delta),
+        delta,
+        "mb_qp_delta {delta} outside H.264 7.4.5 range for {last_qp} -> {qp}"
+    );
+    clamp_mb_qp_delta(delta)
+}
+
 /// Gathers the `N` top samples, `N` left samples and the top-left sample for
 /// intra prediction, using 128 (`Pixel::MID`) for unavailable neighbours,
 /// exactly like the decoder's `gather_top`/`gather_left`/`gather_top_left`.
@@ -721,6 +750,30 @@ impl PWeights {
     }
 }
 
+/// Which explicit weighted-prediction entry a motion-compensated partition
+/// applies (H.264 8.4.2.3.1).
+#[derive(Debug, Clone, Copy)]
+enum WpRef {
+    /// No explicit weighting: plain prediction, or the list-0 half of a
+    /// bi-predicted partition, whose weights the average applies.
+    None,
+    /// P picture: list-0 reference index into [`PWeights`].
+    P(u8),
+    /// B picture: list index (0 or 1) into the two [`PWeights`] tables.
+    B(usize),
+}
+
+impl WpRef {
+    /// `(list, reference)` this selector addresses in a weight table.
+    fn entry(self) -> Option<(usize, u8)> {
+        match self {
+            WpRef::None => None,
+            WpRef::P(reference) => Some((0, reference)),
+            WpRef::B(list) => Some((list, 0)),
+        }
+    }
+}
+
 /// Applies one weighted-prediction entry to a prediction rectangle:
 /// `Clip1((p * weight + (offset << denom) + round) >> denom)` (H.264
 /// 8.4.2.3.1). FFmpeg folds the offset before the shift exactly like this
@@ -942,6 +995,10 @@ pub struct MbCoder {
     /// indexed by list-0 reference. `None` in I/B pictures and when the
     /// encoder option is off.
     p_weights: Option<PWeights>,
+    /// Explicit weighted-prediction tables of a B picture (H.264 8.4.2.3.1),
+    /// indexed by list (0 = L0, 1 = L1). `None` in I/P pictures and when the
+    /// encoder option is off.
+    b_weights: Option<[PWeights; 2]>,
     /// Number of active list-0 reference pictures of the slice (1 unless the
     /// slice header overrides the PPS default).
     ref_count_l0: usize,
@@ -1020,6 +1077,12 @@ pub struct MbCoder {
     /// `None` outside PAFF field pictures, where the frame/MBAFF-field
     /// index domains apply.
     paff_ref_list: Option<Vec<(usize, u8)>>,
+    /// Macroblock rows the encoder forces to intra coding even in P pictures
+    /// (intra refresh): one flag per macroblock in raster order. Inter
+    /// candidates are not tried for a forced macroblock, so the band is
+    /// guaranteed to be intra; the intra modes still compete by
+    /// rate-distortion among themselves.
+    forced_intra: Option<Vec<bool>>,
 }
 
 /// How MBAFF macroblock pairs choose between frame and field decoding.
@@ -1103,6 +1166,7 @@ impl MbCoder {
             b8dir,
             bi_weight: None,
             p_weights: None,
+            b_weights: None,
             ref_count_l0: 1,
             max_ref_l0: 0,
             direct_spatial: true,
@@ -1129,7 +1193,19 @@ impl MbCoder {
             field_inter_mbs: 0,
             direct8_ok: true,
             paff_ref_list: None,
+            forced_intra: None,
         }
+    }
+
+    /// Writes `mb_qp_delta` (H.264 7.4.5) and advances the running QP.
+    ///
+    /// QP is constant within a slice, so the delta is 0 today. Clamping keeps
+    /// a future per-MB QP mode from writing a value outside the spec range,
+    /// and the running QP follows the QP the decoder reconstructs.
+    fn write_mb_qp_delta(&mut self, bw: &mut BitWriter) {
+        let delta = mb_qp_delta(self.last_qp, i32::from(self.qp));
+        bw.put_se(delta);
+        self.last_qp += delta;
     }
 
     /// Enables MBAFF pair syntax: CAVLC then writes
@@ -1159,6 +1235,22 @@ impl MbCoder {
     /// MBAFF field index domain.
     pub fn set_paff_ref_list(&mut self, list: Vec<(usize, u8)>) {
         self.paff_ref_list = Some(list);
+    }
+
+    /// Forces the macroblocks selected by `mask` (raster order) to intra
+    /// coding: intra refresh codes a moving band of macroblock rows as intra
+    /// in P pictures so the picture is progressively refreshed without IDR
+    /// bitrate spikes.
+    pub fn set_forced_intra(&mut self, mask: Vec<bool>) {
+        debug_assert_eq!(mask.len(), self.is_intra.len());
+        self.forced_intra = Some(mask);
+    }
+
+    /// Whether the macroblock at `(mb_x, mb_y)` is forced to intra coding.
+    fn is_forced_intra(&self, mb_x: usize, mb_y: usize) -> bool {
+        self.forced_intra
+            .as_ref()
+            .is_some_and(|mask| mask[mb_y * self.mb_width + mb_x])
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -2121,8 +2213,7 @@ impl MbCoder {
         let cbp = coded.luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma blocks in H.264 block scan order (DC is coded in its block).
@@ -2273,8 +2364,7 @@ impl MbCoder {
         let cbp = luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // 8x8 luma coefficients, four 4x4 scans each, in H.264 block scan
@@ -2645,8 +2735,7 @@ impl MbCoder {
             + 12 * u32::from(coded.luma_cbp != 0);
         bw.put_ue(mb_type + mb_type_offset);
         bw.put_ue(u32::from(coded.chroma_mode));
-        bw.put_se(i32::from(self.qp) - self.last_qp);
-        self.last_qp = i32::from(self.qp);
+        self.write_mb_qp_delta(bw);
 
         // Luma DC in the macroblock's coefficient scan order.
         let scan = coeff_scan_4x4(self.is_field(mb_x, mb_y));
@@ -2848,6 +2937,9 @@ impl MbCoder {
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let skip_mv = mvpred::predict_mv_skip_full(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
         );
@@ -2857,7 +2949,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -2866,23 +2958,26 @@ impl MbCoder {
         let mut best_ssd = skip_ssd;
 
         // P_L0_16x16 trial.
-        let state = self.save_state(bw, recon, mb_x, mb_y);
-        let start = bw.bits_written();
-        let inter_ssd = self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = bw.bits_written() - start;
-        self.restore_state(bw, recon, mb_x, mb_y, state);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let inter_ssd =
+                self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // P_16x8 / P_8x16 trials: two 16x8 or 8x16 partitions, each with its
         // own MV and directional median predictor (H.264 8.4.1.3.2).
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, ssd, parts) =
                     self.try_p16(bw, source, recon, refs, mb_x, mb_y, best_mv, split);
@@ -2915,7 +3010,8 @@ impl MbCoder {
         // P_8x8 decision that already wins with plain 8x8 partitions, so a
         // marginal split cannot drag the picture below the 16x16 coding.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8
+        if !forced
+            && self.p8x8
             && !self.is_field(mb_x, mb_y)
             && let (p8_cost, p8_ssd, plans) =
                 self.try_p8x8(bw, source, recon, refs, mb_x, mb_y, best_mv, false)
@@ -3209,7 +3305,9 @@ impl MbCoder {
     }
 
     /// Luma and chroma motion compensation of one 16x16 macroblock into
-    /// `recon`, using the decoder's interpolation kernels.
+    /// `recon`, using the decoder's interpolation kernels. `b_list` selects
+    /// the explicit B weight table of a single-list prediction (list 0 or 1);
+    /// `None` codes plain prediction or the list-0 half of a bi-predicted one.
     fn mc_mb(
         &mut self,
         recon: &mut PaddedPlanes,
@@ -3217,8 +3315,10 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         mv: [i16; 2],
+        b_list: Option<usize>,
     ) {
-        self.mc_partition(recon, reference, mb_x, mb_y, 0, 0, 16, 16, mv, None);
+        let weight = b_list.map_or(WpRef::None, WpRef::B);
+        self.mc_partition(recon, reference, mb_x, mb_y, 0, 0, 16, 16, mv, weight);
     }
 
     /// Motion compensation of one 16x16 macroblock with a raw reference
@@ -3249,8 +3349,9 @@ impl MbCoder {
     }
 
     /// Averages the list-1 prediction of one partition into `recon`, which
-    /// already holds the list-0 prediction, with the decoder's rounding
-    /// `(a + b + 1) >> 1` (unweighted bi-prediction).
+    /// already holds the list-0 prediction: the explicit B weights when the
+    /// picture signals them, else the implicit POC weight, else the plain
+    /// rounded average `(a + b + 1) >> 1`.
     #[allow(clippy::too_many_arguments)]
     fn mc_partition_avg(
         &mut self,
@@ -3283,8 +3384,23 @@ impl MbCoder {
             &mut self.mc_scratch,
         );
         let offset = (mb_y * 16 + y4 * 4) * self.luma_stride + mb_x * 16 + x4 * 4;
-        let weight = self.bi_weight;
-        if let Some(w0) = weight {
+        if let Some(tables) = &self.b_weights {
+            let (w0, o0, d0) = tables[0].luma_at(0);
+            let (w1, o1, d1) = tables[1].luma_at(0);
+            debug_assert_eq!(d0, d1);
+            biweight_inplace(
+                &mut recon.luma[offset..],
+                self.luma_stride,
+                &tmp,
+                w,
+                w,
+                h,
+                d0,
+                w0,
+                w1,
+                o0 + o1,
+            );
+        } else if let Some(w0) = self.bi_weight {
             weighted_avg_inplace(
                 &mut recon.luma[offset..],
                 self.luma_stride,
@@ -3307,7 +3423,7 @@ impl MbCoder {
             } else {
                 (&mut recon.cr, &reference.cr)
             };
-            if let Some(w0) = weight {
+            if self.b_weights.is_some() || self.bi_weight.is_some() {
                 let mut ctmp = [0u8; 128];
                 mc_chroma(
                     &mut ctmp,
@@ -3323,15 +3439,33 @@ impl MbCoder {
                     self.pic_width / 2,
                     self.pic_height / 2,
                 );
-                weighted_avg_inplace(
-                    &mut dst[chroma_offset..],
-                    self.chroma_stride,
-                    &ctmp,
-                    w / 2,
-                    w / 2,
-                    h / 2,
-                    w0,
-                );
+                if let Some(tables) = &self.b_weights {
+                    let (w0, o0, d0) = tables[0].chroma_at(0, plane);
+                    let (w1, o1, d1) = tables[1].chroma_at(0, plane);
+                    debug_assert_eq!(d0, d1);
+                    biweight_inplace(
+                        &mut dst[chroma_offset..],
+                        self.chroma_stride,
+                        &ctmp,
+                        w / 2,
+                        w / 2,
+                        h / 2,
+                        d0,
+                        w0,
+                        w1,
+                        o0 + o1,
+                    );
+                } else {
+                    weighted_avg_inplace(
+                        &mut dst[chroma_offset..],
+                        self.chroma_stride,
+                        &ctmp,
+                        w / 2,
+                        w / 2,
+                        h / 2,
+                        self.bi_weight.unwrap_or(32),
+                    );
+                }
             } else {
                 mc_chroma_avg(
                     &mut dst[chroma_offset..],
@@ -4376,7 +4510,7 @@ impl MbCoder {
         w: usize,
         h: usize,
         mv: [i16; 2],
-        weight_ref: Option<u8>,
+        weight_ref: WpRef,
     ) {
         let (px, py, dx, dy) =
             mv_to_ref_pos_luma(mv, mb_x as u32, mb_y as u32, part_x as u32, part_y as u32);
@@ -4421,7 +4555,9 @@ impl MbCoder {
                 self.pic_height / 2,
             );
         }
-        if let (Some(reference), Some(pw)) = (weight_ref, &self.p_weights) {
+        if let Some((list, reference)) = weight_ref.entry()
+            && let Some(pw) = self.wp_table(list)
+        {
             let (lw, lo, ld) = pw.luma_at(reference);
             weight_rect(
                 &mut recon.luma[offset..],
@@ -4464,7 +4600,11 @@ impl MbCoder {
         mv: [i16; 2],
         raw_ref: u8,
     ) {
-        let weight_ref = self.p_weights.as_ref().map(|_| raw_ref);
+        let weight_ref = if self.p_weights.is_some() {
+            WpRef::P(raw_ref)
+        } else {
+            WpRef::None
+        };
         if self.is_field(mb_x, mb_y) {
             let (_, parity) = self.ref_field_parts(raw_ref, mb_x, mb_y);
             self.mc_partition_field(
@@ -4499,7 +4639,7 @@ impl MbCoder {
         h: usize,
         mv: [i16; 2],
         parity: u8,
-        weight_ref: Option<u8>,
+        weight_ref: WpRef,
     ) {
         debug_assert!(matches!(parity, 1 | 2));
         let luma = self.luma_view(mb_x, mb_y);
@@ -4561,7 +4701,9 @@ impl MbCoder {
                 self.pic_height / 4,
             );
         }
-        if let (Some(reference), Some(pw)) = (weight_ref, &self.p_weights) {
+        if let Some((list, reference)) = weight_ref.entry()
+            && let Some(pw) = self.wp_table(list)
+        {
             let (lw, lo, ld) = pw.luma_at(reference);
             weight_rect(&mut recon.luma[dst..], luma.stride, w, h, lw, lo, ld);
             for (plane, buf) in [&mut recon.cb, &mut recon.cr].into_iter().enumerate() {
@@ -4957,8 +5099,7 @@ impl MbCoder {
             bw.put_bit(false); // transform_size_8x8_flag: inter uses 4x4 here
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma residual blocks in H.264 block scan order.
@@ -5004,8 +5145,7 @@ impl MbCoder {
             bw.put_bit(true); // transform_size_8x8_flag
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         let mb_width = self.mb_width;
@@ -5857,6 +5997,9 @@ impl MbCoder {
         }
         self.sync_mv_field(mb_x, mb_y);
         cabac.set_cur_field(self.is_field(mb_x, mb_y));
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
@@ -5868,7 +6011,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -5878,19 +6021,21 @@ impl MbCoder {
         let mut best_mode = 0u8;
 
         // P_L0_16x16 trial.
-        let checkpoint = cabac.checkpoint(mb_x, mb_y);
-        let start = cabac.bits_written();
-        let state = self.save_samples(recon, mb_x, mb_y);
-        let inter_ssd =
-            self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = cabac.bits_written() - start;
-        self.restore_samples(recon, mb_x, mb_y, state);
-        cabac.rollback(checkpoint);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let inter_ssd =
+                self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // I_16x16 trial.
@@ -5913,7 +6058,7 @@ impl MbCoder {
         // sub-partitions. Its reconstruction must also beat the incumbent to
         // win, so a marginal rate win cannot lower PSNR.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p8x8 && !self.is_field(mb_x, mb_y) {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
@@ -5986,7 +6131,7 @@ impl MbCoder {
         // P_16x8 / P_8x16 trials.
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, _, parts) =
                     self.try_p16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, split);
@@ -6320,6 +6465,22 @@ impl MbCoder {
         self.p_weights = Some(weights);
     }
 
+    /// Sets the explicit weighted-prediction tables of a B picture
+    /// (list 0 then list 1, H.264 8.4.2.3.1).
+    pub fn set_b_weights(&mut self, weights: [PWeights; 2]) {
+        self.b_weights = Some(weights);
+    }
+
+    /// Explicit weight table of `list` for the current picture: the B tables
+    /// when they are set, otherwise the P list-0 table.
+    fn wp_table(&self, list: usize) -> Option<&PWeights> {
+        match &self.b_weights {
+            Some(tables) => Some(&tables[list]),
+            None if list == 0 => self.p_weights.as_ref(),
+            None => None,
+        }
+    }
+
     /// Sets the slice's direct prediction mode and the POCs temporal direct
     /// scales with.
     pub fn set_direct(&mut self, spatial: bool, pocs: [i32; 3]) {
@@ -6397,7 +6558,17 @@ impl MbCoder {
                 if r0 >= 0 {
                     let parity = self.field_parity(r0 as u8, mb_y);
                     self.mc_partition_field(
-                        recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0, parity, None,
+                        recon,
+                        past,
+                        mb_x,
+                        mb_y,
+                        x4,
+                        y4,
+                        4,
+                        4,
+                        mv0,
+                        parity,
+                        WpRef::None,
                     );
                 }
                 if r1 >= 0 {
@@ -6408,20 +6579,33 @@ impl MbCoder {
                         );
                     } else {
                         self.mc_partition_field(
-                            recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1, parity, None,
+                            recon,
+                            future,
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            4,
+                            4,
+                            mv1,
+                            parity,
+                            WpRef::None,
                         );
                     }
                 }
                 continue;
             }
             if r0 >= 0 {
-                self.mc_partition(recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0, None);
+                // A bi-predicted block's list-0 half stays plain: the
+                // weights are applied when list 1 is averaged in.
+                let weight = if r1 >= 0 { WpRef::None } else { WpRef::B(0) };
+                self.mc_partition(recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0, weight);
             }
             if r1 >= 0 {
                 if r0 >= 0 {
                     self.mc_partition_avg(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1);
                 } else {
-                    self.mc_partition(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1, None);
+                    self.mc_partition(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1, WpRef::B(1));
                 }
             }
         }
@@ -6762,7 +6946,7 @@ impl MbCoder {
                     h4 * 4,
                     part.mv0,
                     parity,
-                    None,
+                    WpRef::None,
                 );
             }
             if part.use_l1 {
@@ -6792,13 +6976,18 @@ impl MbCoder {
                         h4 * 4,
                         part.mv1,
                         parity,
-                        None,
+                        WpRef::None,
                     );
                 }
             }
             return;
         }
         if part.use_l0 {
+            let weight = if part.use_l1 {
+                WpRef::None
+            } else {
+                WpRef::B(0)
+            };
             self.mc_partition(
                 recon,
                 past,
@@ -6809,7 +6998,7 @@ impl MbCoder {
                 w4 * 4,
                 h4 * 4,
                 part.mv0,
-                None,
+                weight,
             );
         }
         if part.use_l1 {
@@ -6826,7 +7015,7 @@ impl MbCoder {
                     w4 * 4,
                     h4 * 4,
                     part.mv1,
-                    None,
+                    WpRef::B(1),
                 );
             }
         }
@@ -7190,9 +7379,21 @@ impl MbCoder {
     ) -> u64 {
         if self.is_field(mb_x, mb_y) {
             let parity = self.field_parity(0, mb_y);
-            self.mc_partition_field(recon, past, mb_x, mb_y, 0, 0, 16, 16, mv, parity, None);
+            self.mc_partition_field(
+                recon,
+                past,
+                mb_x,
+                mb_y,
+                0,
+                0,
+                16,
+                16,
+                mv,
+                parity,
+                WpRef::None,
+            );
         } else {
-            self.mc_mb(recon, past, mb_x, mb_y, mv);
+            self.mc_mb(recon, past, mb_x, mb_y, mv, Some(0));
         }
         bw.put_ue(MB_TYPE_B_L0_16X16);
         write_ref_idx(bw, 0, self.active_ref_count(mb_x, mb_y));
@@ -7223,9 +7424,21 @@ impl MbCoder {
     ) -> u64 {
         if self.is_field(mb_x, mb_y) {
             let parity = self.field_parity(0, mb_y);
-            self.mc_partition_field(recon, future, mb_x, mb_y, 0, 0, 16, 16, mv, parity, None);
+            self.mc_partition_field(
+                recon,
+                future,
+                mb_x,
+                mb_y,
+                0,
+                0,
+                16,
+                16,
+                mv,
+                parity,
+                WpRef::None,
+            );
         } else {
-            self.mc_mb(recon, future, mb_x, mb_y, mv);
+            self.mc_mb(recon, future, mb_x, mb_y, mv, Some(1));
         }
         bw.put_ue(MB_TYPE_B_L1_16X16);
         write_ref_idx(bw, 0, self.active_ref_count(mb_x, mb_y));
@@ -7262,10 +7475,22 @@ impl MbCoder {
     ) -> u64 {
         if self.is_field(mb_x, mb_y) {
             let parity = self.field_parity(0, mb_y);
-            self.mc_partition_field(recon, past, mb_x, mb_y, 0, 0, 16, 16, mv0, parity, None);
+            self.mc_partition_field(
+                recon,
+                past,
+                mb_x,
+                mb_y,
+                0,
+                0,
+                16,
+                16,
+                mv0,
+                parity,
+                WpRef::None,
+            );
             self.mc_partition_field_avg(recon, future, mb_x, mb_y, 0, 0, 16, 16, mv1, parity);
         } else {
-            self.mc_mb(recon, past, mb_x, mb_y, mv0);
+            self.mc_mb(recon, past, mb_x, mb_y, mv0, None);
             self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
         }
         bw.put_ue(MB_TYPE_B_BI_16X16);
@@ -7664,7 +7889,7 @@ impl MbCoder {
         mb_y: usize,
         mv: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, past, mb_x, mb_y, mv);
+        self.mc_mb(recon, past, mb_x, mb_y, mv, Some(0));
         cabac.b_l0_16x16(mb_x, mb_y);
         let n = self
             .mv_ctx
@@ -7700,7 +7925,7 @@ impl MbCoder {
         mv0: [i16; 2],
         mv1: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, past, mb_x, mb_y, mv0);
+        self.mc_mb(recon, past, mb_x, mb_y, mv0, None);
         self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
         cabac.b_bi_16x16(mb_x, mb_y);
 
@@ -7750,7 +7975,7 @@ impl MbCoder {
         mb_y: usize,
         mv: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, future, mb_x, mb_y, mv);
+        self.mc_mb(recon, future, mb_x, mb_y, mv, Some(1));
         cabac.b_inter_type(mb_x, mb_y, 2);
         for blk in 0..16 {
             self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
@@ -8333,6 +8558,35 @@ fn weighted_avg_inplace(
     }
 }
 
+/// Weighted in-place average of a second prediction with explicit weights
+/// (H.264 8.4.2.3.1, FFmpeg `biweight_h264_pixels`,
+/// `h264dsp_template.c:63-92`):
+/// `dst = Clip1((dst * weight_dst + src * weight_src +
+/// (((offset_dst + offset_src + 1) | 1) << denom)) >> (denom + 1))`.
+#[allow(clippy::too_many_arguments)]
+fn biweight_inplace(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    denom: u32,
+    weight_dst: i32,
+    weight_src: i32,
+    offset: i32,
+) {
+    let offset = ((offset + 1) | 1) << denom;
+    for j in 0..h {
+        for i in 0..w {
+            let a = i32::from(dst[j * dst_stride + i]);
+            let b = i32::from(src[j * src_stride + i]);
+            let v = (a * weight_dst + b * weight_src + offset) >> (denom + 1);
+            dst[j * dst_stride + i] = v.clamp(0, 255) as u8;
+        }
+    }
+}
+
 /// Copies the 16x16 luma and 8x8 chroma samples of one macroblock from
 /// `source` to `recon`.
 fn copy_mb(
@@ -8353,5 +8607,37 @@ fn copy_mb(
         let row = chroma_v.at(cx, j);
         recon.cb[row..row + 8].copy_from_slice(&source.cb[row..row + 8]);
         recon.cr[row..row + 8].copy_from_slice(&source.cr[row..row + 8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H.264 7.4.5 bounds `mb_qp_delta` to -26..=25: every QP pair whose
+    /// difference already fits passes through unchanged.
+    #[test]
+    fn mb_qp_delta_passes_every_in_range_qp_pair() {
+        for last in 0..=51 {
+            for qp in 0..=51 {
+                let delta = qp - last;
+                if (MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&delta) {
+                    assert_eq!(mb_qp_delta(last, qp), delta, "{last} -> {qp}");
+                }
+            }
+        }
+    }
+
+    /// An out-of-range delta is clamped to the spec bounds (the release path;
+    /// debug builds assert first).
+    #[test]
+    fn out_of_range_mb_qp_delta_is_clamped() {
+        assert_eq!(clamp_mb_qp_delta(26), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(51), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(-27), MB_QP_DELTA_MIN);
+        assert_eq!(clamp_mb_qp_delta(-51), MB_QP_DELTA_MIN);
+        for delta in -100..=100 {
+            assert!((MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&clamp_mb_qp_delta(delta)));
+        }
     }
 }

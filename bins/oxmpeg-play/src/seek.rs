@@ -334,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn next_chapter_seek_lands_on_the_chapter_start() {
+        let starts = [0.0, 5.0, 12.0];
+        // PageUp while chapter 0 plays: current + 1 resolves to chapter 1's
+        // exact start, which is the timestamp the handler seeks to.
+        let current = current_chapter(&starts, 3.2).unwrap() as isize;
+        assert_eq!(chapter_target(&starts, current + 1), Some((1, 5.0)));
+        // PageDown from chapter 1 goes back to chapter 0's start.
+        let current = current_chapter(&starts, 6.0).unwrap() as isize;
+        assert_eq!(chapter_target(&starts, current - 1), Some((0, 0.0)));
+        // From before the first chapter, PageUp still lands on chapter 0.
+        let current = current_chapter(&starts, -1.0)
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        assert_eq!(chapter_target(&starts, current + 1), Some((0, 0.0)));
+    }
+
+    #[test]
     fn pause_state_matches_ffplay_step_semantics() {
         let mut p = PauseState::default();
         assert!(!p.is_paused());

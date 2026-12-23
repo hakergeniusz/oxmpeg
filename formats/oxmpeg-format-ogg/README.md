@@ -1,7 +1,7 @@
 # `oxmpeg-format-ogg`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/ogg/demuxer.c` plus the codec
+- FFmpeg reference: `FFmpeg/libavformat/ogg/demuxer.c` plus the codec
   mappings in `libavformat/ogg/mapping/{vorbis,opus,theora,flac,ogm,vp8}.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented

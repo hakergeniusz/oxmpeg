@@ -272,6 +272,12 @@ pub struct H264Decoder {
     /// structure with the same frame_num joins this picture instead of
     /// starting a new one (FFmpeg h264_field_start `first_field`).
     current_paff_first: Option<u8>,
+    /// FFmpeg `error_concealment` flags (default 3 = GUESS_MVS | DEBLOCK).
+    /// Non-zero enables the concealment pass for undecoded macroblocks.
+    error_concealment: i64,
+    /// FFmpeg `err_recognition` flags (default 0). `AV_EF_EXPLODE` turns a
+    /// NAL decode error into a returned error instead of a logged warning.
+    err_recognition: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +550,18 @@ impl H264Decoder {
             delayed_pics: Vec::new(),
             current_dpb_idx: None,
             current_paff_first: None,
+            error_concealment: params
+                .options
+                .get_i64("error_concealment")
+                .or_else(|| {
+                    // Debug override, same pattern as OXMPEG_NO_DEBLOCK: lets
+                    // tests A/B the concealment pass without recompiling.
+                    std::env::var("OXMPEG_ERROR_CONCEALMENT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                })
+                .unwrap_or(crate::conceal::DEFAULT_ERROR_CONCEALMENT),
+            err_recognition: params.options.get_i64("err_recognition").unwrap_or(0),
         };
 
         // Parse avcC extradata if present (MP4/NALFF format).
@@ -1615,9 +1633,23 @@ impl H264Decoder {
                             self.ref_list_l1.len(),
                         );
 
-                        // Pre-compute implicit weights for weighted_bipred_idc=2
+                        // Pre-compute implicit weights for weighted_bipred_idc=2.
+                        // MBAFF field tables need each reference's field POCs
+                        // (FFmpeg ref_list[16 + 2*i + p].poc = parent field POC).
                         if pps.weighted_bipred_idc == 2 {
-                            fdc.compute_implicit_weights();
+                            let field_poc = |list: &[RefListEntry]| -> Vec<[i32; 2]> {
+                                list.iter()
+                                    .map(|e| {
+                                        self.dpb
+                                            .get(e.dpb_idx)
+                                            .map(|d| d.field_poc)
+                                            .unwrap_or([0, 0])
+                                    })
+                                    .collect()
+                            };
+                            let l0 = field_poc(&self.ref_list_l0);
+                            let l1 = field_poc(&self.ref_list_l1);
+                            fdc.compute_implicit_weights(&l0, &l1);
                         }
 
                         // Field-aware temporal direct inputs (FFmpeg
@@ -1953,6 +1985,7 @@ impl H264Decoder {
                 dpb_idx,
                 pkt_pts,
                 second_field,
+                error_concealment: self.error_concealment != 0,
             }));
 
             self.in_flight_queue.push_back(InFlightFrame {
@@ -3886,6 +3919,11 @@ impl Decoder for H264Decoder {
                             nal_type = ?nalu.nal_type,
                             "NAL decode error"
                         );
+                        // FFmpeg decode_nal_units: `if (err < 0 &&
+                        // (avctx->err_recognition & AV_EF_EXPLODE)) goto end;`
+                        if self.err_recognition & crate::conceal::AV_EF_EXPLODE != 0 {
+                            return Err(e);
+                        }
                     }
                 }
 
@@ -4108,6 +4146,27 @@ mod tests {
         // The IDR slice has no MB data, so decode will fail and be skipped.
         // No frame should be produced.
         assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
+    }
+
+    #[test]
+    fn err_recognition_explode_returns_nal_error() {
+        let mut params = make_params();
+        params.options.set("err_recognition", "8"); // AV_EF_EXPLODE
+        let mut decoder = H264Decoder::new(params).unwrap();
+
+        let sps_rbsp: &[u8] = &[0x42, 0x80, 0x1E, 0xF4, 0x0A, 0x0F, 0xC0];
+        let pps_rbsp = build_test_pps();
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67]);
+        stream.extend_from_slice(sps_rbsp);
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68]);
+        stream.extend_from_slice(&pps_rbsp);
+        // A slice header with no valid payload cannot be parsed.
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x00, 0x00, 0x00, 0x00]);
+
+        let pkt = Packet::from_slice(&stream);
+        assert!(decoder.send_packet(Some(&pkt)).is_err());
     }
 
     #[test]

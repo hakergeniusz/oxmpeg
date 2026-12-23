@@ -16,5 +16,8 @@ oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
 
+[dev-dependencies]
+md-5 = "0.10.6"
+
 [lints]
 workspace = true

@@ -18,9 +18,9 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 - **Bit-exact verification:** 281/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT). The two remaining CAVLC FMO vectors are a reference limitation: FFmpeg cannot decode FMO, while Oxmpeg matches the ITU/JM MD5s; see `H264.md` for details.
 - **Native decoders:** H.264 (281/283 four-suite vectors bit-exact), VP9 (226/226 vectors bit-exact), and HEVC (222/227 vectors bit-exact against FFmpeg; of the 5 remaining, 3 are vectors the reference itself cannot decode and 2 are damaged streams with thread-dependent reference output), plus VP8 (partial; see Limitations), MPEG-1/2 video, baseline MJPEG/JPEG, still-image WebP (VP8 + VP8L), and FLAC audio.
 - **Encoders:** native H.264, HEVC, VP9, AAC-LC, and lossless WebP still-image encoders, plus AV1 encoding via the rav1e adapter and Opus encoding via the rusty-opus adapter.
-- **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM (including H.264/HEVC tracks and subtitle tracks), MPEG-TS, Ogg, FLV, AVI, FLAC, MP3, AIFF, AC3, MXF (OP1a/OP-Atom), raw H.264/HEVC/MJPEG, and registered rawvideo. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM (including subtitle tracks), MPEG-TS, FLV, AVI, ADTS, MP3, FLAC, AIFF, AC3, WebP, and rawvideo. The complete registry is in the generated [support matrix](#support-matrix).
+- **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM (including H.264/HEVC tracks and subtitle tracks), MPEG-TS, HLS (HTTP Live Streaming playlists over file/http), Ogg, FLV, AVI, FLAC, MP3, AIFF, AU, VOC, AC3, MXF (OP1a/OP-Atom), raw H.264/HEVC/MJPEG, and registered rawvideo. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM (including subtitle tracks), MPEG-TS, FLV, AVI, ADTS, MP3, FLAC, AIFF, AU, VOC, AC3, WebP, and rawvideo. The complete registry is in the generated [support matrix](#support-matrix).
 - **Bitstream filters:** H.264 and HEVC MP4-to-Annex B, VP9 superframe merge/split, and AAC ADTS-to-ASC, with registry-driven initialization.
-- **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, and transpose filters.
+- **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, setpts/asetpts, and transpose filters.
 - **Adapters:** AV1 decoding through pure-Rust `rav1d` (the 30-clip decode corpus pass is on the unmerged `agent/av1-dec-corpus` branch, not in main or v0.3.0); audio through `symphonia`; AV1 encoding through `rav1e`; Opus encoding through `rusty-opus`; hardware decoding through the feature-gated NVDEC adapter (explicit-only, priority 40).
 - **Player:** `oxmpeg-play` renders video with wgpu and uses ffplay-style A/V sync.
 
@@ -48,6 +48,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `flv` | yes | yes | FLV (Flash Video) |
 | `h264` | yes | - | raw H.264 video |
 | `hevc` | yes | - | raw HEVC video |
+| `hls` | yes | yes | Apple HTTP Live Streaming |
 | `ivf` | yes | yes | IVF (On2/Google VP8/VP9 Container) |
 | `matroska` | - | yes | Matroska |
 | `mjpeg` | yes | - | raw MJPEG video |
@@ -62,6 +63,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `ogg` | yes | yes | Ogg |
 | `ogg_symphonia` | yes | - | OGG (Ogg container) [symphonia] |
 | `png` | yes | yes | PNG image |
+| `bmp` | yes | yes | BMP image |
 | `rawvideo` | yes | yes | raw video |
 | `srt` | yes | yes | SubRip subtitle |
 | `w64` | - | yes | Sony Wave64 |
@@ -88,6 +90,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `mpeg2video` | yes | - | MPEG-2 video |
 | `mpeg4_oxideav` | yes | yes | MPEG-4 Part 2 Video [pure-Rust oxideav-mpeg4video] |
 | `png` | yes† | yes | PNG image |
+| `bmp` | yes | yes | BMP (Windows and OS/2 bitmap) image |
 | `prores_oxideav` | yes | yes | ProRes Video [pure-Rust oxideav-prores] |
 | `vp8` | yes | yes† | VP8 Video |
 | `vp9` | yes | yes† | VP9 Video |
@@ -132,6 +135,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `pcm_u32be` | yes | yes | PCM unsigned 32-bit big-endian [symphonia] |
 | `pcm_u32le` | yes | yes | PCM unsigned 32-bit little-endian [symphonia] |
 | `pcm_u8` | yes | yes | PCM unsigned 8-bit [symphonia] |
+| `speex` | yes | - | Speex [native] |
 | `vorbis_oxideav` | - | yes | Vorbis Audio [pure-Rust vorbis-enc / aoTuV] |
 | `vorbis_symphonia` | yes | - | Vorbis [symphonia] |
 | `wavpack_symphonia` | yes | - | WavPack [symphonia] |
@@ -273,11 +277,12 @@ python3 scripts/suite_runner.py --suite all --format yuv420p \
   --check-snapshot --snapshot-dir test_suites/baselines
 ```
 
-For FATE tests that read external vectors, set the read-only asset paths first:
+For FATE tests that read external vectors, fetch them locally
+(`scripts/fetch-fate-suite.sh`, `scripts/fetch_jvt.py`) and point the harness at them:
 
 ```bash
-export FATE_SUITE=/var/cache/zstd5/wedeo-ref/fate-suite
-export JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors
+export FATE_SUITE=<fate-suite>
+export JVT_VECTORS=<jvt-vectors>
 ```
 
 More focused helpers live in `scripts/`: `conformance_full.py`, `framecrc_compare.py`, `regression_check.py`, `fate_cross_validate.py`, and `fetch_jvt.py`.
@@ -292,7 +297,7 @@ adapters/        pure-Rust external crates (rav1d, rav1e, symphonia)
 filters/         filter graph and individual filters
 bins/            oxmpeg-cli and oxmpeg-play
 tests/fate/      framecrc and FATE/JVT cross-validation harness
-scripts/         conformance runners, agent orchestration, crate factory
+scripts/         conformance runners, crate scaffolding, work-unit tooling
 ```
 
 Codecs, formats, filters, and bitstream filters register themselves with `inventory::submit!`, so there is no central codec enum to edit. Each work unit owns one crate. `scripts/new_crate.sh` creates a new work-unit crate, and `scripts/AGENT_PROTOCOL.md` documents the parallel-agent workflow used to build this fork.
@@ -318,7 +323,20 @@ The project is licensed under `LGPL-2.1-or-later`; see [COPYING.LGPLv2.1](COPYIN
 
 ## Credits
 
-- FFmpeg contributors: the original C implementations and FATE reference behavior.
-- Original oxmpeg contributors: the workspace design and initial Rust translation.
-- OxiMedia / COOLJAPAN OU (Team Kitasan): allocation guard helpers in `crates/oxmpeg-limits`.
-- All development in this fork: OpenCode.
+- **FFmpeg contributors**: the reference implementation. Most codec, format and
+  filter code here is a Rust translation of FFmpeg's C sources, and the FATE
+  vectors define bit-exact parity.
+- **[sharifhsn/wedeo](https://github.com/sharifhsn/wedeo)**: the upstream
+  project this fork started from (originally published as "Wedeo"). The
+  workspace layout, core traits, registry pattern and verification harness came
+  from it. This fork is [hakergeniusz/oxmpeg](https://github.com/hakergeniusz/oxmpeg).
+- **OxiMedia / COOLJAPAN OU (Team Kitasan)**: allocation guard helpers in
+  `crates/oxmpeg-limits` (Apache-2.0).
+- **Third-party Rust crates**: Symphonia (MPL-2.0), rav1d and rav1e
+  (BSD-2-Clause), rusty_h264 (BSD-2-Clause), rusty-opus and vorbis-enc
+  (BSD-3-Clause), the oxideav codecs (MIT), rubato (MIT), dcv-color-primitives
+  (MIT-0), bitflags and inventory (MIT OR Apache-2.0), tracing (MIT).
+  [CREDITS.md](CREDITS.md) lists every dependency with its license and
+  integration point.
+
+Development in this fork is AI-assisted, primarily with OpenCode.

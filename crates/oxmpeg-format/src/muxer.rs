@@ -72,6 +72,17 @@ pub trait Muxer: Send {
         Ok(())
     }
 
+    /// Set the URL the output was opened with (FFmpeg's
+    /// `AVFormatContext->url`).
+    ///
+    /// Multi-file muxers derive the location of their child files from it
+    /// (the HLS muxer writes segments next to the playlist, and the DASH
+    /// muxer writes segments next to the MPD). Additive default: a no-op, so
+    /// single-file muxers ignore it.
+    fn set_output_url(&mut self, _url: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Set the programs to write (FFmpeg's `AVFormatContext->programs`, filled
     /// from the input programs / stream mapping before
     /// `avformat_write_header()`).

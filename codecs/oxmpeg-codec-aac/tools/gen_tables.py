@@ -3,7 +3,7 @@
 
 Only table *values* are copied (they are ISO/IEC 14496-3 Huffman codebook and
 scalefactor-band tables).  Run against an FFmpeg checkout:
-    python3 gen_tables.py /var/cache/zstd5/ffmpeg-src-w61/libavcodec/aactab.c tables.rs
+    python3 gen_tables.py FFmpeg/libavcodec/aactab.c tables.rs
 """
 import re, sys
 

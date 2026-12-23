@@ -4,7 +4,10 @@
 //! subset oxmpeg needs: a plain GET request, byte-range seeking by reconnecting
 //! with a new `Range` header, chunked transfer decoding, bounded reconnects
 //! after a dropped or truncated response, and cooperative cancellation through
-//! [`Interrupt`].
+//! [`Interrupt`]. Custom request headers, a `Cookie` header and a `User-Agent`
+//! override are configured through [`HttpOptions`]; `Set-Cookie` values seen in
+//! responses are echoed back for the rest of the session (FFmpeg's `headers`,
+//! `cookies` and `user_agent` options).
 //!
 //! HTTPS runs the same HTTP framing over a rustls client. Certificate chain
 //! and hostname verification are ON by default (FFmpeg's `tls_verify`,
@@ -48,6 +51,8 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(20);
 /// Overall budget for one TLS handshake. Socket polls are short so an
 /// [`Interrupt`] is observed promptly; this bounds a peer that never finishes.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `User-Agent` sent when no override is configured (FFmpeg sends `Lavf/...`).
+const DEFAULT_USER_AGENT: &str = "oxmpeg";
 
 /// Return [`Error::Interrupted`] if the caller cancelled the transfer.
 fn check_interrupt(interrupt: &Option<Interrupt>) -> Result<()> {
@@ -119,6 +124,14 @@ pub struct HttpOptions {
     /// PEM CA bundle to trust instead of the system store (FFmpeg's
     /// `ca_file`/`cafile`). Ignored when `tls_verify` is false.
     pub ca_file: Option<PathBuf>,
+    /// Value of the `Cookie` request header (FFmpeg's `cookies`).
+    pub cookies: Option<String>,
+    /// Extra request headers, one `Name: value` per line separated by CRLF
+    /// (FFmpeg's `headers`). A header here replaces the built-in default with
+    /// the same name.
+    pub headers: Option<String>,
+    /// Value of the `User-Agent` request header (FFmpeg's `user_agent`).
+    pub user_agent: Option<String>,
 }
 
 impl Default for HttpOptions {
@@ -126,6 +139,9 @@ impl Default for HttpOptions {
         Self {
             tls_verify: true,
             ca_file: None,
+            cookies: None,
+            headers: None,
+            user_agent: None,
         }
     }
 }
@@ -146,6 +162,24 @@ impl HttpOptions {
     /// `ca_file`).
     pub fn with_ca_file(mut self, ca_file: impl Into<PathBuf>) -> Self {
         self.ca_file = Some(ca_file.into());
+        self
+    }
+
+    /// Send `cookies` as the `Cookie` request header (FFmpeg's `cookies`).
+    pub fn with_cookies(mut self, cookies: impl Into<String>) -> Self {
+        self.cookies = Some(cookies.into());
+        self
+    }
+
+    /// Add custom request headers, CRLF-separated (FFmpeg's `headers`).
+    pub fn with_headers(mut self, headers: impl Into<String>) -> Self {
+        self.headers = Some(headers.into());
+        self
+    }
+
+    /// Override the `User-Agent` request header (FFmpeg's `user_agent`).
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
         self
     }
 }
@@ -270,6 +304,111 @@ fn escape_path(path: &str) -> String {
     out
 }
 
+/// Session cookie store: pairs from the `cookies` option plus cookies
+/// captured from `Set-Cookie` responses, sent as one `Cookie` header.
+///
+/// FFmpeg models this as a newline-delimited `Set-Cookie` string plus an
+/// `AVDictionary`; a single ordered list of pairs gives the same behavior for
+/// the session-scoped, single-host case oxmpeg needs.
+#[derive(Debug, Default)]
+struct CookieJar {
+    /// `(name, value)` in send order; a repeated name updates in place.
+    entries: Vec<(String, String)>,
+}
+
+impl CookieJar {
+    /// Start from a `Cookie` header value (`a=b; c=d`).
+    fn from_header(header: Option<&str>) -> Self {
+        let mut jar = Self::default();
+        if let Some(header) = header {
+            for pair in header.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=') {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        jar.set(name, value.trim());
+                    }
+                }
+            }
+        }
+        jar
+    }
+
+    /// Insert or replace one cookie.
+    fn set(&mut self, name: &str, value: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = value.to_string();
+        } else {
+            self.entries.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// Capture the `name=value` pair of one `Set-Cookie` header value.
+    ///
+    /// Attributes (`Path`, `Domain`, `Expires`, `Secure`, ...) are ignored:
+    /// the jar is session-scoped and only ever sent back to the host that set
+    /// it, so there is no cross-site exposure to guard against.
+    fn store_set_cookie(&mut self, set_cookie: &str) {
+        let pair = set_cookie.split(';').next().unwrap_or("").trim();
+        if let Some((name, value)) = pair.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                self.set(name, value.trim());
+            }
+        }
+    }
+
+    /// Render the `Cookie` header value, or `None` when the jar is empty.
+    fn header_value(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
+
+/// Reject CR/LF in a header value: it would end the line early and let the
+/// rest of the value inject extra headers.
+fn check_header_value(value: &str) -> Result<()> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Split the `headers` option into validated `(name, value)` lines.
+///
+/// FFmpeg treats the string as CRLF-separated and appends a final CRLF when it
+/// is missing; lone LF separators and a trailing terminator are accepted here
+/// too. Every non-empty line must be `Name: value`, the name must be a plain
+/// header token, and the value may not contain CR or LF.
+fn parse_custom_headers(headers: Option<&str>) -> Result<Vec<(String, String)>> {
+    let Some(headers) = headers else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::new();
+    for line in headers.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(Error::InvalidArgument)?;
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b == 0x7f || b == b':') {
+            return Err(Error::InvalidArgument);
+        }
+        let value = value.trim();
+        check_header_value(value)?;
+        parsed.push((name.to_string(), value.to_string()));
+    }
+    Ok(parsed)
+}
+
 /// One parsed HTTP response head.
 #[derive(Debug, Default)]
 struct ResponseHead {
@@ -285,6 +424,8 @@ struct ResponseHead {
     accept_ranges: bool,
     chunked: bool,
     location: Option<String>,
+    /// `Set-Cookie` header values, in arrival order.
+    set_cookie: Vec<String>,
 }
 
 /// One HTTP connection: plain TCP, or TLS layered over TCP.
@@ -479,8 +620,11 @@ struct HttpConn {
 #[derive(Debug)]
 pub struct HttpIo {
     url: HttpUrl,
-    /// TLS and trust options, fixed for the lifetime of the connection.
+    /// TLS, trust and request-header options, fixed for the lifetime of the
+    /// connection.
     options: HttpOptions,
+    /// Cookies sent with every request; updated from `Set-Cookie` responses.
+    cookies: CookieJar,
     conn: Option<HttpConn>,
     /// Logical position in the resource.
     pos: u64,
@@ -502,9 +646,11 @@ impl HttpIo {
     /// Connect to `url`, honoring `options`.
     pub fn open_with_options(url: &str, options: HttpOptions) -> Result<Self> {
         let url = HttpUrl::parse(url)?;
+        let cookies = CookieJar::from_header(options.cookies.as_deref());
         let mut io = Self {
             url,
             options,
+            cookies,
             conn: None,
             pos: 0,
             size: None,
@@ -619,7 +765,11 @@ impl HttpIo {
 
     /// Resolve, connect, negotiate TLS when the URL is `https`, and send one
     /// GET, returning the response head.
-    fn send_request(&self, offset: u64) -> Result<(BufReader<HttpStream>, ResponseHead)> {
+    ///
+    /// Cookies from any `Set-Cookie` in the reply are stored in the session
+    /// jar, so the next request (a redirect, a seek or a reconnect) echoes
+    /// them back.
+    fn send_request(&mut self, offset: u64) -> Result<(BufReader<HttpStream>, ResponseHead)> {
         let addrs = (self.url.host.as_str(), self.url.port)
             .to_socket_addrs()
             .map_err(Error::from)?;
@@ -650,21 +800,59 @@ impl HttpIo {
             Scheme::Https => HttpStream::Tls(Box::new(self.tls_handshake(stream)?)),
         };
 
-        let request = format!(
-            "GET {} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             User-Agent: oxmpeg\r\n\
-             Accept: */*\r\n\
-             Range: bytes={offset}-\r\n\
-             Connection: close\r\n\
-             \r\n",
-            self.url.path, self.url.authority
-        );
+        let request = self.build_request(offset)?;
         self.write_all(&mut stream, request.as_bytes())?;
 
         let mut reader = BufReader::new(stream);
         let head = read_response_head(&mut reader, &self.interrupt)?;
+        for cookie in &head.set_cookie {
+            self.cookies.store_set_cookie(cookie);
+        }
         Ok((reader, head))
+    }
+
+    /// Assemble the GET request, applying the `headers`, `cookies` and
+    /// `user_agent` options.
+    ///
+    /// Custom headers replace the built-in default of the same name, like
+    /// FFmpeg's `has_header` checks, and are appended last.
+    fn build_request(&self, offset: u64) -> Result<String> {
+        let custom = parse_custom_headers(self.options.headers.as_deref())?;
+        let overrides = |name: &str| custom.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+
+        let mut request = format!("GET {} HTTP/1.1\r\n", self.url.path);
+        if !overrides("User-Agent") {
+            let agent = self
+                .options
+                .user_agent
+                .as_deref()
+                .unwrap_or(DEFAULT_USER_AGENT);
+            check_header_value(agent)?;
+            request.push_str(&format!("User-Agent: {agent}\r\n"));
+        }
+        if !overrides("Accept") {
+            request.push_str("Accept: */*\r\n");
+        }
+        if !overrides("Range") {
+            request.push_str(&format!("Range: bytes={offset}-\r\n"));
+        }
+        if !overrides("Connection") {
+            request.push_str("Connection: close\r\n");
+        }
+        if !overrides("Host") {
+            request.push_str(&format!("Host: {}\r\n", self.url.authority));
+        }
+        if !overrides("Cookie")
+            && let Some(cookies) = self.cookies.header_value()
+        {
+            check_header_value(&cookies)?;
+            request.push_str(&format!("Cookie: {cookies}\r\n"));
+        }
+        for (name, value) in &custom {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        Ok(request)
     }
 
     /// Wrap `tcp` in TLS for the URL host and complete the handshake.
@@ -914,6 +1102,8 @@ fn read_response_head(
                 head.chunked = value.to_ascii_lowercase().contains("chunked");
             } else if name.eq_ignore_ascii_case("Location") {
                 head.location = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("Set-Cookie") {
+                head.set_cookie.push(value.to_string());
             }
         }
 
@@ -1228,6 +1418,23 @@ mod tests {
     struct ServerRequest {
         path: String,
         range: Option<u64>,
+        headers: Vec<(String, String)>,
+    }
+
+    impl ServerRequest {
+        /// All values of header `name`, case-insensitively.
+        fn header_values(&self, name: &str) -> Vec<&str> {
+            self.headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        }
+
+        /// First value of header `name`, case-insensitively.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.header_values(name).into_iter().next()
+        }
     }
 
     /// Minimal single-purpose HTTP server used by the tests below.
@@ -1436,19 +1643,28 @@ mod tests {
         let request_line = String::from_utf8_lossy(&request_line);
         let path = request_line.split_whitespace().nth(1)?.to_string();
         let mut range = None;
+        let mut headers = Vec::new();
         while let Some(header) = read_http_line(stream) {
             if header.is_empty() {
                 break;
             }
             let header = String::from_utf8_lossy(&header);
-            if let Some((name, value)) = header.split_once(':')
-                && name.eq_ignore_ascii_case("range")
-                && let Some(bytes) = value.trim().strip_prefix("bytes=")
+            let Some((name, value)) = header.split_once(':') else {
+                continue;
+            };
+            let (name, value) = (name.trim().to_string(), value.trim().to_string());
+            if name.eq_ignore_ascii_case("range")
+                && let Some(bytes) = value.strip_prefix("bytes=")
             {
                 range = bytes.split('-').next().and_then(|n| n.parse().ok());
             }
+            headers.push((name, value));
         }
-        Some(ServerRequest { path, range })
+        Some(ServerRequest {
+            path,
+            range,
+            headers,
+        })
     }
 
     fn write_response(
@@ -1865,6 +2081,156 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(buf, data);
+    }
+
+    #[test]
+    fn set_cookie_is_echoed_on_redirect() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            if req.path == "/start" {
+                write_response(
+                    stream,
+                    "302 Found",
+                    &[
+                        ("Location", "/protected".to_string()),
+                        ("Set-Cookie", "session=abc123; Path=/".to_string()),
+                        ("Content-Length", "0".to_string()),
+                    ],
+                    b"",
+                );
+            } else {
+                *recorded.lock().unwrap() = req.header("Cookie").map(str::to_string);
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[
+                        ("Content-Length", "2".to_string()),
+                        ("Connection", "close".to_string()),
+                    ],
+                    b"ok",
+                );
+            }
+        });
+
+        let mut io = HttpIo::open(&server.url("/start")).unwrap();
+        assert_eq!(read_to_end(&mut io), b"ok");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("session=abc123"),
+            "the redirected request must echo the captured Set-Cookie"
+        );
+    }
+
+    #[test]
+    fn cookies_option_is_sent() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.header("Cookie").map(str::to_string);
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default().with_cookies("a=1; b=2");
+        let mut io = HttpIo::open_with_options(&server.url("/x"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("a=1; b=2"));
+    }
+
+    #[test]
+    fn custom_headers_are_sent_and_override_defaults() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.headers.clone();
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default()
+            .with_headers("X-Test: one\r\nX-Other: two\r\nUser-Agent: custom-agent")
+            .with_user_agent("ignored-agent");
+        let mut io = HttpIo::open_with_options(&server.url("/headers"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+
+        let headers = seen.lock().unwrap();
+        let values = |name: &str| -> Vec<String> {
+            headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert_eq!(values("X-Test"), ["one"]);
+        assert_eq!(values("X-Other"), ["two"]);
+        // The custom User-Agent replaces the built-in one instead of
+        // duplicating it, like FFmpeg's has_header() checks.
+        assert_eq!(values("User-Agent"), ["custom-agent"]);
+    }
+
+    #[test]
+    fn user_agent_option_overrides_default() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.header("User-Agent").map(str::to_string);
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default().with_user_agent("oxmpeg-test/1.0");
+        let mut io = HttpIo::open_with_options(&server.url("/ua"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("oxmpeg-test/1.0"));
+    }
+
+    #[test]
+    fn rejects_header_injection() {
+        let server = TestServer::start(|_req, stream| {
+            write_response(
+                stream,
+                "200 OK",
+                &[("Content-Length", "0".to_string())],
+                b"",
+            );
+        });
+        let url = server.url("/x");
+        let cases = [
+            HttpOptions::default().with_cookies("a=b\r\nX-Evil: 1"),
+            HttpOptions::default().with_cookies("a=b\rc"),
+            HttpOptions::default().with_cookies("a=b\nc"),
+            HttpOptions::default().with_headers("X-Test: a\rb"),
+            HttpOptions::default().with_headers("X-Test: a\r\nNo Colon"),
+            HttpOptions::default().with_headers(": empty-name"),
+            HttpOptions::default().with_user_agent("ua\r\nX-Evil: 1"),
+            HttpOptions::default().with_user_agent("ua\nX-Evil: 1"),
+        ];
+        for options in cases {
+            let err = HttpIo::open_with_options(&url, options).unwrap_err();
+            assert_eq!(err, Error::InvalidArgument);
+        }
     }
 
     #[test]

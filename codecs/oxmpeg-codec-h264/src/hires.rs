@@ -986,10 +986,17 @@ pub fn reconstruct_inter_mb_hires(
         };
 
         let implicit_w0 = if use_l0 && use_l1 && slice_hdr.weighted_bipred_idc == 2 {
+            let field = if ctx.mb_field && ctx.is_mbaff {
+                (mb_y as usize) & 1
+            } else {
+                0
+            };
+            let iw0 = crate::mb::implicit_weight_ref_index(ctx, raw0.max(0) as u8, mb_y);
+            let iw1 = crate::mb::implicit_weight_ref_index(ctx, raw1.max(0) as u8, mb_y);
             ctx.implicit_weight
-                .get(ref0 as usize)
-                .and_then(|row| row.get(ref1 as usize))
-                .copied()
+                .get(iw0)
+                .and_then(|row| row.get(iw1))
+                .map(|w| w[field])
         } else {
             None
         };
