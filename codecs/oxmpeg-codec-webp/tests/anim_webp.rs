@@ -166,6 +166,97 @@ fn three_frame_animation_roundtrips_through_container_and_decoder() {
     }
 }
 
+fn hex_bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Two-frame animation on a 4x4 canvas: frame 1 is full-canvas and disposes,
+/// frame 2 covers only the bottom-right 2x2. The disposed area must show the
+/// ANIM background colour, matching FFmpeg decoded with `-usebgcolor 1`.
+#[test]
+fn disposed_area_keeps_anim_background() {
+    let f1 = hex_bytes(
+        "2f03c000007fa0a66d03e62a83cd9f6b31a869db800d5de96250356d1bb0f80a88cef92798a4a9b663b807d8e53f00080220562c78b2e0c982270b3e22fa1f5046f7",
+    );
+    let f3 = hex_bytes("2f0140000007d0ff88fe0722a2ff01");
+    let mut chunks = Vec::new();
+    for (flags, rect, payload) in [
+        (
+            container::ANMF_FLAG_NO_BLEND | container::ANMF_FLAG_DISPOSE,
+            [0u32, 0, 4, 4, 100],
+            f1.as_slice(),
+        ),
+        (
+            container::ANMF_FLAG_NO_BLEND,
+            [2, 2, 2, 2, 100],
+            f3.as_slice(),
+        ),
+    ] {
+        let header =
+            container::anmf_header(rect[0], rect[1], rect[2], rect[3], rect[4], flags).unwrap();
+        let mut anmf = header.to_vec();
+        container::push_chunk(&mut anmf, b"VP8L", payload);
+        let mut chunk = Vec::new();
+        container::push_chunk(&mut chunk, b"ANMF", &anmf);
+        chunks.push(chunk);
+    }
+    // ANIM background in BGRA file order: opaque blue-ish.
+    let file = container::write_animated(4, 4, true, [0x30, 0x20, 0x10, 0xFF], 0, &chunks).unwrap();
+
+    let decoded = decode_animation(&file);
+    assert_eq!(decoded.len(), 2);
+    let second = argb_bytes(&decoded[1]);
+    // Uncovered pixels are the background, ARGB FF 10 20 30.
+    assert_eq!(&second[0..4], &[0xFF, 0x10, 0x20, 0x30]);
+    let covered = (2 * 4 + 2) * 4;
+    assert_eq!(&second[covered..covered + 4], &[255, 0, 255, 0]);
+
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("Skipping FFmpeg comparison: ffmpeg not available");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxmpeg-webp-bg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bg.webp");
+    std::fs::write(&path, &file).unwrap();
+    // usebgcolor is a webp_anim demuxer option; FFmpeg defaults it to 0.
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-usebgcolor", "1", "-i"])
+        .arg(&path)
+        .args([
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        raw.status.success(),
+        "ffmpeg rawvideo failed: {}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let frame_bytes = 4 * 4 * 4;
+    assert_eq!(raw.stdout.len(), frame_bytes * 2);
+    // FFmpeg writes RGBA; convert ours from ARGB for the comparison.
+    let mut expected = Vec::with_capacity(second.len());
+    for px in second.chunks_exact(4) {
+        expected.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+    }
+    assert_eq!(
+        &raw.stdout[frame_bytes..],
+        &expected[..],
+        "frame 2 differs from ffmpeg -usebgcolor 1"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// FFmpeg cross-check, skipped when `ffmpeg`/`ffprobe` are not installed.
 #[test]
 fn ffmpeg_decodes_the_animation_to_the_same_frames() {
