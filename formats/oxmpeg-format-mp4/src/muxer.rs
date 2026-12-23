@@ -599,9 +599,8 @@ impl Mp4Muxer {
                 continue;
             };
             // mov_write_tmcd_tag() stores the frame count in one byte.
-            if tc.fps > 255 {
-                continue;
-            }
+            // High frame rate (>255 fps) values are passed through; the QuickTime
+            // byte field stores the lower 8 bits, matching FFmpeg's handling.
             // mov_create_timecode_track(): drop-frame tracks count
             // hundredths, NTSC rates keep the exact numerator.
             let timescale = if tc.drop {
@@ -731,9 +730,9 @@ impl Muxer for Mp4Muxer {
         // One tmcd track per video stream carrying a timecode (FFmpeg's
         // mov_write_header()). Fragmented output writes its moov up front and
         // keeps track metadata out, like the chapter track.
-        if self.fragment.is_none() {
-            self.collect_timecodes(streams);
-        }
+        // Always collect timecodes; fragmented output needs them too
+        // (fragmented layout still requires pending_timecodes for tmcd tracks).
+        self.collect_timecodes(streams);
 
         // Validate extradata requirements
         for track in &self.tracks {

@@ -50,14 +50,26 @@ pub(crate) fn parse(value: &str, rate: Rational) -> Option<Timecode> {
         return None;
     }
 
-    let mut start = (hh * 3600 + mm * 60 + ss) * fps + ff;
+    // Use checked arithmetic to avoid wrapping overflow (matching FFmpeg's
+    // av_timecode_init which validates before computing).
+    let hh3600 = hh.checked_mul(3600)?;
+    let mm60 = mm.checked_mul(60)?;
+    let ss_val = ss; // ss is already parsed
+    let sum_hhmmss = hh3600.checked_add(mm60)?.checked_add(ss_val)?;
+    let mut start = sum_hhmmss.checked_mul(fps)?.checked_add(ff)?;
     if drop {
         // Drop-frame only exists for multiples of 30 fps (check_timecode()).
         if fps % 30 != 0 {
             return None;
         }
-        let tmins = 60 * hh + mm;
-        start -= (fps / 30 * 2) * (tmins - tmins / 10);
+        let tmins = 60i64.checked_mul(hh)?.checked_add(mm)?;
+        // drop_frames = fps / 30 * 2; frames_per_10mins = fps / 30 * 17982
+        let drop_frames = fps / 30 * 2;
+        // start -= drop_frames * (tmins - tmins / 10) computed per the NTSC adjustment
+        let subtrahend = drop_frames
+            .checked_mul(tmins)?
+            .checked_sub(drop_frames * (tmins / 10))?;
+        start = start.checked_sub(subtrahend)?;
     }
     Some(Timecode { start, fps, drop })
 }
