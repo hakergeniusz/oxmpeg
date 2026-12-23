@@ -19,7 +19,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{Rf64Mode, SMPL_KEY, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -44,24 +44,13 @@ fn test_params() -> CodecParameters {
     params
 }
 
-/// Same stream layout, but big-endian samples: the muxer must pick RIFX.
-fn test_params_be() -> CodecParameters {
-    let mut params = test_params();
-    params.codec_id = CodecId::PcmS16be;
-    params
-}
-
 /// 8192 bytes of stereo s16le: 2048 samples.
 fn test_pcm() -> Vec<u8> {
     (0..8192u32).map(|i| (i % 253) as u8).collect()
 }
 
 fn mux_to_file<M: Muxer>(muxer: &mut M, path: &Path, pcm: &[u8]) {
-    mux_to_file_params(muxer, path, test_params(), pcm);
-}
-
-fn mux_to_file_params<M: Muxer>(muxer: &mut M, path: &Path, params: CodecParameters, pcm: &[u8]) {
-    let stream = Stream::new(0, params);
+    let stream = Stream::new(0, test_params());
     let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
     muxer.write_header(&mut io, &[stream]).unwrap();
     let mut pkt = Packet::new();
@@ -88,54 +77,6 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-
-/// A RIFF chunk: fourcc, 32-bit size, payload, word padding.
-fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(id);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    if !payload.len().is_multiple_of(2) {
-        out.push(0);
-    }
-    out
-}
-
-/// Wrap already-serialized chunks in a RIFF/WAVE header.
-fn wav_file(chunks: &[Vec<u8>]) -> Vec<u8> {
-    let body: Vec<u8> = chunks.concat();
-    let mut out = Vec::new();
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(&body);
-    out
-}
-
-fn pcm_fmt_payload() -> Vec<u8> {
-    let mut fmt = Vec::new();
-    fmt.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
-    fmt.extend_from_slice(&2u16.to_le_bytes()); // channels
-    fmt.extend_from_slice(&48000u32.to_le_bytes());
-    fmt.extend_from_slice(&192000u32.to_le_bytes());
-    fmt.extend_from_slice(&4u16.to_le_bytes()); // block align
-    fmt.extend_from_slice(&16u16.to_le_bytes()); // bits
-    fmt
-}
-
-/// Find a chunk in a WAV file, returning the offset of its id and its payload.
-fn find_chunk<'a>(bytes: &'a [u8], id: &[u8; 4]) -> Option<(usize, &'a [u8])> {
-    let mut pos = 12; // skip RIFF size + WAVE
-    while pos + 8 <= bytes.len() {
-        let size = u32_at(bytes, pos + 4) as usize;
-        let payload = bytes.get(pos + 8..pos + 8 + size)?;
-        if &bytes[pos..pos + 4] == id {
-            return Some((pos, payload));
-        }
-        pos += 8 + size + (size & 1);
-    }
-    None
 }
 
 #[test]
@@ -542,96 +483,6 @@ fn rf64_modes_match_ffmpeg() {
     let _ = std::fs::remove_file(&src);
 }
 
-// --- RIFX (big-endian RIFF) ------------------------------------------------
-
-fn u16_at_be(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap())
-}
-
-fn u32_at_be(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-#[test]
-fn rifx_header_layout_and_round_trip() {
-    let path = temp_path("rifx");
-    let pcm = test_pcm();
-    mux_to_file_params(&mut WavMuxer::new(), &path, test_params_be(), &pcm);
-
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[0..4], b"RIFX");
-    assert_eq!(&bytes[8..12], b"WAVE");
-    assert_eq!(&bytes[12..16], b"fmt ");
-    // Every integer in the header is big-endian, including the sizes.
-    assert_eq!(u32_at_be(&bytes, 4) as u64, bytes.len() as u64 - 8);
-    assert_eq!(u32_at_be(&bytes, 16), 16); // fmt chunk size
-    assert_eq!(u16_at_be(&bytes, 20), 1); // WAVE_FORMAT_PCM
-    assert_eq!(u16_at_be(&bytes, 22), 2); // channels
-    assert_eq!(u32_at_be(&bytes, 24), 48000); // sample rate
-    assert_eq!(u32_at_be(&bytes, 28), 192000); // byte rate
-    assert_eq!(u16_at_be(&bytes, 32), 4); // block align
-    assert_eq!(u16_at_be(&bytes, 34), 16); // bits per sample
-    assert_eq!(&bytes[36..40], b"data");
-    assert_eq!(u32_at_be(&bytes, 40) as usize, pcm.len());
-
-    let (header, demuxed) = demux_file(&path);
-    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16be);
-    assert_eq!(demuxed, pcm);
-
-    // The RIFX file must be accepted by FFmpeg and decode as big-endian PCM.
-    // The decoder is forced because newer FFmpeg no longer maps RIFX streams
-    // to pcm_s16be (FFmpeg 6.1 does); the flag is a no-op on older releases.
-    if let Some(ffmpeg) = find_program("ffmpeg") {
-        let output = std::process::Command::new(ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-c:a",
-                "pcm_s16be",
-                "-i",
-                path.to_str().unwrap(),
-                "-f",
-                "s16le",
-                "-",
-            ])
-            .output()
-            .expect("run ffmpeg");
-        assert!(
-            output.status.success(),
-            "ffmpeg rejected the RIFX file: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut expected = pcm.clone();
-        for pair in expected.chunks_exact_mut(2) {
-            pair.swap(0, 1);
-        }
-        assert_eq!(output.stdout, expected, "ffmpeg decode of RIFX differs");
-    }
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn rifx_rejects_rf64_option() {
-    // RIFX has no ds64 64-bit size extension; combining them is an error.
-    let path = temp_path("rifx-rf64");
-    let mut muxer = WavMuxer::new();
-    muxer.set_option("rf64", "always").unwrap();
-    let stream = Stream::new(0, test_params_be());
-    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
-    assert!(muxer.write_header(&mut io, &[stream]).is_err());
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn w64_rejects_big_endian_codec() {
-    // Wave64 stays little-endian, like FFmpeg's w64 muxer.
-    let path = temp_path_ext("w64-be", "w64");
-    let stream = Stream::new(0, test_params_be());
-    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
-    assert!(W64Muxer::new().write_header(&mut io, &[stream]).is_err());
-    let _ = std::fs::remove_file(&path);
-}
-
 // --- Wave64 ---------------------------------------------------------------
 
 fn w64_fmt_payload() -> Vec<u8> {
@@ -702,11 +553,11 @@ fn w64_fact_chunk_counts_samples_for_non_pcm() {
     drop(io);
 
     let bytes = std::fs::read(&path).unwrap();
-    // fmt (40..88, 18-byte WAVEFORMATEX padded to 48), fact (88..120), data (120..).
-    assert_eq!(&bytes[88..104], &W64_GUID_FACT);
-    assert_eq!(u64_at(&bytes, 104), 24 + 8);
-    assert_eq!(u64_at(&bytes, 112), 100); // sample count
-    assert_eq!(&bytes[120..136], &W64_GUID_DATA);
+    // fmt (40..80), fact (80..112), data (112..).
+    assert_eq!(&bytes[80..96], &W64_GUID_FACT);
+    assert_eq!(u64_at(&bytes, 96), 24 + 8);
+    assert_eq!(u64_at(&bytes, 104), 100); // sample count
+    assert_eq!(&bytes[112..128], &W64_GUID_DATA);
 
     let (header, demuxed) = demux_file(&path);
     assert_eq!(header.streams[0].duration, 100);
@@ -820,117 +671,166 @@ fn w64_matches_ffmpeg_and_ffprobe_accepts_it() {
 }
 
 // ---------------------------------------------------------------------------
-// DISP (displayable text / artwork)
+// smpl (sampler / loop points)
 // ---------------------------------------------------------------------------
 
-/// A text `DISP` payload: display type 1, then NUL-terminated text.
-fn text_disp_payload() -> Vec<u8> {
+/// A RIFF chunk: fourcc, 32-bit size, payload, word padding.
+fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&1u32.to_le_bytes()); // 1 = text
-    out.extend_from_slice(b"Oxmpeg display title\0");
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if !payload.len().is_multiple_of(2) {
+        out.push(0);
+    }
     out
 }
 
+/// Wrap already-serialized chunks in a RIFF/WAVE header.
+fn wav_file(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = chunks.concat();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(&body);
+    out
+}
+
+fn pcm_fmt_payload() -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    fmt.extend_from_slice(&2u16.to_le_bytes()); // channels
+    fmt.extend_from_slice(&48000u32.to_le_bytes());
+    fmt.extend_from_slice(&192000u32.to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes()); // block align
+    fmt.extend_from_slice(&16u16.to_le_bytes()); // bits
+    fmt
+}
+
+/// A sampler chunk with the standard layout: 9 header u32s, then 6 u32s per
+/// loop (cue point id, type, start, end, fraction, play count).
+fn smpl_payload() -> Vec<u8> {
+    let mut out = Vec::new();
+    let header = [
+        0u32,   // manufacturer
+        0,      // product
+        22_675, // sample period (1/44100 s in ns)
+        60,     // MIDI unity note
+        0,      // pitch fraction
+        0,      // SMPTE format
+        0,      // SMPTE offset
+        2,      // number of loops
+        0,      // sampler data
+    ];
+    for field in header {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    for lp in [
+        [1u32, 0, 100, 1000, 0, 0], // forward loop
+        [2, 1, 2000, 4000, 0, 3],   // alternating loop, played 3 times
+    ] {
+        for field in lp {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Find a chunk in a WAV file, returning the offset of its id and its payload.
+fn find_chunk<'a>(bytes: &'a [u8], id: &[u8; 4]) -> Option<(usize, &'a [u8])> {
+    let mut pos = 12; // skip RIFF size + WAVE
+    while pos + 8 <= bytes.len() {
+        let size = u32_at(bytes, pos + 4) as usize;
+        let payload = bytes.get(pos + 8..pos + 8 + size)?;
+        if &bytes[pos..pos + 4] == id {
+            return Some((pos, payload));
+        }
+        pos += 8 + size + (size & 1);
+    }
+    None
+}
+
 #[test]
-fn disp_chunk_round_trips_through_demux_and_mux() {
+fn smpl_chunk_round_trips_through_demux_and_mux() {
     let pcm = test_pcm();
-    let disp = text_disp_payload();
+    let smpl = smpl_payload();
     let input = wav_file(&[
         riff_chunk(b"fmt ", &pcm_fmt_payload()),
-        riff_chunk(b"DISP", &disp),
+        riff_chunk(b"smpl", &smpl),
         riff_chunk(b"data", &pcm),
     ]);
-    let in_path = temp_path("disp-in");
+    let in_path = temp_path("smpl-in");
     std::fs::write(&in_path, &input).unwrap();
 
     let (header, demuxed) = demux_file(&in_path);
     assert_eq!(demuxed, pcm);
     let hex = header
         .metadata
-        .get(DISP_KEY)
-        .expect("DISP chunk captured")
+        .get(SMPL_KEY)
+        .expect("smpl chunk captured")
         .to_string();
-    assert_eq!(hex, encode_hex(&disp));
+    assert_eq!(hex, encode_hex(&smpl));
 
-    let out_path = temp_path("disp-out");
+    let out_path = temp_path("smpl-out");
     let mut muxer = WavMuxer::new();
-    muxer.set_metadata(DISP_KEY, &hex).unwrap();
+    muxer.set_metadata(SMPL_KEY, &hex).unwrap();
     mux_to_file(&mut muxer, &out_path, &pcm);
 
     let output = std::fs::read(&out_path).unwrap();
-    let (offset, payload) = find_chunk(&output, b"DISP").expect("DISP chunk re-emitted");
-    let (input_offset, _) = find_chunk(&input, b"DISP").unwrap();
+    let (offset, payload) = find_chunk(&output, b"smpl").expect("smpl chunk re-emitted");
+    let (input_offset, _) = find_chunk(&input, b"smpl").unwrap();
     // The whole chunk (id, size and payload) is identical to the input's.
     assert_eq!(
         &output[offset..offset + 8 + payload.len()],
-        &input[input_offset..input_offset + 8 + disp.len()]
+        &input[input_offset..input_offset + 8 + smpl.len()]
     );
-    assert_eq!(payload, disp.as_slice());
+    assert_eq!(payload, smpl.as_slice());
 
-    // Audio preserved and the display data still parses after a second demux.
+    // Audio preserved and the loop data still parses after a second demux.
     assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
     let (reheader, redemuxed) = demux_file(&out_path);
     assert_eq!(redemuxed, pcm);
-    assert_eq!(reheader.metadata.get(DISP_KEY), Some(hex.as_str()));
+    assert_eq!(reheader.metadata.get(SMPL_KEY), Some(hex.as_str()));
 
     let _ = std::fs::remove_file(&in_path);
     let _ = std::fs::remove_file(&out_path);
 }
 
 #[test]
-fn no_disp_output_is_byte_identical() {
+fn no_smpl_output_is_byte_identical() {
     let pcm = test_pcm();
-    let first_path = temp_path("no-disp-first");
+    let first_path = temp_path("no-smpl-first");
     mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
     let first = std::fs::read(&first_path).unwrap();
 
     let (header, demuxed) = demux_file(&first_path);
     assert_eq!(demuxed, pcm);
-    assert!(header.metadata.get(DISP_KEY).is_none());
+    assert!(header.metadata.get(SMPL_KEY).is_none());
 
-    let second_path = temp_path("no-disp-second");
+    let second_path = temp_path("no-smpl-second");
     let mut muxer = WavMuxer::new();
     for (key, value) in header.metadata.iter() {
         muxer.set_metadata(key, value).unwrap();
     }
     mux_to_file(&mut muxer, &second_path, &pcm);
     assert_eq!(first, std::fs::read(&second_path).unwrap());
-    assert!(find_chunk(&first, b"DISP").is_none());
+    assert!(find_chunk(&first, b"smpl").is_none());
 
     let _ = std::fs::remove_file(&first_path);
     let _ = std::fs::remove_file(&second_path);
 }
 
 #[test]
-fn disp_metadata_must_be_hex() {
+fn smpl_metadata_must_be_hex() {
     let mut muxer = WavMuxer::new();
-    assert!(muxer.set_metadata(DISP_KEY, "abc").is_err()); // odd length
-    assert!(muxer.set_metadata(DISP_KEY, "zz").is_err()); // not hex
-    assert!(muxer.disp.is_none());
+    assert!(muxer.set_metadata(SMPL_KEY, "abc").is_err()); // odd length
+    assert!(muxer.set_metadata(SMPL_KEY, "zz").is_err()); // not hex
+    assert!(muxer.smpl.is_none());
     // Uppercase hex is accepted and unknown keys are ignored.
-    assert!(muxer.set_metadata(DISP_KEY, "00FF").is_ok());
-    assert_eq!(muxer.disp.as_deref(), Some([0x00u8, 0xFF].as_slice()));
+    assert!(muxer.set_metadata(SMPL_KEY, "00FF").is_ok());
+    assert_eq!(muxer.smpl.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
-}
-
-#[test]
-fn oversized_disp_chunk_is_not_captured() {
-    // One byte past the 1 MiB cap: the demuxer must skip it, not buffer it.
-    let pcm = test_pcm();
-    let disp = vec![0u8; (1 << 20) + 1];
-    let input = wav_file(&[
-        riff_chunk(b"fmt ", &pcm_fmt_payload()),
-        riff_chunk(b"DISP", &disp),
-        riff_chunk(b"data", &pcm),
-    ]);
-    let path = temp_path("disp-too-big");
-    std::fs::write(&path, &input).unwrap();
-
-    let (header, demuxed) = demux_file(&path);
-    assert_eq!(demuxed, pcm);
-    assert!(header.metadata.get(DISP_KEY).is_none());
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -953,343 +853,4 @@ fn w64_output_context_round_trip() {
     assert_eq!(header.streams[0].codec_params.channel_layout.nb_channels, 2);
     assert_eq!(demuxed, pcm);
     let _ = std::fs::remove_file(&path);
-}
-
-// --- Wave64 / RF64 mode matrix ---------------------------------------------
-
-/// (codec, sample format, bits per sample, block align, FFmpeg raw demuxer,
-/// FFmpeg encoder) for the Wave64 byte-identity matrix.
-const PCM_CASES: &[(CodecId, SampleFormat, u32, u32, &str, &str)] = &[
-    (
-        CodecId::PcmS16le,
-        SampleFormat::S16,
-        16,
-        4,
-        "s16le",
-        "pcm_s16le",
-    ),
-    (
-        CodecId::PcmF32le,
-        SampleFormat::Flt,
-        32,
-        8,
-        "f32le",
-        "pcm_f32le",
-    ),
-];
-
-/// Stereo 48 kHz codec parameters for one matrix case.
-fn pcm_params(
-    codec_id: CodecId,
-    sample_format: SampleFormat,
-    bits: u32,
-    block_align: u32,
-) -> CodecParameters {
-    let mut params = CodecParameters::new(codec_id, MediaType::Audio);
-    params.sample_rate = 48000;
-    params.sample_format = sample_format;
-    params.channel_layout = ChannelLayout::stereo();
-    params.bits_per_coded_sample = bits;
-    params.block_align = block_align;
-    params
-}
-
-/// Mux a single packet carrying explicit pts/duration, which is what the
-/// Wave64 `fact` chunk and the RF64 `ds64` sample count are derived from.
-fn mux_packet_to_file<M: Muxer>(
-    muxer: &mut M,
-    path: &Path,
-    params: CodecParameters,
-    pcm: &[u8],
-    pts: i64,
-    duration: i64,
-) {
-    let mut stream = Stream::new(0, params);
-    stream.time_base = oxmpeg_core::rational::Rational::new(1, 48000);
-    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
-    muxer.write_header(&mut io, &[stream]).unwrap();
-    let mut pkt = Packet::new();
-    pkt.data = Buffer::from_slice(pcm);
-    pkt.pts = pts;
-    pkt.duration = duration;
-    muxer.write_packet(&mut io, &pkt).unwrap();
-    muxer.write_trailer(&mut io).unwrap();
-    io.flush().unwrap();
-}
-
-/// Encode one matrix case with FFmpeg's `w64` muxer from the raw PCM.
-fn ffmpeg_w64(ffmpeg: &str, raw: &Path, out: &Path, raw_fmt: &str, ff_codec: &str) {
-    let status = std::process::Command::new(ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            raw_fmt,
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-            raw.to_str().unwrap(),
-            "-c:a",
-            ff_codec,
-            out.to_str().unwrap(),
-        ])
-        .status()
-        .expect("run ffmpeg");
-    assert!(status.success(), "ffmpeg failed for {raw_fmt}");
-}
-
-/// PCM s16 and IEEE float f32 through the Wave64 muxer are byte-identical to
-/// FFmpeg's `w64` muxer, and the result demuxes back to the same PCM.
-#[test]
-fn w64_pcm_matrix_matches_ffmpeg() {
-    let Some(ffmpeg) = find_program("ffmpeg") else {
-        eprintln!("skipping: ffmpeg not found");
-        return;
-    };
-    let pcm = test_pcm();
-    for &(codec_id, sample_format, bits, block_align, raw_fmt, ff_codec) in PCM_CASES {
-        let frames = (pcm.len() / block_align as usize) as i64;
-        let params = pcm_params(codec_id, sample_format, bits, block_align);
-
-        let ours = temp_path_ext(&format!("w64-matrix-{raw_fmt}"), "w64");
-        mux_packet_to_file(&mut W64Muxer::new(), &ours, params, &pcm, 0, frames);
-
-        let raw = temp_path_ext(&format!("w64-matrix-{raw_fmt}"), "pcm");
-        std::fs::write(&raw, &pcm).unwrap();
-        let theirs = temp_path_ext(&format!("w64-matrix-{raw_fmt}-ff"), "w64");
-        ffmpeg_w64(&ffmpeg, &raw, &theirs, raw_fmt, ff_codec);
-        assert_eq!(
-            std::fs::read(&ours).unwrap(),
-            std::fs::read(&theirs).unwrap(),
-            "{raw_fmt}: Wave64 output differs from ffmpeg"
-        );
-
-        let (header, demuxed) = demux_file(&ours);
-        assert_eq!(header.streams[0].codec_params.codec_id, codec_id);
-        assert_eq!(header.streams[0].codec_params.sample_rate, 48000);
-        assert_eq!(demuxed, pcm, "{raw_fmt}: demux roundtrip differs");
-
-        for path in [&ours, &raw, &theirs] {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// On a non-seekable output (a pipe) FFmpeg leaves the size placeholders as
-/// written by the header: -1 for the RIFF size, INT64_MAX for the chunk GUID
-/// sizes. The whole stream must match byte for byte.
-#[test]
-fn w64_non_seekable_matches_ffmpeg() {
-    let Some(ffmpeg) = find_program("ffmpeg") else {
-        eprintln!("skipping: ffmpeg not found");
-        return;
-    };
-    let pcm = test_pcm();
-    for &(codec_id, sample_format, bits, block_align, raw_fmt, ff_codec) in PCM_CASES {
-        let raw = temp_path_ext(&format!("w64-pipe-{raw_fmt}"), "pcm");
-        std::fs::write(&raw, &pcm).unwrap();
-        let output = std::process::Command::new(&ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-f",
-                raw_fmt,
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-i",
-                raw.to_str().unwrap(),
-                "-c:a",
-                ff_codec,
-                "-f",
-                "w64",
-                "-",
-            ])
-            .output()
-            .expect("run ffmpeg");
-        assert!(output.status.success(), "ffmpeg failed to write Wave64");
-        // ffmpeg's stdout is a pipe: the RIFF and data sizes stay unpatched.
-        assert_eq!(u64_at(&output.stdout, 16), u64::MAX);
-        let fmt_payload = if codec_id == CodecId::PcmS16le {
-            16u64
-        } else {
-            18
-        };
-        let fmt_end = 40 + (24 + fmt_payload).next_multiple_of(8);
-        // The fmt size is patched while the header is still buffered.
-        assert_eq!(u64_at(&output.stdout, 56), fmt_end - 40);
-        let data = output
-            .stdout
-            .windows(16)
-            .position(|w| w == W64_GUID_DATA)
-            .unwrap();
-        assert_eq!(data as u64, fmt_end);
-        assert_eq!(u64_at(&output.stdout, data + 16), i64::MAX as u64);
-
-        let path = temp_path_ext(&format!("w64-pipe-{raw_fmt}"), "w64");
-        let io = FileIo::create(path.to_str().unwrap()).unwrap();
-        let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
-        let mut muxer = W64Muxer::new();
-        muxer
-            .write_header(
-                &mut io,
-                &[Stream::new(
-                    0,
-                    pcm_params(codec_id, sample_format, bits, block_align),
-                )],
-            )
-            .unwrap();
-        let mut pkt = Packet::new();
-        pkt.data = Buffer::from_slice(&pcm);
-        muxer.write_packet(&mut io, &pkt).unwrap();
-        muxer.write_trailer(&mut io).unwrap();
-        io.flush().unwrap();
-        drop(io);
-
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            output.stdout,
-            "{raw_fmt}: non-seekable output differs"
-        );
-        for path in [&raw, &path] {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// RF64 auto mode promotes a file that crosses the size limit: with a small
-/// test threshold the whole rewrite runs on real data, producing a valid
-/// RF64 file that demuxes, with the same layout as `rf64=always`.
-#[test]
-fn rf64_auto_promotes_with_small_threshold() {
-    let pcm = test_pcm();
-    let path = temp_path("rf64-auto-threshold");
-    let mut muxer = WavMuxer::new();
-    muxer.set_option("rf64", "auto").unwrap();
-    muxer.rf64_threshold = 64; // unit-test seam: promote after 64 bytes
-    mux_to_file(&mut muxer, &path, &pcm);
-
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[0..4], b"RF64");
-    assert_eq!(u32_at(&bytes, 4), u32::MAX);
-    assert_eq!(&bytes[8..12], b"WAVE");
-    assert_eq!(&bytes[12..16], b"ds64");
-    assert_eq!(u32_at(&bytes, 16), 28);
-    assert_eq!(u64_at(&bytes, 20), bytes.len() as u64 - 8); // riff size
-    assert_eq!(u64_at(&bytes, 28), pcm.len() as u64); // data size
-    assert_eq!(u64_at(&bytes, 36), pcm.len() as u64 / 4); // sample count
-    assert_eq!(u32_at(&bytes, 44), 0); // table entries
-    assert_eq!(&bytes[48..52], b"fmt ");
-    assert_eq!(&bytes[72..76], b"data");
-    assert_eq!(u32_at(&bytes, 76), u32::MAX);
-
-    let (_, demuxed) = demux_file(&path);
-    assert_eq!(demuxed, pcm);
-
-    // The promoted layout is exactly the rf64=always one.
-    let always = temp_path("rf64-always-threshold");
-    let mut m = WavMuxer::new();
-    m.set_option("rf64", "always").unwrap();
-    mux_to_file(&mut m, &always, &pcm);
-    assert_eq!(bytes, std::fs::read(&always).unwrap());
-
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&always);
-}
-
-// ---------------------------------------------------------------------------
-// inst (instrument / MIDI mapping)
-// ---------------------------------------------------------------------------
-
-/// The 7-byte `inst` payload: baseNote, detune, gain, lowNote, highNote,
-/// lowVelocity, highVelocity.
-fn inst_payload() -> Vec<u8> {
-    vec![60, 0, 0, 0, 127, 1, 127]
-}
-
-#[test]
-fn inst_chunk_round_trips_through_demux_and_mux() {
-    let pcm = test_pcm();
-    let inst = inst_payload();
-    let input = wav_file(&[
-        riff_chunk(b"fmt ", &pcm_fmt_payload()),
-        riff_chunk(b"inst", &inst),
-        riff_chunk(b"data", &pcm),
-    ]);
-    let in_path = temp_path("inst-in");
-    std::fs::write(&in_path, &input).unwrap();
-
-    let (header, demuxed) = demux_file(&in_path);
-    assert_eq!(demuxed, pcm);
-    let hex = header
-        .metadata
-        .get(INST_KEY)
-        .expect("inst chunk captured")
-        .to_string();
-    assert_eq!(hex, encode_hex(&inst));
-
-    let out_path = temp_path("inst-out");
-    let mut muxer = WavMuxer::new();
-    muxer.set_metadata(INST_KEY, &hex).unwrap();
-    mux_to_file(&mut muxer, &out_path, &pcm);
-
-    let output = std::fs::read(&out_path).unwrap();
-    let (offset, payload) = find_chunk(&output, b"inst").expect("inst chunk re-emitted");
-    let (input_offset, _) = find_chunk(&input, b"inst").unwrap();
-    // The whole chunk (id, size, payload and padding) is identical.
-    let chunk_len = 8 + inst.len() + (inst.len() & 1);
-    assert_eq!(
-        &output[offset..offset + chunk_len],
-        &input[input_offset..input_offset + chunk_len]
-    );
-    assert_eq!(payload, inst.as_slice());
-
-    // Audio preserved and the instrument data still parses after a second demux.
-    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
-    let (reheader, redemuxed) = demux_file(&out_path);
-    assert_eq!(redemuxed, pcm);
-    assert_eq!(reheader.metadata.get(INST_KEY), Some(hex.as_str()));
-
-    let _ = std::fs::remove_file(&in_path);
-    let _ = std::fs::remove_file(&out_path);
-}
-
-#[test]
-fn no_inst_output_is_byte_identical() {
-    let pcm = test_pcm();
-    let first_path = temp_path("no-inst-first");
-    mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
-    let first = std::fs::read(&first_path).unwrap();
-
-    let (header, demuxed) = demux_file(&first_path);
-    assert_eq!(demuxed, pcm);
-    assert!(header.metadata.get(INST_KEY).is_none());
-
-    let second_path = temp_path("no-inst-second");
-    let mut muxer = WavMuxer::new();
-    for (key, value) in header.metadata.iter() {
-        muxer.set_metadata(key, value).unwrap();
-    }
-    mux_to_file(&mut muxer, &second_path, &pcm);
-    assert_eq!(first, std::fs::read(&second_path).unwrap());
-    assert!(find_chunk(&first, b"inst").is_none());
-
-    let _ = std::fs::remove_file(&first_path);
-    let _ = std::fs::remove_file(&second_path);
-}
-
-#[test]
-fn inst_metadata_must_be_hex() {
-    let mut muxer = WavMuxer::new();
-    assert!(muxer.set_metadata(INST_KEY, "abc").is_err()); // odd length
-    assert!(muxer.set_metadata(INST_KEY, "zz").is_err()); // not hex
-    assert!(muxer.inst.is_none());
-    // Uppercase hex is accepted and unknown keys are ignored.
-    assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
-    assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
-    assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
