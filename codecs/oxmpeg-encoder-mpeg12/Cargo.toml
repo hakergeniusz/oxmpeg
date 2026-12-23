@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native pure-Rust MPEG-1/2 video encoder (FFmpeg libavcodec/mpeg12enc.c)"
+description = "Native pure-Rust MPEG-2 video encoder (FFmpeg libavcodec/mpeg12enc.c)"
 repository.workspace = true
 publish = false
 

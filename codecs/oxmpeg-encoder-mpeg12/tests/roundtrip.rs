@@ -61,6 +61,33 @@ fn build_frame(width: usize, height: usize, idx: usize, format: PixelFormat) -> 
     frame
 }
 
+/// Like [`build_frame`], but with non-smooth, high-contrast chroma so a
+/// shifted or half-written chroma plane cannot hide behind a PSNR floor.
+fn build_frame_hc(width: usize, height: usize, idx: usize, format: PixelFormat) -> Frame {
+    let mut frame = build_frame(width, height, idx, format);
+    let (cw, ch) = if matches!(format, PixelFormat::Yuv420p) {
+        (width / 2, height / 2)
+    } else {
+        (width / 2, height)
+    };
+    let mut u = vec![0u8; cw * ch];
+    let mut v = vec![0u8; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            // Non-periodic hash of the coordinates: every row differs from
+            // its neighbours by large, irregular steps.
+            u[y * cw + x] = ((x * 73 + y * 151 + idx * 37) % 256) as u8;
+            v[y * cw + x] = ((x * 199 + y * 61 + idx * 89 + 128) % 256) as u8;
+        }
+    }
+    let video = frame.video_mut().expect("video frame");
+    for (i, data) in [u, v].into_iter().enumerate() {
+        video.planes[1 + i].buffer = Buffer::from_slice(&data);
+        video.planes[1 + i].linesize = cw;
+    }
+    frame
+}
+
 fn encoder(width: u32, height: u32, format: PixelFormat, qscale: i32) -> Mpeg12Encoder {
     encoder_with(width, height, format, qscale, 0, 12)
 }
@@ -256,6 +283,162 @@ fn intra_reconstruction_matches_decoder_at_every_dc_precision() {
             assert_eq!(r, d, "precision {precision} frame {idx}");
         }
     }
+}
+
+/// Encode `frames` frames with the given GOP and assert, for every picture,
+/// that the encoder's internal reference reconstruction equals the
+/// workspace decoder's output bit-exactly.
+fn assert_recon_matches_decoder(
+    format: PixelFormat,
+    width: usize,
+    height: usize,
+    qscale: i32,
+    gop_size: usize,
+    frames: usize,
+) {
+    let mut enc = encoder_with(width as u32, height as u32, format, qscale, 0, gop_size);
+    let mut dec = decoder(width as u32, height as u32, format);
+    let mut recons = Vec::new();
+    let mut decoded = Vec::new();
+    for idx in 0..frames {
+        let frame = build_frame_hc(width, height, idx, format);
+        enc.send_frame(Some(&frame)).expect("send");
+        let packet = enc.receive_packet().expect("receive");
+        dec.send_packet(Some(&packet)).expect("dec send");
+        while let Ok(out) = dec.receive_frame() {
+            decoded.push(plane_bytes(&out));
+        }
+        recons.push(picture_bytes(enc.reconstructed()));
+    }
+    dec.send_packet(None).expect("dec drain");
+    while let Ok(out) = dec.receive_frame() {
+        decoded.push(plane_bytes(&out));
+    }
+    assert_eq!(recons.len(), decoded.len(), "frame count");
+    for (idx, (r, d)) in recons.iter().zip(decoded.iter()).enumerate() {
+        assert_eq!(r.len(), d.len(), "frame {idx}: size");
+        if let Some(pos) = r.iter().zip(d.iter()).position(|(a, b)| a != b) {
+            panic!(
+                "frame {idx}: recon != decoded at byte {pos}: {} != {}",
+                r[pos], d[pos]
+            );
+        }
+    }
+}
+
+#[test]
+fn i422_intra_reconstruction_matches_decoder() {
+    // Intra-only 4:2:2: every chroma block must land where the decoder puts
+    // it (`mb_y * 16`, not `mb_y * 8`).
+    assert_recon_matches_decoder(PixelFormat::Yuv422p, 64, 48, 4, 1, 3);
+}
+
+#[test]
+fn p_frame_reconstruction_matches_decoder_420() {
+    // 4:2:0 with a GOP > 1: the encoder's reference must match the decoder's
+    // oddified inter dequantisation on every P picture.
+    assert_recon_matches_decoder(PixelFormat::Yuv420p, 64, 48, 4, 12, 6);
+}
+
+#[test]
+fn i422_p_frame_reconstruction_matches_decoder() {
+    // 4:2:2 over a GOP > 1 exercises both the chroma block origin and the
+    // 16-row chroma motion compensation.
+    assert_recon_matches_decoder(PixelFormat::Yuv422p, 64, 48, 4, 12, 6);
+}
+
+/// A `yuv420p` frame holding the visible samples of a 4:2:0 picture.
+fn frame_from_picture(pic: &YuvPicture, idx: usize) -> Frame {
+    let (w, h) = (pic.width, pic.height);
+    let (cw, ch) = (pic.cw, pic.ch);
+    let mut frame = Frame::new_video(w as u32, h as u32, PixelFormat::Yuv420p);
+    frame.pts = idx as i64;
+    frame.duration = 1;
+    let mut planes = Vec::new();
+    for (data, stride, pw, ph) in [
+        (&pic.y, pic.stride, w, h),
+        (&pic.u, pic.uv_stride, cw, ch),
+        (&pic.v, pic.uv_stride, cw, ch),
+    ] {
+        let mut out = Vec::with_capacity(pw * ph);
+        for row in 0..ph {
+            let s = BORDER * stride + BORDER + row * stride;
+            out.extend_from_slice(&data[s..s + pw]);
+        }
+        planes.push((out, pw));
+    }
+    let video = frame.video_mut().expect("video frame");
+    for (data, linesize) in planes {
+        video.planes.push(FramePlane {
+            buffer: Buffer::from_slice(&data),
+            offset: 0,
+            linesize,
+        });
+    }
+    frame
+}
+
+#[test]
+fn identical_frame_reuses_reference_via_skipped_macroblocks() {
+    let (width, height) = (64usize, 48usize);
+    let mut enc = encoder(width as u32, height as u32, PixelFormat::Yuv420p, 4);
+    let mut dec = decoder(width as u32, height as u32, PixelFormat::Yuv420p);
+    let frame = build_frame(width, height, 0, PixelFormat::Yuv420p);
+    let mut sizes = Vec::new();
+    let mut decoded = Vec::new();
+    // Feed the encoder's own reconstruction back as the next source: the
+    // residual is then exactly zero, so interior macroblocks are skipped.
+    for idx in 0..2 {
+        let input = if idx == 0 {
+            frame.clone()
+        } else {
+            frame_from_picture(enc.reconstructed(), idx)
+        };
+        enc.send_frame(Some(&input)).expect("send");
+        let packet = enc.receive_packet().expect("receive");
+        sizes.push(packet.data.data().len());
+        dec.send_packet(Some(&packet)).expect("dec send");
+        while let Ok(out) = dec.receive_frame() {
+            decoded.push(plane_bytes(&out));
+        }
+    }
+    dec.send_packet(None).expect("dec drain");
+    while let Ok(out) = dec.receive_frame() {
+        decoded.push(plane_bytes(&out));
+    }
+    assert_eq!(decoded.len(), 2);
+    // The P picture reconstructs the reference exactly: every interior
+    // macroblock is skipped and the slice-edge ones carry no residual.
+    assert_eq!(
+        decoded[0], decoded[1],
+        "P picture must reproduce the reference"
+    );
+    // It must actually take the skip path instead of re-coding the frame.
+    assert!(
+        sizes[1] * 2 < sizes[0],
+        "P picture {} bytes vs I picture {} bytes",
+        sizes[1],
+        sizes[0]
+    );
+}
+
+#[test]
+fn flush_starts_a_new_gop_with_an_i_picture() {
+    let (width, height) = (64usize, 48usize);
+    let mut enc = encoder(width as u32, height as u32, PixelFormat::Yuv420p, 4);
+    let frame = build_frame(width, height, 0, PixelFormat::Yuv420p);
+    enc.send_frame(Some(&frame)).unwrap();
+    let first = enc.receive_packet().unwrap();
+    assert_eq!(&first.data.data()[..4], &[0, 0, 1, 0xb3]);
+    enc.send_frame(Some(&frame)).unwrap();
+    let p = enc.receive_packet().unwrap();
+    assert_eq!(&p.data.data()[..4], &[0, 0, 1, 0x00], "second picture is P");
+    enc.flush();
+    enc.send_frame(Some(&frame)).unwrap();
+    let after = enc.receive_packet().unwrap();
+    // A sequence header again means the picture after a flush is an I
+    // picture, not a P picture predicted from the pre-flush reference.
+    assert_eq!(&after.data.data()[..4], &[0, 0, 1, 0xb3]);
 }
 
 #[test]
