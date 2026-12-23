@@ -61,6 +61,9 @@ pub fn interp(plane: &[u8], stride: usize, x: isize, y: isize, fx: usize, fy: us
 // The ten parameters are the block geometry itself (source, stride, origin,
 // vector, destination, stride, size); bundling them would not make the call
 // sites clearer.
+// The ten parameters are the block geometry itself (source, stride, origin,
+// vector, destination, stride, size); bundling them would not make the call
+// sites clearer. This is a FFmpeg-compatible API pattern.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_block(
     src: &[u8],

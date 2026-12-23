@@ -224,11 +224,34 @@ fn roundtrip_i420_q8() {
 }
 
 #[test]
+fn roundtrip_i422_q8() {
+    roundtrip(PixelFormat::Yuv422p, 64, 48, 8, 25.0);
+}
+
+#[test]
+fn roundtrip_i420_q4_128x96() {
+    roundtrip(PixelFormat::Yuv420p, 128, 96, 4, 30.0);
+}
+
+#[test]
+fn roundtrip_i422_q4_128x96() {
+    roundtrip(PixelFormat::Yuv422p, 128, 96, 4, 30.0);
+}
+
+#[test]
 fn roundtrip_all_dc_precisions() {
     // With a hardcoded precision-0 DC quantiser, every precision > 0 shifts
     // the decoded DC and P predictions drift, so this floor fails loudly.
     for precision in 0..=3 {
         roundtrip_ex(PixelFormat::Yuv420p, 64, 48, 4, precision, 30.0);
+    }
+}
+
+#[test]
+fn roundtrip_all_dc_precisions_422() {
+    // Same but for 4:2:2, verifying chroma siting fix.
+    for precision in 0..=3 {
+        roundtrip_ex(PixelFormat::Yuv422p, 64, 48, 4, precision, 30.0);
     }
 }
 
