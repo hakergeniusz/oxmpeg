@@ -438,7 +438,9 @@ fn parse_bext(data: &[u8], metadata: &mut Metadata) {
         return;
     };
     pos += 8;
-    let time_reference = u64::from_le_bytes(field.try_into().expect("8 bytes"));
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(field);
+    let time_reference = u64::from_le_bytes(arr);
     metadata.set("time_reference", time_reference.to_string());
 
     let Some(field) = data.get(pos..pos + 2) else {
@@ -453,7 +455,9 @@ fn parse_bext(data: &[u8], metadata: &mut Metadata) {
             let Some(field) = data.get(pos..pos + 8) else {
                 return;
             };
-            *part = u64::from_be_bytes(field.try_into().expect("8 bytes"));
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(field);
+            *part = u64::from_be_bytes(arr);
             pos += 8;
         }
         if umid_parts.iter().any(|&p| p != 0) {
@@ -923,11 +927,14 @@ impl Demuxer for WavDemuxer {
                     metadata.set(DISP_KEY, encode_hex(&data));
                 }
             } else if kind == ChunkKind::Ixml {
-                read_ixml(io, payload_size, &mut metadata)?;
+                if read_ixml(io, payload_size, &mut metadata).is_err() {
+                    tracing::warn!("truncated iXML chunk, skipping");
+                }
             } else if kind == ChunkKind::Bext {
                 let len = payload_size.min(MAX_METADATA_CHUNK) as usize;
-                let data = io.read_bytes(len)?;
-                parse_bext(&data, &mut metadata);
+                if let Ok(data) = io.read_bytes(len) {
+                    parse_bext(&data, &mut metadata);
+                }
             }
 
             if stop_after_data {
