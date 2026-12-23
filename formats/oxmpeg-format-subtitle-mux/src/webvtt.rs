@@ -44,11 +44,13 @@ impl WebVttMuxer {
 
     /// Queue each `STYLE` block in `style` unless it is already queued.
     ///
-    /// `webvtt_style` metadata carries every block joined by a blank line
+    /// `webvtt_style` metadata carries every block joined by a newline
     /// (the demuxer's encoding) and a WebVTT `STYLE` block cannot contain
-    /// one, so a blank line separates blocks.
+    /// a blank line, so a newline separates blocks. A blank-line-joined
+    /// value from an external source is also tolerated: its empty entries
+    /// are skipped.
     fn add_style(&mut self, style: &str) {
-        for block in style.split("\n\n").map(str::trim) {
+        for block in style.split('\n').map(str::trim) {
             if !block.is_empty() && !self.styles.iter().any(|s| s == block) {
                 self.styles.push(block.to_string());
             }

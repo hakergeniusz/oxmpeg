@@ -239,7 +239,7 @@ fn webvtt_multiple_style_blocks_survive_remux() {
     let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_TWO_STYLES);
     assert_eq!(
         streams[0].metadata.get("webvtt_style"),
-        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+        Some("::cue { color: red }\n::cue(b) { font-weight: bold }")
     );
     assert_eq!(packets.len(), 2);
 
@@ -253,7 +253,7 @@ fn webvtt_multiple_style_blocks_survive_remux() {
     let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
     assert_eq!(
         streams2[0].metadata.get("webvtt_style"),
-        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+        Some("::cue { color: red }\n::cue(b) { font-weight: bold }")
     );
     assert_eq!(cues(&packets2), cues(&packets));
 }

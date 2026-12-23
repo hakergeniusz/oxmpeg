@@ -176,9 +176,10 @@ impl Demuxer for WebVttDemuxer {
         let mut stream = Stream::new(0, params);
         stream.time_base = MS_TIME_BASE;
         if !self.styles.is_empty() {
-            stream
-                .metadata
-                .set("webvtt_style", self.styles.join("\n\n"));
+            // Join with a single newline (CSS concatenation): a blank line
+            // inside the metadata would terminate a `STYLE` block on re-demux
+            // and drop every cue after it.
+            stream.metadata.set("webvtt_style", self.styles.join("\n"));
         }
 
         Ok(DemuxerHeader {

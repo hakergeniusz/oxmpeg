@@ -522,7 +522,7 @@ bit (8), matching FFmpeg's default `decode()` behavior.
 WebVTT to WebVTT remux loses the styling. Cue text is written verbatim.
 
 **Oxmpeg**: `oxmpeg-format-subtitle-demux` keeps `STYLE` block contents as
-`webvtt_style` stream metadata (multiple blocks joined by a blank line) and
+`webvtt_style` stream metadata (multiple blocks joined by a newline) and
 `oxmpeg-format-subtitle-mux` writes each block back as its own `STYLE`
 block, so styling survives a remux. Cue settings are carried as side data
 both ways, and when position rectangle side data meets a known canvas the
