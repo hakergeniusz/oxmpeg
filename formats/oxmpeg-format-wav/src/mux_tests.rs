@@ -19,7 +19,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{Rf64Mode, WavMuxer};
+use crate::{DISP_KEY, Rf64Mode, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -77,6 +77,54 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+/// A RIFF chunk: fourcc, 32-bit size, payload, word padding.
+fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if !payload.len().is_multiple_of(2) {
+        out.push(0);
+    }
+    out
+}
+
+/// Wrap already-serialized chunks in a RIFF/WAVE header.
+fn wav_file(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = chunks.concat();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(&body);
+    out
+}
+
+fn pcm_fmt_payload() -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    fmt.extend_from_slice(&2u16.to_le_bytes()); // channels
+    fmt.extend_from_slice(&48000u32.to_le_bytes());
+    fmt.extend_from_slice(&192000u32.to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes()); // block align
+    fmt.extend_from_slice(&16u16.to_le_bytes()); // bits
+    fmt
+}
+
+/// Find a chunk in a WAV file, returning the offset of its id and its payload.
+fn find_chunk<'a>(bytes: &'a [u8], id: &[u8; 4]) -> Option<(usize, &'a [u8])> {
+    let mut pos = 12; // skip RIFF size + WAVE
+    while pos + 8 <= bytes.len() {
+        let size = u32_at(bytes, pos + 4) as usize;
+        let payload = bytes.get(pos + 8..pos + 8 + size)?;
+        if &bytes[pos..pos + 4] == id {
+            return Some((pos, payload));
+        }
+        pos += 8 + size + (size & 1);
+    }
+    None
 }
 
 #[test]
@@ -668,6 +716,120 @@ fn w64_matches_ffmpeg_and_ffprobe_accepts_it() {
     for path in [&raw, &ours, &theirs] {
         let _ = std::fs::remove_file(path);
     }
+}
+
+// ---------------------------------------------------------------------------
+// DISP (displayable text / artwork)
+// ---------------------------------------------------------------------------
+
+/// A text `DISP` payload: display type 1, then NUL-terminated text.
+fn text_disp_payload() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u32.to_le_bytes()); // 1 = text
+    out.extend_from_slice(b"Oxmpeg display title\0");
+    out
+}
+
+#[test]
+fn disp_chunk_round_trips_through_demux_and_mux() {
+    let pcm = test_pcm();
+    let disp = text_disp_payload();
+    let input = wav_file(&[
+        riff_chunk(b"fmt ", &pcm_fmt_payload()),
+        riff_chunk(b"DISP", &disp),
+        riff_chunk(b"data", &pcm),
+    ]);
+    let in_path = temp_path("disp-in");
+    std::fs::write(&in_path, &input).unwrap();
+
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    let hex = header
+        .metadata
+        .get(DISP_KEY)
+        .expect("DISP chunk captured")
+        .to_string();
+    assert_eq!(hex, encode_hex(&disp));
+
+    let out_path = temp_path("disp-out");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata(DISP_KEY, &hex).unwrap();
+    mux_to_file(&mut muxer, &out_path, &pcm);
+
+    let output = std::fs::read(&out_path).unwrap();
+    let (offset, payload) = find_chunk(&output, b"DISP").expect("DISP chunk re-emitted");
+    let (input_offset, _) = find_chunk(&input, b"DISP").unwrap();
+    // The whole chunk (id, size and payload) is identical to the input's.
+    assert_eq!(
+        &output[offset..offset + 8 + payload.len()],
+        &input[input_offset..input_offset + 8 + disp.len()]
+    );
+    assert_eq!(payload, disp.as_slice());
+
+    // Audio preserved and the display data still parses after a second demux.
+    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    let (reheader, redemuxed) = demux_file(&out_path);
+    assert_eq!(redemuxed, pcm);
+    assert_eq!(reheader.metadata.get(DISP_KEY), Some(hex.as_str()));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn no_disp_output_is_byte_identical() {
+    let pcm = test_pcm();
+    let first_path = temp_path("no-disp-first");
+    mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
+    let first = std::fs::read(&first_path).unwrap();
+
+    let (header, demuxed) = demux_file(&first_path);
+    assert_eq!(demuxed, pcm);
+    assert!(header.metadata.get(DISP_KEY).is_none());
+
+    let second_path = temp_path("no-disp-second");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &second_path, &pcm);
+    assert_eq!(first, std::fs::read(&second_path).unwrap());
+    assert!(find_chunk(&first, b"DISP").is_none());
+
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+}
+
+#[test]
+fn disp_metadata_must_be_hex() {
+    let mut muxer = WavMuxer::new();
+    assert!(muxer.set_metadata(DISP_KEY, "abc").is_err()); // odd length
+    assert!(muxer.set_metadata(DISP_KEY, "zz").is_err()); // not hex
+    assert!(muxer.disp.is_none());
+    // Uppercase hex is accepted and unknown keys are ignored.
+    assert!(muxer.set_metadata(DISP_KEY, "00FF").is_ok());
+    assert_eq!(muxer.disp.as_deref(), Some([0x00u8, 0xFF].as_slice()));
+    assert!(muxer.set_metadata("title", "not hex").is_ok());
+}
+
+#[test]
+fn oversized_disp_chunk_is_not_captured() {
+    // One byte past the 1 MiB cap: the demuxer must skip it, not buffer it.
+    let pcm = test_pcm();
+    let disp = vec![0u8; (1 << 20) + 1];
+    let input = wav_file(&[
+        riff_chunk(b"fmt ", &pcm_fmt_payload()),
+        riff_chunk(b"DISP", &disp),
+        riff_chunk(b"data", &pcm),
+    ]);
+    let path = temp_path("disp-too-big");
+    std::fs::write(&path, &input).unwrap();
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(demuxed, pcm);
+    assert!(header.metadata.get(DISP_KEY).is_none());
+
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

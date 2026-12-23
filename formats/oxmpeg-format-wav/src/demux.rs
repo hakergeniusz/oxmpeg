@@ -27,6 +27,8 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
+use crate::{DISP_KEY, encode_hex};
+
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
@@ -64,8 +66,13 @@ enum ChunkKind {
     Fmt,
     Data,
     Fact,
+    Disp,
     Other,
 }
+
+/// Largest `DISP` chunk we buffer. Artwork is usually a small BMP/TIFF, so this
+/// only guards against a malformed size field.
+const MAX_DISP_CHUNK: u64 = 1 << 20;
 
 // ---------------------------------------------------------------------------
 // Codec / format mapping (libavformat/riffdec.c, libavformat/utils.c)
@@ -602,6 +609,9 @@ impl Demuxer for WavDemuxer {
         let mut got_fmt = false;
         let mut data_size: u64 = ds64_data_size;
         let mut got_data = false;
+        // Container metadata: chunks such as `DISP` can sit before or after the
+        // audio payload in RF64 files, so they are collected here.
+        let mut metadata = Metadata::new();
 
         loop {
             // Read the chunk id and size. RIFF-family chunks use a 4-byte tag
@@ -647,6 +657,7 @@ impl Demuxer for WavDemuxer {
                     b"fmt " => ChunkKind::Fmt,
                     b"data" => ChunkKind::Data,
                     b"fact" => ChunkKind::Fact,
+                    b"DISP" => ChunkKind::Disp,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -745,6 +756,16 @@ impl Demuxer for WavDemuxer {
                         io.read_u32le()?
                     };
                     sample_count = i64::from(count);
+                }
+            } else if kind == ChunkKind::Disp {
+                // FFmpeg's wav_read_header() skips `DISP` as an unknown chunk;
+                // oxmpeg keeps the first one verbatim (hex in metadata) so the
+                // muxer can restore the displayable text or artwork.
+                if metadata.get(DISP_KEY).is_none()
+                    && payload_size <= MAX_DISP_CHUNK
+                    && let Ok(data) = io.read_bytes(payload_size as usize)
+                {
+                    metadata.set(DISP_KEY, encode_hex(&data));
                 }
             }
 
@@ -852,7 +873,7 @@ impl Demuxer for WavDemuxer {
         let duration = stream.duration;
         Ok(DemuxerHeader {
             streams: vec![stream],
-            metadata: Metadata::new(),
+            metadata,
             duration,
             start_time: 0,
             chapters: Vec::new(),
