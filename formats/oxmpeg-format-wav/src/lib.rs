@@ -283,7 +283,7 @@ fn write_bext_payload(metadata: &Metadata) -> Vec<u8> {
     let umid = metadata.get("umid").filter(|v| v.len() > 2);
     let mut umid_parts = 0;
     if let Some(umid) = umid {
-        let hex = &umid[2..];
+        let hex = umid.get(2..).unwrap_or("");
         for group in hex.as_bytes().chunks_exact(16).take(8) {
             let text = std::str::from_utf8(group).unwrap_or("");
             let part = u64::from_str_radix(text, 16).unwrap_or(0);

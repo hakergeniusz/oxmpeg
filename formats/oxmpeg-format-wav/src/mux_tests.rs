@@ -444,6 +444,34 @@ fn non_seekable_output_keeps_ffmpeg_placeholders() {
 }
 
 #[test]
+fn non_seekable_with_ixml_appended_after_data() {
+    let pcm = test_pcm();
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let mut io = BufferedIo::new(Box::new(MemoryIo::new(Arc::clone(&shared))));
+    let mut muxer = WavMuxer::new();
+    // Set iXML metadata so the non-seekable trailer path appends it after data.
+    muxer.set_metadata("iXML", TEST_IXML).unwrap();
+    muxer
+        .write_header(&mut io, &[Stream::new(0, test_params())])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(&pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = shared.lock().unwrap().clone();
+    // The file should end with the iXML chunk after data.
+    let data_pos = bytes.windows(4).position(|w| w == b"data").unwrap();
+    let ixml_pos = bytes.windows(4).position(|w| w == b"iXML").unwrap();
+    assert!(ixml_pos > data_pos, "iXML should be after data in non-seekable output");
+    // Demux back should recover the iXML metadata.
+    let (header, _) = demux_bytes(&bytes);
+    assert_eq!(header.metadata.get("iXML"), Some(TEST_IXML));
+}
+
+#[test]
 fn non_seekable_rf64_always_keeps_zero_ds64() {
     let path = temp_path("non-seekable-always");
     let pcm = test_pcm();
