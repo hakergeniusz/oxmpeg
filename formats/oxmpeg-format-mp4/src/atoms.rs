@@ -1178,11 +1178,12 @@ fn write_mp4v_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&[0u8; 32]); // compressorname
     c.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
     c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
-    // FFmpeg writes colr before the codec-specific boxes.
+    // FFmpeg writes the codec-specific box first and colr later
+    // (mov_write_video_tag: esds at movenc.c:3069, colr at movenc.c:3141).
+    c.extend_from_slice(&write_esds(track));
     if let Some(colr) = write_colr(track) {
         c.extend_from_slice(&colr);
     }
-    c.extend_from_slice(&write_esds(track));
     mp4_box(b"mp4v", &c)
 }
 
@@ -1412,7 +1413,7 @@ fn mpeg4_bit_rates(track: &TrackState) -> (u32, u32, u32) {
 fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
     let (buffer_size, max_bit_rate, avg_bit_rate) = mpeg4_bit_rates(track);
 
-    // DecoderSpecificInfo (tag 0x05) — AudioSpecificConfig for AAC, the
+    // DecoderSpecificInfo (tag 0x05) - AudioSpecificConfig for AAC, the
     // MPEG-4 video configuration for mp4v. Omitted when there is no
     // extradata, like FFmpeg's `write_dsi` gate.
     let dec_specific =

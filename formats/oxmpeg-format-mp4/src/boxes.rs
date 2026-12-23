@@ -1235,8 +1235,12 @@ mod tests {
     /// parser and return the extracted DecoderSpecificInfo.
     fn parse_esds_payload(payload: &[u8]) -> Result<Vec<u8>> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // The counter restarts at 0 in every test process, so include the pid
+        // too: nextest runs each test in its own process and the esds tests
+        // would otherwise race on the same temp file name.
         let path = std::env::temp_dir().join(format!(
-            "oxmpeg_parse_esds_{}.bin",
+            "oxmpeg_parse_esds_{}_{}.bin",
+            std::process::id(),
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&path, payload).unwrap();
