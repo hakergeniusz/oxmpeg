@@ -182,6 +182,9 @@ pub struct BufferedIo {
     /// Cancellation handle checked before every transfer (FFmpeg's
     /// `AVIOContext::interrupt_callback`).
     interrupt: Option<Interrupt>,
+    /// URL or path this input was opened from (FFmpeg's
+    /// `AVIOContext::filename` / `AVFormatContext::url`).
+    name: Option<String>,
     read_buf: Vec<u8>,
     read_pos: usize,
     read_len: usize,
@@ -196,12 +199,28 @@ impl BufferedIo {
         Self {
             inner,
             interrupt: None,
+            name: None,
             read_buf: vec![0u8; Self::DEFAULT_BUF_SIZE],
             read_pos: 0,
             read_len: 0,
             write_buf: vec![0u8; Self::DEFAULT_BUF_SIZE],
             write_pos: 0,
         }
+    }
+
+    /// Set the URL or path this input was opened from (FFmpeg stores the
+    /// same string as `AVFormatContext::url`).
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = Some(name.into());
+    }
+
+    /// URL or path this input was opened from, when known.
+    ///
+    /// Demuxers that open other resources relative to their input (the
+    /// concat demuxer resolves its playlist entries against the script's
+    /// location) use this like FFmpeg's `AVFormatContext::url`.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// Install a cancellation handle. It is also forwarded to the underlying
@@ -834,5 +853,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The input name is metadata on the I/O context, like FFmpeg's
+    /// `AVFormatContext::url`: demuxers that open nested resources read it.
+    #[test]
+    fn buffered_io_carries_the_opened_name() {
+        let mut io = BufferedIo::new(Box::new(FileIo::create("/dev/null").unwrap()));
+        assert_eq!(io.name(), None);
+        io.set_name("list.txt");
+        assert_eq!(io.name(), Some("list.txt"));
     }
 }

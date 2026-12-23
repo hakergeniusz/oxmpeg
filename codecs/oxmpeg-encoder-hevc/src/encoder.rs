@@ -9,19 +9,20 @@
 //! short-term RPS of every inter slice carries exactly the pictures its
 //! L0/L1 lists need; B slices activate two entries per list, enable temporal
 //! MVP and rely on the SPS reorder fields for display-order output.
-//! Pictures are made of 16x16 CTBs, each one unsplit 16x16 coding unit:
+//! Pictures are made of CTBs (32x32 by default, 16 or 64 selectable), each
+//! coded by a recursive coding quadtree with an RD choice at every depth:
 //!
-//! - intra CUs are 2Nx2N, with a residual quadtree that splits the 16x16
-//!   luma transform block into 8x8 TUs (and the 8x8 chroma block into 4x4
-//!   chroma TUs) when rate-distortion says so, down to 4x4 TUs with
+//! - a CU is coded as 2Nx2N intra, with a residual quadtree that splits the
+//!   CU's luma transform block into smaller TUs (and the chroma block along
+//!   with it) when rate-distortion says so, down to 4x4 TUs with
 //!   `tu_depth = 2` (the 4x4 chroma is then carried to the last child);
 //!   `max_transform_hierarchy_depth_intra` signals the depth;
-//! - inter CUs are 16x16 (`part_mode = PART_2Nx2N`), either merge/skip
+//! - inter CUs are 2Nx2N (`part_mode = PART_2Nx2N`), either merge/skip
 //!   (candidate list derived exactly like the decoder's, temporal candidate
 //!   included) or AMVP (MVP per list from the AMVP candidate list, signalled
 //!   MVD), with L0, L1 or averaged bi-prediction through the decoder's DSP
 //!   kernels;
-//! - each inter CTB picks intra or inter, and the merge/AMVP and prediction
+//! - each inter CU picks intra or inter, and the merge/AMVP and prediction
 //!   direction, by rate-distortion cost.
 //!
 //! Residuals are forward-transformed, quantised and coded with the CABAC
@@ -65,7 +66,7 @@ use crate::intra::{self, Picture};
 use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
-use crate::params::{CTB_SIZE, EncoderParams, SubpelSearch};
+use crate::params::{EncoderParams, SubpelSearch};
 use crate::rate_control::{
     PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
     resolve_i_qp_offset, resolve_vbv,
@@ -73,14 +74,13 @@ use crate::rate_control::{
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
-/// Chroma samples per CTB side for 4:2:0.
-const CHROMA_CTB: usize = CTB_SIZE as usize / 2;
 /// Quantiser used when the caller sets no `qp` option.
 const DEFAULT_QP: i32 = 26;
-/// `log2` of the CTB size, the only CU depth the encoder emits.
-const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
+/// Largest coding unit the intra prediction and DSP kernels support (32x32),
+/// so a 64x64 CTB always splits at least once.
+const MAX_CU_LOG2: u32 = 5;
 /// Default number of past references searched per list: the behaviour the
 /// encoder had before the `refs` option existed.
 const DEFAULT_MAX_REFS: u32 = 2;
@@ -551,6 +551,16 @@ struct SliceCoder<'a> {
 }
 
 impl<'a> SliceCoder<'a> {
+    /// `log2` of the CTB size signalled in this session's SPS.
+    fn ctb_log2(&self) -> u32 {
+        self.sps.log2_ctb_size
+    }
+
+    /// CTB side in luma samples.
+    fn ctb_size(&self) -> usize {
+        1usize << self.sps.log2_ctb_size
+    }
+
     fn new(setup: SliceSetup<'a>, ctb_count: u32) -> Self {
         let qp = setup.qp;
         let min_pu_width = setup.params.width as usize >> setup.sps.log2_min_pu_size;
@@ -757,6 +767,7 @@ impl<'a> SliceCoder<'a> {
     /// states.
     fn encode_picture(&mut self) -> Vec<Vec<u8>> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
+        let ctb_size = self.ctb_size();
         let mut ends: Vec<u32> = self.slice_starts[1..].to_vec();
         ends.push(ctb_count);
         let mut out = Vec::with_capacity(self.slice_starts.len());
@@ -765,8 +776,8 @@ impl<'a> SliceCoder<'a> {
         for ctb in 0..ctb_count {
             let ctb_x = ctb % self.params.ctb_width;
             let ctb_y = ctb / self.params.ctb_width;
-            let x0 = ctb_x as usize * CTB_SIZE as usize;
-            let y0 = ctb_y as usize * CTB_SIZE as usize;
+            let x0 = ctb_x as usize * ctb_size;
+            let y0 = ctb_y as usize * ctb_size;
             self.slice_addr_tab[ctb as usize] = self.slice_start_rs as i32;
             let flags = self.ctb_flags(ctb_x as i32, ctb_y as i32);
             self.write_sao_params(ctb as usize, flags.ctb_left_flag, flags.ctb_up_flag);
@@ -963,7 +974,8 @@ impl<'a> SliceCoder<'a> {
         let ctb_height = self.params.ctb_height as usize;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        let ctb = CTB_SIZE as usize;
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         // SAO is an in-loop filter, so its distortion reduction also carries
         // into the reference pictures of later frames; the picture lambda
         // (calibrated on residual coding) under-weights it. The 0.5 scale was
@@ -996,8 +1008,8 @@ impl<'a> SliceCoder<'a> {
                     height: size.min(self.pic.heights[c] - y0),
                 };
                 let luma = region(0, x0, y0, ctb);
-                let cb = region(1, x0 / 2, y0 / 2, CHROMA_CTB);
-                let cr = region(2, x0 / 2, y0 / 2, CHROMA_CTB);
+                let cb = region(1, x0 / 2, y0 / 2, chroma_ctb);
+                let cr = region(2, x0 / 2, y0 / 2, chroma_ctb);
                 let mut params = SaoParams::default();
                 sao::decide_luma(&luma, lambda2).write_into(&mut params, 0);
                 let (cb_choice, cr_choice) = sao::decide_chroma(&cb, &cr, lambda2);
@@ -1089,13 +1101,14 @@ impl<'a> SliceCoder<'a> {
 
     /// One coding tree block: forced PCM, or the recursive coding quadtree.
     fn encode_ctb(&mut self, x0: usize, y0: usize) {
+        let log2 = self.ctb_log2();
         if self.slice_type == SliceType::I && (self.force_pcm || self.qp <= 0) {
             self.encode_pcm(x0, y0);
-            self.set_ct_depth(x0, y0, CTB_LOG2, 0);
-            self.tu_events.push((x0, y0, CTB_LOG2));
+            self.set_ct_depth(x0, y0, log2, 0);
+            self.tu_events.push((x0, y0, log2));
             return;
         }
-        self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
+        self.encode_coding_tree(x0, y0, log2, 0);
     }
 
     /// Recursive coding quadtree (H.265 7.3.8.4) with a rate-distortion choice
@@ -1112,25 +1125,39 @@ impl<'a> SliceCoder<'a> {
         // belongs to a deeper coding tree than this node. A slice boundary
         // makes those neighbours unavailable, exactly like the decoder's
         // `hls_coding_quadtree` gating on the CTB flags.
-        let flags = self.ctb_flags(
-            (x0 / CTB_SIZE as usize) as i32,
-            (y0 / CTB_SIZE as usize) as i32,
-        );
-        let x0b = x0 & (CTB_SIZE as usize - 1);
-        let y0b = y0 & (CTB_SIZE as usize - 1);
+        let ctb_size = self.ctb_size();
+        let flags = self.ctb_flags((x0 / ctb_size) as i32, (y0 / ctb_size) as i32);
+        let x0b = x0 & (ctb_size - 1);
+        let y0b = y0 & (ctb_size - 1);
         let left_deeper = (flags.ctb_left_flag || x0b != 0)
             && u32::from(self.ct_depth_at(x0 as isize - 1, y0 as isize)) > depth;
         let above_deeper = (flags.ctb_up_flag || y0b != 0)
             && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
+        let split_ctx =
+            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize;
+        // The intra prediction and DSP kernels top out at 32x32, so a 64x64
+        // node is always split (the split flag is still explicit).
+        let must_split = log2 > MAX_CU_LOG2;
+        // A search-depth cap codes the whole CU: the split flag is still
+        // present above the minimum CB size, just always 0.
+        if must_split || depth >= self.params.max_cu_depth {
+            self.encode_bin(split_ctx, must_split);
+            if must_split {
+                let half = (1usize << log2) >> 1;
+                for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                    self.encode_coding_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+                }
+            } else {
+                self.encode_cu(x0, y0, log2, depth);
+            }
+            return;
+        }
         let lambda2 = self.lambda2();
 
         // Alternative 1: the whole CU.
         let saved = self.clone();
         let rate0 = self.rate_state();
-        self.encode_bin(
-            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
-            false,
-        );
+        self.encode_bin(split_ctx, false);
         self.encode_cu(x0, y0, log2, depth);
         let cost_whole = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
         let state_whole = self.clone();
@@ -1138,10 +1165,7 @@ impl<'a> SliceCoder<'a> {
         // Alternative 2: split into four children coded in z-order.
         *self = saved;
         let rate0 = self.rate_state();
-        self.encode_bin(
-            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
-            true,
-        );
+        self.encode_bin(split_ctx, true);
         let half = (1usize << log2) >> 1;
         let mut distortion = 0u64;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
@@ -1177,7 +1201,8 @@ impl<'a> SliceCoder<'a> {
         // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
         // residual's distortion and rate, at the picture's `lambda^2`
         // (`rd_lambda2`).
-        if log2 == CTB_LOG2 && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
+        if log2 == self.ctb_log2() && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr)
+        {
             self.encode_pcm(x0, y0);
             self.tu_events.push((x0, y0, log2));
             return;
@@ -1185,7 +1210,7 @@ impl<'a> SliceCoder<'a> {
 
         // coding_unit(): above the minimum CB size intra part_mode is inferred
         // to PART_2Nx2N, so only pcm_flag follows.
-        if log2 == CTB_LOG2 {
+        if log2 == self.ctb_log2() {
             self.encode_terminate(false);
         }
 
@@ -1304,6 +1329,7 @@ impl<'a> SliceCoder<'a> {
                 &self.ipm,
                 self.min_pu_width,
                 self.sps.log2_min_pu_size,
+                self.sps.log2_ctb_size,
                 px,
                 py,
                 up,
@@ -1350,8 +1376,10 @@ impl<'a> SliceCoder<'a> {
     /// RD cost, and for inter the merge/AMVP and prediction-direction choice
     /// as well.
     fn encode_cu_inter(&mut self, x0: usize, y0: usize, log2: u32, ct_depth: u32) {
-        let x_ctb = (x0 / CTB_SIZE as usize) as i32;
-        let y_ctb = (y0 / CTB_SIZE as usize) as i32;
+        let ctb_size = self.ctb_size();
+        let ctb_log2 = self.ctb_log2();
+        let x_ctb = (x0 / ctb_size) as i32;
+        let y_ctb = (y0 / ctb_size) as i32;
         let flags = self.ctb_flags(x_ctb, y_ctb);
         let size = 1usize << log2;
         let na = set_neighbour_available(
@@ -1359,13 +1387,13 @@ impl<'a> SliceCoder<'a> {
             y0 as i32,
             size as i32,
             size as i32,
-            CTB_LOG2,
+            ctb_log2,
             flags,
         );
         let x_cb = x0 >> self.sps.log2_min_cb_size;
         let y_cb = y0 >> self.sps.log2_min_cb_size;
-        let left_avail = flags.ctb_left_flag || (x0 & (CTB_SIZE as usize - 1)) != 0;
-        let up_avail = flags.ctb_up_flag || (y0 & (CTB_SIZE as usize - 1)) != 0;
+        let left_avail = flags.ctb_left_flag || (x0 & (ctb_size - 1)) != 0;
+        let up_avail = flags.ctb_up_flag || (y0 & (ctb_size - 1)) != 0;
         let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
         let above_skip = up_avail && self.skip_at(x_cb, y_cb, 0, -1);
         let skip_inc = left_skip as usize + above_skip as usize;
@@ -1896,7 +1924,7 @@ impl<'a> SliceCoder<'a> {
             if log2 == self.sps.log2_min_cb_size {
                 self.encode_intra_min_cb(x0, y0, log2);
             } else {
-                if log2 == CTB_LOG2 {
+                if log2 == self.ctb_log2() {
                     self.encode_terminate(false); // pcm_flag
                 }
                 self.encode_intra_body(
@@ -1985,7 +2013,7 @@ impl<'a> SliceCoder<'a> {
     /// `luma_intra_pred_mode`. Returns `(up, left)`.
     fn pu_neighbour_avail(&self, x0: usize, y0: usize) -> (bool, bool) {
         let flags = self.na_flags(x0, y0);
-        let mask = CTB_SIZE as usize - 1;
+        let mask = self.ctb_size() - 1;
         (
             flags.ctb_up_flag || (y0 & mask) != 0,
             flags.ctb_left_flag || (x0 & mask) != 0,
@@ -1994,10 +2022,8 @@ impl<'a> SliceCoder<'a> {
 
     /// CTB neighbour flags of the CTB containing `(x0, y0)`.
     fn na_flags(&self, x0: usize, y0: usize) -> NeighbourCtbFlags {
-        self.ctb_flags(
-            (x0 / CTB_SIZE as usize) as i32,
-            (y0 / CTB_SIZE as usize) as i32,
-        )
+        let ctb = self.ctb_size();
+        self.ctb_flags((x0 / ctb) as i32, (y0 / ctb) as i32)
     }
 
     /// The CTB neighbour flags for the current picture and slice segment
@@ -2014,7 +2040,7 @@ impl<'a> SliceCoder<'a> {
             ctb_up_right_flag: y_ctb > 0 && rs_in_slice + 1 >= ctb_width,
             ctb_up_left_flag: x_ctb > 0 && y_ctb > 0 && rs_in_slice > ctb_width,
             end_of_tiles_x: self.params.width as i32,
-            end_of_tiles_y: ((y_ctb + 1) * CTB_SIZE as i32).min(self.params.height as i32),
+            end_of_tiles_y: ((y_ctb + 1) * self.ctb_size() as i32).min(self.params.height as i32),
         }
     }
 
@@ -2150,46 +2176,53 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
         let c = y0 / 2 * cstride + x0 / 2;
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         let mut sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &luma.recon,
-            CTB_SIZE as usize,
-        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, CHROMA_CTB)
-            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, CHROMA_CTB);
+            ctb,
+        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, chroma_ctb)
+            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, chroma_ctb);
         sse = sse.max(1);
         let nz = |b: &CodedBlock| b.levels.iter().filter(|&&v| v != 0).count() as u64;
         let bits = 24 + 2 * (nz(luma) + nz(cb) + nz(cr));
         let lambda2 = rd_lambda2(self.qp);
-        let pcm_cost = lambda2 * (8.0 * 384.0 + 16.0);
+        // 8-bit samples of a 4:2:0 CTB (luma plus two half-size chroma
+        // planes) plus the pcm_alignment_zero_bit run.
+        let samples = (ctb * ctb * 3 / 2) as f64;
+        let pcm_cost = lambda2 * (8.0 * samples + 16.0);
         let intra_cost = sse as f64 + lambda2 * bits as f64;
         pcm_cost < intra_cost
     }
 
     /// I_PCM fallback (H.265 7.3.8.7): no prediction, no transform.
     fn encode_pcm(&mut self, x0: usize, y0: usize) {
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         self.encode_bin(ctx::PART_MODE_OFFSET, true);
         self.encode_terminate(true);
         self.bw.byte_align_zero();
         self.put_pcm_samples(x0, y0);
         // The decoder derives boundary strengths for the PCM CU in
         // hls_pcm_sample() (hls_transform_tree never runs for it).
-        self.tu_events.push((x0, y0, CTB_LOG2));
+        self.tu_events.push((x0, y0, self.ctb_log2()));
         // The PCM samples were raw bytes; re-arm the engine.
         self.cabac = CabacEncoder::new();
         // hls_pcm_sample(): the CU's samples are the source; the mode map is
         // reset to DC by intra_defaults().
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
-            for x in 0..CTB_SIZE as usize {
+        for y in 0..ctb {
+            for x in 0..ctb {
                 let v = self.planes.luma[(y0 + y) * luma_stride + x0 + x];
                 self.pic.set_sample(0, x0 + x, y0 + y, u16::from(v));
             }
         }
         for (c_idx, plane) in [(1usize, &self.planes.cb), (2usize, &self.planes.cr)] {
-            for y in 0..CHROMA_CTB {
-                for x in 0..CHROMA_CTB {
+            for y in 0..chroma_ctb {
+                for x in 0..chroma_ctb {
                     let v = plane[(y0 / 2 + y) * chroma_stride + x0 / 2 + x];
                     self.pic
                         .set_sample(c_idx, x0 / 2 + x, y0 / 2 + y, u16::from(v));
@@ -2200,8 +2233,8 @@ impl<'a> SliceCoder<'a> {
         // pcm_loop_filter_disabled, so deblock and SAO leave it untouched.
         if self.sps.pcm.pcm_loop_filter_disabled {
             let log2_min_pu = self.sps.log2_min_pu_size;
-            for y in 0..CTB_SIZE as usize {
-                for x in 0..CTB_SIZE as usize {
+            for y in 0..ctb {
+                for x in 0..ctb {
                     let px = (x0 + x) >> log2_min_pu;
                     let py = (y0 + y) >> log2_min_pu;
                     if let Some(v) = self.is_pcm.get_mut(py * self.min_pu_width + px) {
@@ -2211,7 +2244,7 @@ impl<'a> SliceCoder<'a> {
             }
         }
         let min_pu = self.sps.log2_min_pu_size;
-        let n = (CTB_SIZE as usize) >> min_pu;
+        let n = ctb >> min_pu;
         for j in 0..n {
             for i in 0..n {
                 let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
@@ -2224,18 +2257,20 @@ impl<'a> SliceCoder<'a> {
 
     /// `pcm_sample()` (H.265 7.3.8.7): luma block, then Cb and Cr blocks.
     fn put_pcm_samples(&mut self, x0: usize, y0: usize) {
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
+        for y in 0..ctb {
             let row = (y0 + y) * luma_stride + x0;
-            for &sample in &self.planes.luma[row..row + CTB_SIZE as usize] {
+            for &sample in &self.planes.luma[row..row + ctb] {
                 self.bw.put_bits(u32::from(sample), 8);
             }
         }
         for plane in [&self.planes.cb, &self.planes.cr] {
-            for y in 0..CHROMA_CTB {
+            for y in 0..chroma_ctb {
                 let row = (y0 / 2 + y) * chroma_stride + x0 / 2;
-                for &sample in &plane[row..row + CHROMA_CTB] {
+                for &sample in &plane[row..row + chroma_ctb] {
                     self.bw.put_bits(u32::from(sample), 8);
                 }
             }
@@ -2333,6 +2368,7 @@ impl<'a> SliceCoder<'a> {
             &self.ipm,
             self.min_pu_width,
             self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
             x0,
             y0,
             y0 > 0,
@@ -2546,6 +2582,7 @@ impl<'a> SliceCoder<'a> {
             &self.ipm,
             self.min_pu_width,
             self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
             x0,
             y0,
             up,
@@ -2604,7 +2641,10 @@ impl<'a> SliceCoder<'a> {
         let saved = self.pic.clone();
         let mut leaf = None;
         let mut leaf_cost = f64::INFINITY;
-        if !force_split {
+        // A CU larger than the maximum transform block cannot code a single
+        // leaf TU: hls_transform_tree infers split_transform_flag = 1 above
+        // MaxTbLog2SizeY (H.265 7.3.8.8), so only the split alternative runs.
+        if !force_split && log2 <= self.sps.log2_max_trafo_size {
             let l = self.try_tu_leaf(x0, y0, log2, pred);
             leaf_cost = self.tu_cost(&l, depth, parent_cbf, inter);
             if depth >= self.max_tu_depth || log2 <= self.sps.log2_min_tb_size {
@@ -2651,7 +2691,9 @@ impl<'a> SliceCoder<'a> {
             y: y0,
             log2,
             split: true,
-            forced_split: force_split,
+            // An intra NxN root split and every split above the maximum
+            // transform block are inferred by the decoder, never written.
+            forced_split: force_split || log2 > self.sps.log2_max_trafo_size,
             cbf_cb: if log2 == 3 {
                 cb.as_ref().is_some_and(|b| b.info.is_some())
             } else {
@@ -3675,7 +3717,19 @@ impl HevcEncoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        let mut params = EncoderParams::new(builder.width, builder.height)?;
+        // Coding-tree geometry: CTB size (16/32/64) and the maximum RD split
+        // depth below it. The defaults are the measured best (32 CTB, full
+        // search down to the 8x8 minimum coding block).
+        let ctu_size = match builder.options.get_i64("ctu_size") {
+            Some(v) => u32::try_from(v).map_err(|_| Error::InvalidArgument)?,
+            None => crate::params::CTB_SIZE,
+        };
+        let mut params = EncoderParams::with_ctu_size(builder.width, builder.height, ctu_size)?;
+        let full_depth = params.full_cu_depth();
+        params.max_cu_depth = match builder.options.get_i64("max_cu_depth") {
+            Some(v) => v.clamp(0, i64::from(full_depth)) as u32,
+            None => full_depth,
+        };
         params.deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let offset =
             |key: &str| -> i32 { builder.options.get_i64(key).unwrap_or(0).clamp(-6, 6) as i32 };
@@ -4697,8 +4751,11 @@ mod tests {
     }
 
     /// Compare the decoded visible samples with the encoder's last
-    /// reconstruction, plane by plane.
-    fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3]) {
+    /// reconstruction, plane by plane. The reconstruction planes cover the
+    /// whole coded picture, so the visible region is read with the coded
+    /// luma stride (`coded_width`), which may exceed the visible width when
+    /// the source is not CTB-aligned.
+    fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3], coded_width: u32) {
         let v = dec.video().unwrap();
         for c in 0..3 {
             let p = &v.planes[c];
@@ -4706,10 +4763,11 @@ mod tests {
             let shift = usize::from(c > 0);
             let w = (v.width as usize) >> shift;
             let h = (v.height as usize) >> shift;
+            let stride = (coded_width as usize) >> shift;
             for y in 0..h {
                 for x in 0..w {
                     let dv = bytes[p.offset + y * p.linesize + x];
-                    let rv = recon[c][y * w + x];
+                    let rv = recon[c][y * stride + x];
                     assert_eq!(dv, rv, "plane {c} ({x},{y})");
                 }
             }
@@ -4724,7 +4782,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&builder(64, 48, 26)).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// Squared error of the source against a reconstruction, all planes.
@@ -4772,7 +4830,11 @@ mod tests {
         );
         assert!(searched_sse <= fixed_sse);
         let dec = decode(&searched_data);
-        assert_recon_matches(&dec, searched.last_recon.as_ref().unwrap());
+        assert_recon_matches(
+            &dec,
+            searched.last_recon.as_ref().unwrap(),
+            searched.params.width,
+        );
     }
 
     /// A residual quadtree split must keep the encoder's prediction loop
@@ -4786,7 +4848,27 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+        }
+    }
+
+    /// Larger coding tree blocks (and a capped split search) must keep the
+    /// encoder's prediction loop bit-identical with the decoder.
+    #[test]
+    fn ctu_size_reconstruction_matches_decoder() {
+        for ctu in [32u32, 64] {
+            for (w, h) in [(64u32, 64u32), (128, 96), (48, 40)] {
+                for depth in ["0", "1", "9"] {
+                    let f = frame(w, h, |x, y| ((x * 7 + y * 13) % 256) as u8);
+                    let mut b = builder(w, h, 26);
+                    b.options.set("ctu_size", ctu.to_string());
+                    b.options.set("max_cu_depth", depth);
+                    let mut enc = HevcEncoder::new(&b).unwrap();
+                    let data = encode_packet(&mut enc, &f);
+                    let dec = decode(&data);
+                    assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+                }
+            }
         }
     }
 
@@ -4800,7 +4882,7 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
         }
     }
 
@@ -4826,7 +4908,7 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
         }
     }
 
@@ -4839,7 +4921,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&builder(64, 48, 34)).unwrap();
         let packets = [encode_packet(&mut enc, &f1), encode_packet(&mut enc, &f2)];
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The prediction loop of a B GOP must still match the decoder sample for
@@ -4863,7 +4945,7 @@ mod tests {
             packets.push(p.data.data().to_vec());
         }
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// Weighted prediction keeps the prediction loop bit-identical with the
@@ -4885,7 +4967,7 @@ mod tests {
             encode_packet(&mut enc, &f3),
         ];
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The same bit-identity for a B GOP with weighted bi-prediction.
@@ -4908,7 +4990,7 @@ mod tests {
             packets.push(p.data.data().to_vec());
         }
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The estimated table carries a fitted global gain and offset.
@@ -4964,7 +5046,7 @@ mod tests {
         // the trailing B pictures are drained as P anchors.
         assert_eq!(qps, [30, 30, 30, 32, 34, 30, 30, 32, 34, 30, 30, 30]);
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, &recon);
+        assert_recon_matches(&dec, &recon, b.width);
     }
 
     /// The measured default allocation: the first B of a mini-GOP 2 QP above
@@ -4976,7 +5058,7 @@ mod tests {
         let (packets, qps, recon) = encode_qp_trace(&b);
         assert_eq!(qps, [30, 29, 32, 34, 34, 29, 32, 34, 34, 29, 29, 29]);
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, &recon);
+        assert_recon_matches(&dec, &recon, b.width);
     }
 
     /// The `refs` option sets the reference depth: the default is two past
@@ -5069,7 +5151,7 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
             let v = dec.video().unwrap();
             let src = f.video().unwrap();
             let mut sse = 0u64;
@@ -5157,7 +5239,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&b).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// SAO and PCM fallback in the same picture: PCM CTBs are restored by the
@@ -5171,7 +5253,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&b).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The rate probe must price a residual block exactly like the real
@@ -5256,15 +5338,15 @@ mod tests {
     #[test]
     fn slice_segmentation_reconstruction_matches_decoder() {
         for (w, h) in [(64u32, 48u32), (32, 64)] {
-            let ctb_rows = i64::from(h.div_ceil(16));
             for slices in [1i64, 2, 4] {
                 let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
                 let mut b = builder(w, h, 26);
                 b.options.set("slices", slices.to_string());
                 let mut enc = HevcEncoder::new(&b).unwrap();
+                let ctb_rows = i64::from(enc.params.ctb_height);
                 let data = encode_packet(&mut enc, &f);
                 let dec = decode(&data);
-                assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+                assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
                 assert_eq!(
                     vcl_count(&data),
                     slices.min(ctb_rows) as usize,
@@ -5286,9 +5368,9 @@ mod tests {
             b.options.set("slices", "2");
             let (packets, _, recon) = encode_qp_trace(&b);
             let dec = decode_packets(&packets);
-            assert_recon_matches(&dec, &recon);
-            // Every coded picture carries two slice segments (3 CTB rows,
-            // split as row 0 | rows 1-2).
+            assert_recon_matches(&dec, &recon, b.width);
+            // Every coded picture carries two slice segments (2 CTB rows,
+            // split as row 0 | row 1).
             for packet in &packets {
                 assert_eq!(
                     vcl_count(packet),
@@ -5349,7 +5431,7 @@ mod tests {
             parsed.push(pic);
         }
 
-        // 64x48 is 4x3 CTBs; two segments cover row 0 then rows 1-2, in both
+        // 64x48 is 2x2 CTBs; two segments cover row 0 then row 1, in both
         // the IDR and the P picture.
         assert_eq!(parsed.len(), 2);
         for (idx, pic) in parsed.iter().enumerate() {
@@ -5361,7 +5443,7 @@ mod tests {
                     "picture {idx} segment {k}"
                 );
                 assert!(!sh.dependent_slice_segment_flag);
-                assert_eq!(sh.slice_segment_addr, if k == 0 { 0 } else { 4 });
+                assert_eq!(sh.slice_segment_addr, if k == 0 { 0 } else { 2 });
                 assert_eq!(sh.slice_addr, sh.slice_segment_addr);
                 assert_eq!(
                     sh.slice_type,

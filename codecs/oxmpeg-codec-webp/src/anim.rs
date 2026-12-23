@@ -3,10 +3,10 @@
 // (AnimatedWebPContext, webp_anim_decode_frame and its blend helpers).
 //
 // Semantics replicated from FFmpeg, including its quirks:
-// - The canvas starts filled with the background colour. As in
-//   FFmpeg webp_anim, that colour comes from codec extradata (the
-//   demuxer only provides it with its usebgcolor option, off by
-//   default) and is transparent black otherwise.
+// - The canvas starts filled with the background colour. That colour
+//   comes from codec extradata (the demuxer writes the ANIM chunk's
+//   BGRA there) or, for a whole-file packet, from the file's own ANIM
+//   chunk; it is transparent black only when neither provides one.
 // - A frame whose predecessor had the dispose flag first restores
 //   its rectangle to the background colour; a keyframe packet, or a
 //   no-blend frame covering the whole canvas, clears the canvas.
@@ -493,6 +493,13 @@ impl WebpAnimDecoder {
         })
     }
 
+    /// Set the canvas background from an ARGB colour, keeping the YUVA
+    /// conversion used by the lossy canvas in sync.
+    fn set_background_argb(&mut self, argb: [u8; 4]) {
+        self.background_argb = argb;
+        self.background_yuva = argb_to_yuva(argb);
+    }
+
     fn time_base(&self) -> Rational {
         if self.params.time_base.num != 0 {
             self.params.time_base
@@ -721,6 +728,15 @@ impl WebpAnimDecoder {
             {
                 self.canvas_width = vp8x.width;
                 self.canvas_height = vp8x.height;
+            }
+            // A whole-file packet carries its own ANIM chunk. Honour its
+            // background colour (BGRA file order) unless the caller gave
+            // explicit extradata, which stays authoritative.
+            if let Some(anim) = parsed.anim
+                && self.params.extradata.len() < 4
+            {
+                let [b, g, r, a] = anim.background_bgra;
+                self.set_background_argb([a, r, g, b]);
             }
             let mut pts = if packet.pts == NOPTS_VALUE {
                 0
@@ -977,6 +993,61 @@ mod tests {
             true,
         );
         assert_eq!(argb_pixel(&frame, 0, 0), [0xFF, 0x10, 0x20, 0x30]);
+    }
+
+    /// Build a whole-file animation packet: a RIFF container with an ANIM
+    /// background and ANMF frames given as (flags, [x, y, w, h, duration],
+    /// VP8L payload).
+    fn riff_animation(background_bgra: [u8; 4], frames: &[(u8, [u32; 5], &[u8])]) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        for (flags, rect, data) in frames {
+            let payload = anmf(*rect, *flags, b"VP8L", data);
+            let mut chunk = Vec::new();
+            container::push_chunk(&mut chunk, b"ANMF", &payload);
+            chunks.push(chunk);
+        }
+        container::write_animated(4, 4, true, background_bgra, 0, &chunks).unwrap()
+    }
+
+    fn decode_file(file: &[u8]) -> Vec<Frame> {
+        let mut decoder = anim_decoder();
+        let mut packet = Packet::from_slice(file);
+        packet.flags = PacketFlags::KEY;
+        decoder.send_packet(Some(&packet)).unwrap();
+        let mut frames = Vec::new();
+        while let Ok(frame) = decoder.receive_frame() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn anim_background_fills_canvas_and_dispose_rect() {
+        let f1 = hex_bytes(
+            "2f03c000007fa0a66d03e62a83cd9f6b31a869db800d5de96250356d1bb0f80a88cef92798a4a9b663b807d8e53f00080220562c78b2e0c982270b3e22fa1f5046f7",
+        );
+        let f3 = hex_bytes("2f0140000007d0ff88fe0722a2ff01");
+        let file = riff_animation(
+            // ANIM background BGRA 30 20 10 FF.
+            [0x30, 0x20, 0x10, 0xFF],
+            &[
+                // Full-canvas opaque frame that disposes afterwards.
+                (
+                    ANMF_FLAG_NO_BLEND | ANMF_FLAG_DISPOSE,
+                    [0, 0, 4, 4, 100],
+                    f1.as_slice(),
+                ),
+                // Partial opaque frame: the rest stays disposed background.
+                (ANMF_FLAG_NO_BLEND, [2, 2, 2, 2, 100], f3.as_slice()),
+            ],
+        );
+        let frames = decode_file(&file);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(argb_pixel(&frames[0], 0, 0), [255, 10, 20, 30]);
+        // BGRA 30 20 10 FF is ARGB FF 10 20 30, not transparent black.
+        assert_eq!(argb_pixel(&frames[1], 0, 0), [0xFF, 0x10, 0x20, 0x30]);
+        assert_eq!(argb_pixel(&frames[1], 1, 3), [0xFF, 0x10, 0x20, 0x30]);
+        assert_eq!(argb_pixel(&frames[1], 2, 2), [255, 0, 255, 0]);
     }
 
     #[test]

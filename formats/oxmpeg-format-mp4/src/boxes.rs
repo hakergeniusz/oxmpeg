@@ -1004,6 +1004,50 @@ pub fn parse_stsz(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
     Ok((0, sizes))
 }
 
+/// stz2 — compact sample sizes (ISO 14496-12 §8.7.3.2).
+///
+/// Same result shape as [`parse_stsz`]: stz2 has no fixed-size field, so the
+/// first element is always 0 and the second holds one size per sample.
+/// `field_size` is 4, 8 or 16 bits; 4-bit sizes are packed two per byte,
+/// high nibble first, with the low nibble of the final byte padded with 0.
+pub fn parse_stz2(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    // 24 bits reserved, then 8-bit field_size.
+    let field_size = io.read_u32be()? & 0xFF;
+    let sample_count = io.read_u32be()? as usize;
+
+    if field_size != 4 && field_size != 8 && field_size != 16 {
+        return Err(Error::InvalidData);
+    }
+
+    let mut sizes = Vec::with_capacity(sample_count);
+    match field_size {
+        4 => {
+            let mut i = 0;
+            while i < sample_count {
+                let byte = io.read_u8()?;
+                sizes.push((byte >> 4) as u32);
+                i += 1;
+                if i < sample_count {
+                    sizes.push((byte & 0x0F) as u32);
+                    i += 1;
+                }
+            }
+        }
+        8 => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u8()? as u32);
+            }
+        }
+        _ => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u16be()? as u32);
+            }
+        }
+    }
+    Ok((0, sizes))
+}
+
 /// stco — chunk offsets (32-bit).
 pub fn parse_stco(io: &mut BufferedIo) -> Result<Vec<u64>> {
     let (_version, _flags) = read_full_box_header(io)?;
@@ -1078,6 +1122,81 @@ pub fn parse_ctts(io: &mut BufferedIo) -> Result<Vec<(u32, i32)>> {
     Ok(entries)
 }
 
+/// cslg - composition to decode timeline summary (ISO 14496-12 8.6.1.4,
+/// also documented by Apple as the "composition shift least greatest atom").
+///
+/// The box lets a reader derive the decode lead needed for out-of-order
+/// presentation without expanding `ctts`. All fields are signed: real files
+/// store a negative `leastDecodeToDisplayDelta` (e.g. -1001) and the matching
+/// positive `compositionToDTSShift` (1001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cslg {
+    /// Shift added to composition offsets to get the decode baseline; equals
+    /// `-least_decode_to_display_delta` when that is negative, else 0.
+    pub composition_to_dts_shift: i64,
+    /// Smallest composition offset (`pts - dts`) in the track.
+    pub least_decode_to_display_delta: i64,
+    /// Largest composition offset (`pts - dts`) in the track.
+    pub greatest_decode_to_display_delta: i64,
+    /// Earliest composition time of any sample.
+    pub composition_start_time: i64,
+    /// End of the last composition interval (composition time + duration).
+    pub composition_end_time: i64,
+}
+
+impl Cslg {
+    /// Fields in on-disk order.
+    pub fn fields(&self) -> [i64; 5] {
+        [
+            self.composition_to_dts_shift,
+            self.least_decode_to_display_delta,
+            self.greatest_decode_to_display_delta,
+            self.composition_start_time,
+            self.composition_end_time,
+        ]
+    }
+
+    /// Build from fields in on-disk order.
+    pub fn from_fields(fields: [i64; 5]) -> Self {
+        Self {
+            composition_to_dts_shift: fields[0],
+            least_decode_to_display_delta: fields[1],
+            greatest_decode_to_display_delta: fields[2],
+            composition_start_time: fields[3],
+            composition_end_time: fields[4],
+        }
+    }
+}
+
+/// cslg: version 0 stores five signed 32-bit fields, version 1 five signed
+/// 64-bit fields. Unknown versions are skipped (`Ok(None)`) so a future
+/// variant does not make the whole file undemuxable.
+pub fn parse_cslg(io: &mut BufferedIo, payload_size: u64) -> Result<Option<Cslg>> {
+    let (version, _flags) = read_full_box_header(io)?;
+    let mut fields = [0i64; 5];
+    match version {
+        0 => {
+            for field in &mut fields {
+                *field = i64::from(io.read_u32be()? as i32);
+            }
+        }
+        1 => {
+            for field in &mut fields {
+                *field = io.read_u64be()? as i64;
+            }
+        }
+        _ => {
+            // Payload minus the version/flags word is unknown: skip it.
+            let remaining = payload_size.saturating_sub(4);
+            if remaining > 0 {
+                io.skip(remaining)?;
+            }
+            return Ok(None);
+        }
+    }
+    Ok(Some(Cslg::from_fields(fields)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,6 +1265,55 @@ mod tests {
         let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
         let mut io = BufferedIo::new(Box::new(file_io));
         assert!(parse_stss(&mut io).is_err());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_cslg_versions() {
+        let path = std::env::temp_dir().join("oxmpeg_parse_cslg.bin");
+
+        // Version 0: five signed 32-bit fields, as produced by QuickTime
+        // (values taken from a real B-frame file: shift = -least).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version 0 + flags
+        for v in [1001i32, -1001, 1001, 0, 2_798_888] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            let cslg = parse_cslg(&mut io, payload.len() as u64).unwrap().unwrap();
+            assert_eq!(cslg.fields(), [1001, -1001, 1001, 0, 2_798_888]);
+        }
+
+        // Version 1: five signed 64-bit fields for values beyond i32.
+        let wide = [i64::from(i32::MAX) + 1, -5, 7, 0, i64::from(u32::MAX) * 3];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(1u32 << 24).to_be_bytes()); // version 1
+        for v in wide {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            let cslg = parse_cslg(&mut io, payload.len() as u64).unwrap().unwrap();
+            assert_eq!(cslg.fields(), wide);
+            assert_eq!(cslg.composition_to_dts_shift, i64::from(i32::MAX) + 1);
+        }
+
+        // An unknown version is skipped instead of failing the demuxer.
+        let mut payload = vec![0u8; 12];
+        payload[0] = 2;
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_cslg(&mut io, payload.len() as u64).unwrap(), None);
+            assert_eq!(io.tell().unwrap(), payload.len() as u64);
+        }
 
         std::fs::remove_file(&path).ok();
     }
