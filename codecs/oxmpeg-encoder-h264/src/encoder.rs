@@ -316,6 +316,10 @@ pub struct H264Encoder {
     /// Field-coded inter macroblocks of the last coded P picture.
     #[cfg(test)]
     last_field_inter: u32,
+    /// The adaptive deblocking search's chosen pair after each coded
+    /// picture, in decoding order, for tests that check B pictures search.
+    #[cfg(test)]
+    deblock_updates: Vec<(PicKind, i32, i32)>,
     /// Parameter set RBSPs, written once per session.
     sps_rbsp: Vec<u8>,
     pps_rbsp: Vec<u8>,
@@ -804,6 +808,8 @@ impl H264Encoder {
             last_max_ref: 0,
             #[cfg(test)]
             last_field_inter: 0,
+            #[cfg(test)]
+            deblock_updates: Vec::new(),
             sps_rbsp,
             pps_rbsp,
         })
@@ -2584,6 +2590,8 @@ impl H264Encoder {
             };
             self.deblock_picture(&mut picture.recon, &mb_info);
             if let Some((alpha, beta)) = next {
+                #[cfg(test)]
+                self.deblock_updates.push((kind, alpha, beta));
                 self.deblock_alpha = alpha;
                 self.deblock_beta = beta;
             }
@@ -3335,6 +3343,44 @@ mod tests {
         for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
             assert_reference_matches(frame, reference, t, width, height);
         }
+    }
+
+    /// The adaptive search runs after every coded picture, B pictures
+    /// included: their reconstruction is measured and the chosen pair is
+    /// signalled on the next slice header (B pictures carry the offsets too,
+    /// H.264 7.3.3). A guard that skipped non-reference pictures would leave
+    /// no B entry here.
+    #[test]
+    fn deblock_auto_searches_after_b_pictures() {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 48;
+        builder.height = 32;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", "40");
+        builder.options.set("bframes", "2");
+        builder.options.set("deblock_auto", "1");
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        for t in 0..9u32 {
+            let frame = test_frame(48, 32, t);
+            enc.send_frame(Some(&frame)).unwrap();
+            while enc.receive_packet().is_ok() {}
+        }
+        enc.send_frame(None).unwrap();
+        while enc.receive_packet().is_ok() {}
+        let kinds: Vec<PicKind> = enc.deblock_updates.iter().map(|u| u.0).collect();
+        assert!(
+            kinds.contains(&PicKind::B),
+            "the search never ran after a B picture: {kinds:?}"
+        );
+        // The chosen pair must leave the initial (0, 0) at least once,
+        // otherwise the offsets would never alter the stream.
+        assert!(
+            enc.deblock_updates
+                .iter()
+                .any(|&(_, a, b)| (a, b) != (0, 0)),
+            "the search never moved off zero offsets: {:?}",
+            enc.deblock_updates
+        );
     }
 
     /// Same invariant with the High profile 8x8 transform enabled: the
