@@ -1,7 +1,8 @@
 //! Encode a raw YUV 4:2:0 file into a VP9 keyframe IVF.
 //!
 //! Usage: `encode_ivf <input.yuv> <width> <height> <output.ivf> [frames] [qp]
-//! [tx_select] [tx_lambda_pct] [inter] [adapt] [golden_interval]`
+//! [tx_select] [tx_lambda_pct] [inter] [adapt] [golden_interval] [rd_lambda]
+//! [sb_size] [part_rd]`
 //!
 //! The first frame is an intra keyframe; later frames are inter P-frames when
 //! `inter` is on, with probability adaptation (`adapt`) and a GOLDEN reference
@@ -79,6 +80,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(interval) = args.get(11) {
         builder.options.set("golden_interval", interval.clone());
+    }
+    if let Some(lambda) = args.get(12) {
+        builder.options.set("rd_lambda", lambda.clone());
+    }
+    if let Some(sb) = args.get(13) {
+        builder.options.set("sb_size", sb.clone());
+    }
+    if let Some(part) = args.get(14) {
+        builder.options.set("part_rd", part.clone());
     }
     let mut encoder = Vp9Encoder::new(&builder)?;
 

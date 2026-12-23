@@ -60,6 +60,12 @@ fn decoder_params(p: &WParams) -> OParams {
     for (k, v) in p.options.iter() {
         out.options.insert(k, v);
     }
+    // oxmpeg's verification target is bit-for-bit FFmpeg output, and FFmpeg
+    // reconstructs MPEG-4 Part 2 blocks with simple_idct: use the same
+    // integer transform unless the caller asked for another one.
+    if out.options.get("inverse-transform").is_none() {
+        out.options.insert("inverse-transform", "ffmpeg");
+    }
     out
 }
 

@@ -17,6 +17,8 @@ use crate::demuxer::OggDemuxerFactory;
 struct MemIo {
     data: Vec<u8>,
     pos: usize,
+    /// `false` models a pipe: no seeking, like a non-seekable AVIOContext.
+    seekable: bool,
 }
 
 impl IoContext for MemIo {
@@ -31,6 +33,9 @@ impl IoContext for MemIo {
         Ok(buf.len())
     }
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        if !self.seekable {
+            return Err(Error::InvalidArgument);
+        }
         self.pos = match pos {
             SeekFrom::Start(p) => p as usize,
             SeekFrom::Current(p) => (self.pos as i64 + p).max(0) as usize,
@@ -45,7 +50,7 @@ impl IoContext for MemIo {
         Ok(self.data.len() as u64)
     }
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 }
 
@@ -109,7 +114,20 @@ fn flac_streaminfo() -> Vec<u8> {
 }
 
 fn buffered_io(data: Vec<u8>) -> BufferedIo {
-    BufferedIo::new(Box::new(MemIo { data, pos: 0 }))
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: true,
+    }))
+}
+
+/// Like [`buffered_io`], but the source refuses to seek, like a pipe.
+fn pipe_io(data: Vec<u8>) -> BufferedIo {
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: false,
+    }))
 }
 
 fn vorbis_id_header() -> Vec<u8> {
@@ -358,4 +376,317 @@ fn invalid_crc_page_is_rejected() {
     let mut demuxer = OggDemuxerFactory.create().unwrap();
     // No valid page can be assembled, so header parsing must fail.
     assert!(demuxer.read_header(&mut io).is_err());
+}
+
+#[test]
+fn corrupted_payload_byte_is_rejected() {
+    // Keep the stored CRC field intact and corrupt the body instead: the
+    // recomputed CRC must disagree with the stored one.
+    let mut page = make_page(0, 2, 0, 1, 0, &flac_streaminfo());
+    let body = 27 + 1; // header + one lacing value
+    page[body] ^= 0xff;
+    let mut io = buffered_io(page);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    assert!(demuxer.read_header(&mut io).is_err());
+}
+
+#[test]
+fn large_corrupted_page_in_a_pipe_is_skipped() {
+    // The page is larger than BufferedIo's 32 KiB read buffer, so a
+    // non-seekable source cannot rewind to it unless the page tail is pushed
+    // back into the buffer (FFmpeg's ffio_ensure_seekback + avio_seek).
+    let serial = 0x99;
+    let mut data = Vec::new();
+    let mut bad = make_page(0, 2, 0, serial, 0, &vec![0x55u8; 40_000]);
+    bad[22] ^= 0xff; // corrupt the stored CRC
+    data.extend(bad);
+    // The valid stream that follows must still be demuxed.
+    data.extend(make_page(0, 2, 0, serial, 0, &flac_streaminfo()));
+    data.extend(make_page(0, 0, 0, serial, 1, b"\x04comment"));
+    data.extend(make_page(
+        0,
+        4,
+        256,
+        serial,
+        2,
+        &[0xff, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+
+    let mut io = pipe_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Flac);
+}
+
+// ---------------------------------------------------------------------------
+// Chained streams (concatenated Ogg files: a new serial and BOS after EOS)
+// ---------------------------------------------------------------------------
+
+/// Append one complete FLAC-in-Ogg link: the BOS/STREAMINFO pages of every
+/// stream first (as the Ogg spec requires), then the comment pages, then one
+/// data page per granule and stream. The last data page of each stream is EOS.
+fn append_flac_link(data: &mut Vec<u8>, serials: &[u32], granules: &[u64]) {
+    for &serial in serials {
+        data.extend(make_page(0, 2, 0, serial, 0, &flac_streaminfo()));
+    }
+    for &serial in serials {
+        data.extend(make_page(0, 0, 0, serial, 1, b"\x04comment"));
+    }
+    for (i, &granule) in granules.iter().enumerate() {
+        for &serial in serials {
+            let flags = if i + 1 == granules.len() { 4 } else { 0 };
+            // 0xfff8 plus bs_code 8: a 256-sample FLAC frame header.
+            let frame = [0xff, 0xf8, 0x80, i as u8, 0, 0, 0, 0, 0, 0];
+            data.extend(make_page(0, flags, granule, serial, 2 + i as u32, &frame));
+        }
+    }
+}
+
+fn demux_all(
+    data: Vec<u8>,
+) -> (
+    oxmpeg_format::demuxer::DemuxerHeader,
+    Vec<oxmpeg_core::packet::Packet>,
+) {
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let header = demuxer.read_header(&mut io).unwrap();
+    let mut packets = Vec::new();
+    while let Ok(packet) = demuxer.read_packet(&mut io) {
+        packets.push(packet);
+    }
+    (header, packets)
+}
+
+#[test]
+fn chained_link_continues_the_timeline() {
+    let mut single = Vec::new();
+    append_flac_link(&mut single, &[7], &[256, 512]);
+    let (_, single_packets) = demux_all(single);
+
+    let mut data = Vec::new();
+    append_flac_link(&mut data, &[7], &[256, 512]);
+    append_flac_link(&mut data, &[8], &[256, 512]);
+
+    let (header, packets) = demux_all(data);
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(packets.len(), 2 * single_packets.len());
+    let pts: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+    assert!(
+        pts.windows(2).all(|w| w[0] <= w[1]),
+        "timestamps regressed: {pts:?}"
+    );
+    assert!(
+        pts[2] >= pts[1],
+        "second link restarted its timeline: {pts:?}"
+    );
+    // The demuxed span covers both links, unlike ffprobe's duration for a
+    // chained file, which only reports the last link.
+    let span = |packets: &[oxmpeg_core::packet::Packet]| {
+        let last = packets.last().unwrap();
+        last.pts + last.duration - packets[0].pts
+    };
+    assert_eq!(span(&packets), 2 * span(&single_packets));
+}
+
+#[test]
+fn chained_multistream_link_reuses_the_stream_slots() {
+    let mut data = Vec::new();
+    append_flac_link(&mut data, &[10, 20], &[256, 512]);
+    append_flac_link(&mut data, &[11, 21], &[256, 512]);
+
+    let (header, packets) = demux_all(data);
+    // The second link replaces the first link's streams in place.
+    assert_eq!(header.streams.len(), 2);
+    assert_eq!(packets.len(), 8);
+    for idx in 0..2 {
+        let pts: Vec<i64> = packets
+            .iter()
+            .filter(|p| p.stream_index == idx)
+            .map(|p| p.pts)
+            .collect();
+        assert_eq!(pts.len(), 4, "stream {idx}: {pts:?}");
+        assert!(
+            pts.windows(2).all(|w| w[0] <= w[1]),
+            "stream {idx} timestamps regressed: {pts:?}"
+        );
+        assert!(
+            pts[2] >= pts[1],
+            "stream {idx} restarted its timeline: {pts:?}"
+        );
+    }
+}
+
+#[test]
+fn new_link_with_a_different_codec_is_rejected() {
+    let mut data = Vec::new();
+    append_flac_link(&mut data, &[7], &[256, 512]);
+    // A BOS page for a new link whose codec differs from the open stream:
+    // the stream parameters cannot change mid-file, so demuxing stops.
+    data.extend(make_page(0, 2, 0, 8, 0, b"OpusHead"));
+
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    demuxer.read_header(&mut io).unwrap();
+    assert!(demuxer.read_packet(&mut io).is_ok());
+    assert!(demuxer.read_packet(&mut io).is_ok());
+    assert!(matches!(
+        demuxer.read_packet(&mut io),
+        Err(Error::InvalidData)
+    ));
+}
+
+/// Minimal MSB-first bit writer for the Theora identification header.
+#[derive(Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u64, count: u32) {
+        for i in (0..count).rev() {
+            if self.bit == 0 {
+                self.bytes.push(0);
+            }
+            let bit = ((value >> i) & 1) as u8;
+            *self.bytes.last_mut().unwrap() |= bit << (7 - self.bit);
+            self.bit = (self.bit + 1) % 8;
+        }
+    }
+}
+
+fn theora_id_header() -> Vec<u8> {
+    let mut w = BitWriter::default();
+    for &b in b"\x80theora" {
+        w.put(b as u64, 8);
+    }
+    w.put(0x0003_0201, 24); // version
+    w.put(4, 16); // width >> 4
+    w.put(4, 16); // height >> 4
+    w.put(64, 24); // width
+    w.put(64, 24); // height
+    w.put(0, 16);
+    w.put(10, 32); // time base denominator
+    w.put(1, 32); // time base numerator
+    w.put(1, 24); // sample aspect ratio numerator
+    w.put(1, 24); // sample aspect ratio denominator
+    w.put(0, 38);
+    w.put(6, 5); // granule shift
+    assert_eq!(w.bytes.len(), 42);
+    w.bytes
+}
+
+fn theora_comment_header() -> Vec<u8> {
+    let mut p = vec![0x81];
+    p.extend_from_slice(b"theora");
+    p.extend_from_slice(&vorbis_comments(&[]));
+    p
+}
+
+fn theora_setup_header() -> Vec<u8> {
+    let mut p = vec![0x82];
+    p.extend_from_slice(b"theora");
+    p.extend_from_slice(&[0xaa; 16]);
+    p
+}
+
+/// Append a Theora link with `frames` one-packet data pages. Granule positions
+/// restart at zero for every link, like real chained files.
+fn append_theora_link(data: &mut Vec<u8>, serial: u32, frames: u64) {
+    data.extend(make_page(0, 2, 0, serial, 0, &theora_id_header()));
+    data.extend(make_page(0, 0, 0, serial, 1, &theora_comment_header()));
+    data.extend(make_page(0, 0, 0, serial, 2, &theora_setup_header()));
+    for i in 0..frames {
+        let granule = i << 6; // iframe = i, pframe = 0
+        let payload = [0u8, i as u8, 0, 0];
+        data.extend(make_page(0, 0, granule, serial, 3 + i as u32, &payload));
+    }
+}
+
+#[test]
+fn chained_theora_link_keeps_the_timeline_monotonic() {
+    let mut data = Vec::new();
+    append_theora_link(&mut data, 30, 3);
+    append_theora_link(&mut data, 31, 3);
+
+    let (header, packets) = demux_all(data);
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(packets.len(), 6);
+    let pts: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+    assert!(
+        pts.windows(2).all(|w| w[0] <= w[1]),
+        "timestamps regressed across the link: {pts:?}"
+    );
+    assert_eq!(
+        pts[3],
+        pts[2] + 1,
+        "second link does not continue the first: {pts:?}"
+    );
+}
+
+/// A Speex identification header (Ogg mapping, 80 bytes).
+fn speex_header(
+    rate: u32,
+    mode: u32,
+    channels: u32,
+    frame_size: u32,
+    frames_per_packet: u32,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(b"Speex   ");
+    p.extend_from_slice(b"1.2.0");
+    p.resize(28, 0); // version string is 20 bytes
+    p.extend_from_slice(&1u32.to_le_bytes()); // speex_version_id
+    p.extend_from_slice(&80u32.to_le_bytes()); // header_size
+    p.extend_from_slice(&rate.to_le_bytes());
+    p.extend_from_slice(&mode.to_le_bytes());
+    p.extend_from_slice(&4u32.to_le_bytes()); // bitstream version
+    p.extend_from_slice(&channels.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // bitrate
+    p.extend_from_slice(&frame_size.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // vbr
+    p.extend_from_slice(&frames_per_packet.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // extra_headers
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    assert_eq!(p.len(), 80);
+    p
+}
+
+#[test]
+fn synthetic_speex_stream_demux() {
+    let serial = 0x5150_5358;
+    let header = speex_header(16_000, 1, 2, 320, 1);
+    let mut data = Vec::new();
+    data.extend(make_page(0, 2, 0, serial, 0, &header));
+    data.extend(make_page(
+        0,
+        0,
+        0,
+        serial,
+        1,
+        &vorbis_comments(&["TITLE=speex"]),
+    ));
+    data.extend(make_page(0, 0, 320, serial, 2, &[0x11; 20]));
+    data.extend(make_page(0, 4, 640, serial, 3, &[0x22; 20]));
+
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let h = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(h.streams.len(), 1);
+    assert_eq!(h.streams[0].codec_params.codec_id, CodecId::Speex);
+    assert_eq!(h.streams[0].codec_params.sample_rate, 16_000);
+    assert_eq!(h.streams[0].codec_params.channel_layout.nb_channels, 2);
+    assert_eq!(h.streams[0].codec_params.extradata, header);
+    assert_eq!(h.streams[0].time_base, Rational::new(1, 16_000));
+
+    // packet_size = frame_size * frames_per_packet = 320.
+    let p1 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p1.pts, 0);
+    assert_eq!(p1.duration, 320);
+    let p2 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p2.pts, 320);
+    assert_eq!(p2.duration, 320);
 }

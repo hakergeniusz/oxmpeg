@@ -201,6 +201,7 @@ pub const ID_SEEK_POSITION: u32 = 0x53AC;
 pub const ID_INFO: u32 = 0x1549A966;
 pub const ID_TIMECODE_SCALE: u32 = 0x2AD7B1;
 pub const ID_DURATION: u32 = 0x4489;
+pub const ID_TITLE: u32 = 0x7BA9;
 pub const ID_MUXING_APP: u32 = 0x4D80;
 pub const ID_WRITING_APP: u32 = 0x5741;
 pub const ID_TRACKS: u32 = 0x1654AE6B;
@@ -208,6 +209,7 @@ pub const ID_TRACK_ENTRY: u32 = 0xAE;
 pub const ID_TRACK_NUMBER: u32 = 0xD7;
 pub const ID_TRACK_UID: u32 = 0x73C5;
 pub const ID_TRACK_TYPE: u32 = 0x83;
+pub const ID_TRACK_NAME: u32 = 0x536E;
 pub const ID_TRACK_LANGUAGE: u32 = 0x22B59C;
 pub const ID_TRACK_FLAG_DEFAULT: u32 = 0x88;
 pub const ID_TRACK_FLAG_LACING: u32 = 0x9C;
@@ -253,6 +255,13 @@ pub const ID_CHAPTER_TIME_END: u32 = 0x92;
 pub const ID_CHAPTER_DISPLAY: u32 = 0x80;
 pub const ID_CHAP_STRING: u32 = 0x85;
 pub const ID_CHAP_LANGUAGE: u32 = 0x437C;
+pub const ID_ATTACHMENTS: u32 = 0x1941A469;
+pub const ID_ATTACHED_FILE: u32 = 0x61A7;
+pub const ID_FILE_DESCRIPTION: u32 = 0x467E;
+pub const ID_FILE_NAME: u32 = 0x466E;
+pub const ID_FILE_MIME_TYPE: u32 = 0x4660;
+pub const ID_FILE_DATA: u32 = 0x465C;
+pub const ID_FILE_UID: u32 = 0x46AE;
 
 #[cfg(test)]
 mod tests {

@@ -9,12 +9,12 @@ Contributions are welcome from both humans and AI agents.
 3. Read the FFmpeg C source for whatever you're implementing (`./FFmpeg/` submodule)
 4. Build and run tests to confirm your environment works:
    ```bash
-   cargo build && cargo nextest run && cargo clippy
+   cargo build && cargo nextest run && cargo clippy --workspace --all-targets -- -D warnings
    ```
-   If nextest is not installed, `cargo test` also works.
+   If nextest is not installed, `cargo test --workspace` also works.
 5. (Optional) Install pre-commit hooks for automatic fmt + clippy checks:
    ```bash
-   pip install pre-commit && pre-commit install
+   uv tool install pre-commit && pre-commit install
    ```
 
 ## What we accept
@@ -64,12 +64,28 @@ it will be closed without review.
 
 Every PR must pass:
 
-- `cargo clippy` — zero warnings
-- `cargo fmt --check` — pass
-- `cargo nextest run` (or `cargo test`) — all existing tests pass
+- `cargo clippy --workspace --all-targets -- -D warnings` - zero warnings
+- `cargo fmt --all --check` - pass
+- `cargo nextest run` (or `cargo test --workspace`) - all existing tests pass;
+  `--profile ci` matches the CI timeouts and retry settings
 - FATE tests pass for any codec/format changes
 - Bitexact framecrc or SNR measurement vs FFmpeg for codec work
 - New divergences documented in [DIVERGENCES.md](DIVERGENCES.md)
+
+For the FATE and JVT suites, check out the vectors locally
+(`scripts/fetch-fate-suite.sh`, `scripts/fetch_jvt.py`), point the harness at
+them, and keep scratch space on a disk with room for large artifacts:
+
+```bash
+export TMPDIR=<scratch on local disk>
+export FATE_SUITE=<fate-suite>
+export JVT_VECTORS=<jvt-vectors>
+cargo nextest run --profile fate -p oxmpeg-fate
+```
+
+`scripts/conformance_full.py`, `scripts/regression_check.py` and
+`scripts/framecrc_compare.py` run the same suites outside nextest; see
+`scripts/AGENT_PROTOCOL.md` for the agent workflow.
 
 ## Commit message format
 
@@ -109,23 +125,32 @@ Every PR must include these sections:
 
 ## Adding a new codec
 
-1. Create `codecs/oxmpeg-codec-<name>/` with `Cargo.toml` depending on
-   `oxmpeg-core` + `oxmpeg-codec` + `inventory`
+1. Create the crate skeleton with `scripts/new_crate.sh codec <name> <ffmpeg-ref>`
+   (or by hand: `codecs/oxmpeg-codec-<name>/` with `Cargo.toml` depending on
+   `oxmpeg-core` + `oxmpeg-codec` + `inventory`)
 2. Implement the `Decoder` trait (`send_packet`/`receive_frame`/`flush`)
 3. Create a `DecoderFactory` impl and register with `inventory::submit!`
-4. Add the crate to `workspace.members` in root `Cargo.toml`
-5. Add `use oxmpeg_codec_<name> as _;` in `oxmpeg-cli` and `oxmpeg-fate` to
+4. Add the crate to `workspace.members` and `[workspace.dependencies]` in the
+   root `Cargo.toml` (`scripts/list_crates.py` reads the members list to shard CI)
+5. Expose it in the `oxmpeg` facade: an optional dependency and a feature in
+   `crates/oxmpeg/Cargo.toml` (add it to the `full` feature if it should ship
+   there)
+6. Add `use oxmpeg_codec_<name> as _;` in `oxmpeg-cli` and `oxmpeg-fate` to
    ensure linking
-6. Add FATE tests comparing framecrc output against FFmpeg
+7. Add FATE tests in `tests/fate/tests/` comparing framecrc output against FFmpeg
+8. Add a row for the codec to `STATUS.md` with its measured result
 
 ## Adding a new format
 
 1. Create `formats/oxmpeg-format-<name>/` with `Cargo.toml` depending on
    `oxmpeg-core` + `oxmpeg-format` + `inventory`
 2. Implement the `Demuxer` trait (`read_header`/`read_packet`/`seek`) and
-   `DemuxerFactory` with `probe()`
+   `DemuxerFactory` with `probe()`, plus the `Muxer` trait if the format can be
+   written
 3. Register with `inventory::submit!`
-4. Add FATE tests
+4. Add the crate to `workspace.members` and `[workspace.dependencies]` in the
+   root `Cargo.toml`, and expose it in the `oxmpeg` facade
+5. Add FATE tests
 
 ## CI checks and known infrastructure flakes
 
@@ -137,15 +162,21 @@ explicitly skipped by the in-job path scope) before a PR can merge.
 A few failures are known infrastructure causes and are handled by the merge
 agent as a documented allowlist, not by weakening the checks:
 
-- `JVT Regression` failing in `Download JVT vectors` after a timeout, with
-  the conformance step reporting `outcome: skipped`, is a slow rsync mirror,
-  not a decoder regression. The download timeout is 30 minutes.
-- `Check oxmpeg-format-mp3-mux`, `Check oxmpeg-format-mxf` and
-  `Check oxmpeg-format-avi-demux` can fail from apt archive 403s or missing
-  ffmpeg on the runner. Rerun the shard before treating it as a code failure.
+- `JVT Regression` failing in `Download JVT vectors` after the 30-minute
+  timeout is a slow ITU mirror that resets connections, not a decoder
+  regression; the step already retries three times with backoff.
+- The `mp3-mux`, `mxf` and `avi-demux` shard flakes were stabilized by #92,
+  #93 and #95 (their tests now own their scratch directories instead of
+  sharing fixed temp names), and the `fate_format_avi_mux` ffprobe entry was
+  retired when the Test job started installing FFmpeg 9.1. Treat failures
+  there as code failures, not as rerun-until-green.
 
 Any other red check is real: reproduce it locally with the pinned binaries
 before asking for a merge.
+
+PRs also need a code review with no major findings: CodeRabbit, or - when
+CodeRabbit does not review - the fallback review subagent described in
+[AGENTS.md](AGENTS.md), which counts exactly the same.
 
 ## License
 

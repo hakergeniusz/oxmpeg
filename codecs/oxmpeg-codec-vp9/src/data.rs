@@ -7,7 +7,7 @@
 // Block width/height table  (ff_vp9_bwh_tab)
 // ---------------------------------------------------------------------------
 
-/// Block width and height in 4×4 units, indexed by [use_uv][block_size][w/h].
+/// Block width and height in 4×4 units, indexed by `[use_uv][block_size][w/h]`.
 ///
 /// Index 0 gives luma dimensions; index 1 gives chroma dimensions
 /// (for 4:2:0 subsampling).
@@ -127,7 +127,7 @@ pub const FILTER_LUT: [u8; 3] = [1, 0, 2];
 // Keyframe probability tables
 // ---------------------------------------------------------------------------
 
-/// Default keyframe partition probabilities [block_level][above+left_ctx][3].
+/// Default keyframe partition probabilities `[block_level][above+left_ctx][3]`.
 pub const KF_PARTITION_PROBS: [[[u8; 3]; 4]; 4] = [
     /* 64x64 → 32x32 */
     [[174, 35, 49], [68, 11, 27], [57, 15, 9], [12, 3, 3]],
@@ -139,7 +139,7 @@ pub const KF_PARTITION_PROBS: [[[u8; 3]; 4]; 4] = [
     [[158, 97, 94], [93, 24, 99], [85, 119, 44], [62, 59, 67]],
 ];
 
-/// Default keyframe Y mode probabilities [above_mode][left_mode][9].
+/// Default keyframe Y mode probabilities `[above_mode][left_mode][9]`.
 pub const KF_Y_MODE_PROBS: [[[u8; 9]; 10]; 10] = [
     /* above = v */
     [
@@ -273,7 +273,7 @@ pub const KF_Y_MODE_PROBS: [[[u8; 9]; 10]; 10] = [
     ],
 ];
 
-/// Default keyframe UV mode probabilities [y_mode][9].
+/// Default keyframe UV mode probabilities `[y_mode][9]`.
 pub const KF_UV_MODE_PROBS: [[u8; 9]; 10] = [
     [118, 15, 123, 148, 131, 101, 44, 93, 131], /* y = v */
     [113, 12, 23, 188, 226, 142, 26, 32, 125],  /* y = h */
@@ -291,7 +291,7 @@ pub const KF_UV_MODE_PROBS: [[u8; 9]; 10] = [
 // Quantizer lookup tables  (ff_vp9_dc_qlookup / ff_vp9_ac_qlookup)
 // ---------------------------------------------------------------------------
 
-/// DC quantizer lookup table indexed by [bpp_index][qindex].
+/// DC quantizer lookup table indexed by `[bpp_index][qindex]`.
 /// bpp_index: 0 = 8-bit, 1 = 10-bit, 2 = 12-bit.
 pub const DC_QLOOKUP: [[i16; 256]; 3] = [
     /* 8-bit */
@@ -351,7 +351,7 @@ pub const DC_QLOOKUP: [[i16; 256]; 3] = [
     ],
 ];
 
-/// AC quantizer lookup table indexed by [bpp_index][qindex].
+/// AC quantizer lookup table indexed by `[bpp_index][qindex]`.
 pub const AC_QLOOKUP: [[i16; 256]; 3] = [
     /* 8-bit */
     [
@@ -900,8 +900,8 @@ pub mod default_probs {
 
     pub const MV_JOINT: [u8; 3] = [32, 64, 96];
 
-    /// MV component probabilities: [sign, classes[10], class0, bits[10],
-    ///                               class0_fp[2][3], fp[3], class0_hp, hp]
+    /// MV component probabilities: `[sign, classes[10], class0, bits[10],
+    ///                               class0_fp[2][3], fp[3], class0_hp, hp]`
     /// Index 0 = vertical, index 1 = horizontal.
     pub const MV_COMP_SIGN: [u8; 2] = [128, 128];
     pub const MV_COMP_CLASSES: [[u8; 10]; 2] = [
@@ -981,13 +981,13 @@ pub mod default_probs {
 pub type CoefBandProbs = [[u8; 3]; 6];
 /// Per-transform-coefficient-band set: [6 bands][6 contexts][3 probs].
 pub type CoefPlaneProbs = [CoefBandProbs; 6];
-/// Intra + Inter planes: [block_type][intra_flag][6 bands][6 ctx][3].
+/// Intra + Inter planes: `[block_type][intra_flag][6 bands][6 ctx][3]`.
 pub type CoefBlockProbs = [[CoefPlaneProbs; 2]; 2];
-/// Full coefficient probability table: [4 tx_sizes][2 block_types][2][6][6][3].
+/// Full coefficient probability table: `[4 tx_sizes][2 block_types][2][6][6][3]`.
 pub type CoefProbs = [CoefBlockProbs; 4];
 
-/// Default coefficient probabilities [tx_size][block_type][intra][band][ctx][3].
-/// Dimensions: [4][2][2][6][6][3]
+/// Default coefficient probabilities `[tx_size][block_type][intra][band][ctx][3]`.
+/// Dimensions: `[4][2][2][6][6][3]`
 /// Translated from FFmpeg vp9data.c `ff_vp9_default_coef_probs`.
 pub const DEFAULT_COEF_PROBS: CoefProbs = [
     /* tx = 4x4 */
@@ -3255,7 +3255,7 @@ pub const DEFAULT_SCAN_32X32_NB: [[i16; 2]; 1024] = [
 // Inter-prediction tables
 // ---------------------------------------------------------------------------
 
-/// MV reference block offsets: [block_size][candidate_idx] -> (col_offset, row_offset).
+/// MV reference block offsets: `[block_size][candidate_idx]` -> (col_offset, row_offset).
 ///
 /// Used in find_ref_mvs() to locate neighbouring MV candidates.
 /// Verbatim from vp9mvs.c `mv_ref_blk_off`.
@@ -3289,7 +3289,7 @@ pub const MV_REF_BLK_OFF: [[[i8; 2]; 8]; 13] = [
     [[ 0, -1], [-1,  0], [-1, -1], [ 0, -2], [-2,  0], [-1, -2], [-2, -1], [-2, -2]],
 ];
 
-/// Inter mode context lookup: [above_mode_ctx][left_mode_ctx] -> context (0-6).
+/// Inter mode context lookup: `[above_mode_ctx][left_mode_ctx]` -> context (0-6).
 ///
 /// Verbatim from vp9block.c `inter_mode_ctx_lut`.
 pub const INTER_MODE_CTX_LUT: [[u8; 14]; 14] = [

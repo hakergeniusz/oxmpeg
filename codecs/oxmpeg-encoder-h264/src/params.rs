@@ -62,6 +62,9 @@ pub struct EncoderParams {
     /// `weighted_bipred_idc` signalled in the PPS: 2 when B pictures use
     /// implicit weighted bi-prediction, 0 otherwise.
     pub weighted_bipred_idc: u8,
+    /// `weighted_pred_flag` signalled in the PPS: when set, every P slice
+    /// carries an explicit `pred_weight_table` (H.264 7.3.3.2).
+    pub weighted_pred_flag: bool,
     /// Code the stream as interlaced (SPS `frame_mbs_only_flag = 0`).
     /// The picture height is a multiple of two macroblocks and the cropping
     /// unit doubles (H.264 7.4.2.1.1).
@@ -74,6 +77,11 @@ pub struct EncoderParams {
     /// profile (H.264 A.2.1), so they raise the signalled profile to Main and
     /// contribute to the VUI reorder depth.
     pub bframes: u32,
+    /// `log2_max_pic_order_cnt_lsb_minus4` signalled in the SPS. A pyramid
+    /// codes reference B pictures between two anchors, so consecutive
+    /// reference POCs can jump further than the default 4-bit LSB range
+    /// allows without a false wrap; it widens the range for those streams.
+    pub log2_max_poc_lsb_minus4: u32,
 }
 
 impl EncoderParams {
@@ -153,9 +161,11 @@ impl EncoderParams {
             cabac: false,
             num_ref_frames: 1,
             weighted_bipred_idc: 0,
+            weighted_pred_flag: false,
             interlaced,
             paff: false,
             bframes: 0,
+            log2_max_poc_lsb_minus4: 0,
         })
     }
 
@@ -257,7 +267,7 @@ impl EncoderParams {
         }
         bw.put_ue(0); // log2_max_frame_num_minus4
         bw.put_ue(0); // pic_order_cnt_type
-        bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        bw.put_ue(self.log2_max_poc_lsb_minus4); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_ue(self.num_ref_frames); // max_num_ref_frames
         bw.put_bit(false); // gaps_in_frame_num_value_allowed_flag
         bw.put_ue(self.mb_width - 1); // pic_width_in_mbs_minus1
@@ -302,7 +312,7 @@ impl EncoderParams {
         bw.put_ue(0); // num_slice_groups_minus1
         bw.put_ue(0); // num_ref_idx_l0_default_active_minus1
         bw.put_ue(0); // num_ref_idx_l1_default_active_minus1
-        bw.put_bit(false); // weighted_pred_flag
+        bw.put_bit(self.weighted_pred_flag); // weighted_pred_flag
         bw.put_bits(u32::from(self.weighted_bipred_idc), 2); // weighted_bipred_idc
         bw.put_se(0); // pic_init_qp_minus26
         bw.put_se(0); // pic_init_qs_minus26
@@ -510,6 +520,17 @@ mod tests {
         sps_list[0] = Some(sps);
         let pps = parse_pps(&params.pps_rbsp(), &sps_list).unwrap();
         assert!(pps.entropy_coding_mode_flag);
+    }
+
+    #[test]
+    fn weighted_pred_flag_roundtrips() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        assert!(!params.weighted_pred_flag, "weighted prediction is opt-in");
+        params.weighted_pred_flag = true;
+        let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = Default::default();
+        sps_list[0] = Some(parse_sps(&params.sps_rbsp()).unwrap());
+        let pps = parse_pps(&params.pps_rbsp(), &sps_list).unwrap();
+        assert!(pps.weighted_pred_flag);
     }
 
     #[test]

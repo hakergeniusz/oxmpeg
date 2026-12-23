@@ -8,6 +8,26 @@
 //!
 //! Every 8/10/12-bit AV1 layout maps onto an existing oxmpeg `PixelFormat`:
 //! 4:2:0/4:2:2/4:4:4 at 8, 10 and 12 bits, plus 8/10/12-bit monochrome.
+//!
+//! ## Super-resolution and film grain
+//!
+//! Both AV1 post-decode steps are performed inside rav1d before a picture
+//! reaches this adapter, in the spec's order (decode -> superres -> grain):
+//!
+//! - Super-resolution is applied by rav1d's decode pipeline, so
+//!   `Dav1dPicture::p.w` is already the upscaled width and the adapter copies
+//!   the upscaled picture. (FFmpeg's native AV1 decoder instead uses the coded
+//!   `frame_width_minus_1`, i.e. it does not upscale.)
+//! - Film grain is synthesized by default because `Dav1dSettings::apply_grain`
+//!   is enabled in `Rav1dDecoderWrapper::new`, matching FFmpeg's libdav1d
+//!   wrapper default. Setting the `apply_grain` codec option to `false`
+//!   disables synthesis (like FFmpeg's `-filmgrain 0` or
+//!   `-export_side_data film_grain`); the adapter then exports rav1d's parsed
+//!   grain parameters as [`FrameSideDataType::FilmGrainParams`] side data
+//!   instead, matching FFmpeg's libdav1d wrapper and native AV1 decoder.
+//!
+//! The adapter itself does no scaling or grain processing, so it needs no
+//! extra buffers or steps for either feature.
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
@@ -18,9 +38,10 @@ use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::{
-    DAV1D_FRAME_TYPE_INTER, DAV1D_FRAME_TYPE_INTRA, DAV1D_FRAME_TYPE_KEY, DAV1D_FRAME_TYPE_SWITCH,
-    DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
-    DAV1D_PIXEL_LAYOUT_I444, Dav1dPixelLayout,
+    DAV1D_CHR_COLOCATED, DAV1D_CHR_VERTICAL, DAV1D_FRAME_TYPE_INTER, DAV1D_FRAME_TYPE_INTRA,
+    DAV1D_FRAME_TYPE_KEY, DAV1D_FRAME_TYPE_SWITCH, DAV1D_PIXEL_LAYOUT_I400,
+    DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422, DAV1D_PIXEL_LAYOUT_I444, Dav1dFilmGrainData,
+    Dav1dPixelLayout,
 };
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::{
@@ -32,9 +53,17 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::chroma_location::ChromaLocation;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::{Frame, FrameData, FrameFlags, FramePlane, PictureType};
+use oxmpeg_core::frame::{
+    ColorRange, ColorSpace, Frame, FrameData, FrameFlags, FramePlane, PictureType, VideoFrameData,
+};
+use oxmpeg_core::frame_side_data::{
+    FilmGrainAomParams, FilmGrainParams, FrameSideData, FrameSideDataType,
+};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -85,6 +114,153 @@ fn chroma_dims(layout: Dav1dPixelLayout, w: usize, h: usize) -> (usize, usize) {
         DAV1D_PIXEL_LAYOUT_I422 => (w.div_ceil(2), h),
         DAV1D_PIXEL_LAYOUT_I444 => (w, h),
         _ => (0, 0), // I400 monochrome
+    }
+}
+
+/// Chroma subsampling factors for a layout, matching `log2_chroma_w`/
+/// `log2_chroma_h` of FFmpeg's pixel format descriptor.
+fn chroma_subsampling(layout: Dav1dPixelLayout) -> (u8, u8) {
+    match layout {
+        DAV1D_PIXEL_LAYOUT_I420 => (1, 1),
+        DAV1D_PIXEL_LAYOUT_I422 => (1, 0),
+        _ => (0, 0), // I444 and I400
+    }
+}
+
+/// Build the AV1 film grain side-data payload from rav1d's parsed frame
+/// header.
+///
+/// Mirrors FFmpeg's libdav1d wrapper (`libavcodec/libdav1d.c`), which exports
+/// `Dav1dFrameHeader::film_grain` as `AVFilmGrainParams` when grain is not
+/// applied. Bit depths stay 0 ("unknown"), as in FFmpeg.
+fn film_grain_params(
+    data: &Dav1dFilmGrainData,
+    width: usize,
+    height: usize,
+    layout: Dav1dPixelLayout,
+    video: &VideoFrameData,
+) -> FilmGrainParams {
+    let (subsampling_x, subsampling_y) = chroma_subsampling(layout);
+    // FFmpeg's AVFilmGrainAOMParams stores 25 chroma coefficients per plane;
+    // rav1d keeps 28 slots, of which at most 25 are ever coded.
+    let mut ar_coeffs_uv = [[0i8; 25]; 2];
+    for (dst, src) in ar_coeffs_uv.iter_mut().zip(&data.ar_coeffs_uv) {
+        dst.copy_from_slice(&src[..25]);
+    }
+
+    FilmGrainParams {
+        seed: u64::from(data.seed),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+        height: u32::try_from(height).unwrap_or(u32::MAX),
+        subsampling_x,
+        subsampling_y,
+        color_range: video.color_range,
+        color_primaries: video.color_primaries,
+        color_trc: video.color_trc,
+        color_space: video.color_space,
+        bit_depth_luma: 0,
+        bit_depth_chroma: 0,
+        aom: FilmGrainAomParams {
+            num_y_points: u8::try_from(data.num_y_points).unwrap_or(0),
+            y_points: data.y_points,
+            chroma_scaling_from_luma: data.chroma_scaling_from_luma != 0,
+            num_uv_points: [
+                u8::try_from(data.num_uv_points[0]).unwrap_or(0),
+                u8::try_from(data.num_uv_points[1]).unwrap_or(0),
+            ],
+            uv_points: data.uv_points,
+            scaling_shift: u8::try_from(data.scaling_shift).unwrap_or(0),
+            ar_coeff_lag: u8::try_from(data.ar_coeff_lag).unwrap_or(0),
+            ar_coeffs_y: data.ar_coeffs_y,
+            ar_coeffs_uv,
+            ar_coeff_shift: u8::try_from(data.ar_coeff_shift).unwrap_or(0),
+            grain_scale_shift: u8::try_from(data.grain_scale_shift).unwrap_or(0),
+            uv_mult: [
+                i16::try_from(data.uv_mult[0]).unwrap_or(0),
+                i16::try_from(data.uv_mult[1]).unwrap_or(0),
+            ],
+            uv_mult_luma: [
+                i16::try_from(data.uv_luma_mult[0]).unwrap_or(0),
+                i16::try_from(data.uv_luma_mult[1]).unwrap_or(0),
+            ],
+            uv_offset: [
+                i16::try_from(data.uv_offset[0]).unwrap_or(0),
+                i16::try_from(data.uv_offset[1]).unwrap_or(0),
+            ],
+            overlap_flag: data.overlap_flag != 0,
+            limit_output_range: data.clip_to_restricted_range != 0,
+        },
+    }
+}
+
+/// Map a dav1d color primaries value (ITU-T H.273) to oxmpeg's enum.
+///
+/// Values without an oxmpeg variant fall back to `Unspecified`, matching
+/// FFmpeg's behaviour of only reporting metadata it can represent.
+fn map_color_primaries(v: u32) -> ColorPrimaries {
+    match v {
+        0 => ColorPrimaries::Reserved0,
+        1 => ColorPrimaries::Bt709,
+        2 => ColorPrimaries::Unspecified,
+        3 => ColorPrimaries::Reserved,
+        4 => ColorPrimaries::Bt470m,
+        5 => ColorPrimaries::Bt470bg,
+        6 => ColorPrimaries::Smpte170m,
+        7 => ColorPrimaries::Smpte240m,
+        8 => ColorPrimaries::Film,
+        9 => ColorPrimaries::Bt2020,
+        10 => ColorPrimaries::Smpte428,
+        11 => ColorPrimaries::Smpte431,
+        12 => ColorPrimaries::Smpte432,
+        22 => ColorPrimaries::Ebu3213,
+        _ => ColorPrimaries::Unspecified,
+    }
+}
+
+/// Map a dav1d transfer characteristics value (ITU-T H.273) to oxmpeg's enum.
+fn map_transfer_characteristics(v: u32) -> ColorTransferCharacteristic {
+    match v {
+        0 => ColorTransferCharacteristic::Reserved0,
+        1 => ColorTransferCharacteristic::Bt709,
+        2 => ColorTransferCharacteristic::Unspecified,
+        3 => ColorTransferCharacteristic::Reserved,
+        4 => ColorTransferCharacteristic::Gamma22,
+        5 => ColorTransferCharacteristic::Gamma28,
+        6 => ColorTransferCharacteristic::Smpte170m,
+        7 => ColorTransferCharacteristic::Smpte240m,
+        8 => ColorTransferCharacteristic::Linear,
+        9 => ColorTransferCharacteristic::Log,
+        10 => ColorTransferCharacteristic::LogSqrt,
+        11 => ColorTransferCharacteristic::Iec61966_2_4,
+        12 => ColorTransferCharacteristic::Bt1361Ecg,
+        13 => ColorTransferCharacteristic::Iec61966_2_1,
+        14 => ColorTransferCharacteristic::Bt2020_10,
+        15 => ColorTransferCharacteristic::Bt2020_12,
+        16 => ColorTransferCharacteristic::Smpte2084,
+        17 => ColorTransferCharacteristic::Smpte428,
+        18 => ColorTransferCharacteristic::AribStdB67,
+        _ => ColorTransferCharacteristic::Unspecified,
+    }
+}
+
+/// Map a dav1d matrix coefficients value (ITU-T H.273) to oxmpeg's enum.
+///
+/// oxmpeg's `ColorSpace` currently has no variants for 3 (reserved),
+/// 11 (SMPTE 2085), 12/13 (chroma-derived) or 14 (ICtCp), so those fall back
+/// to `Unspecified`.
+fn map_matrix_coefficients(v: u32) -> ColorSpace {
+    match v {
+        0 => ColorSpace::Rgb,
+        1 => ColorSpace::Bt709,
+        2 => ColorSpace::Unspecified,
+        4 => ColorSpace::Fcc,
+        5 => ColorSpace::Bt470bg,
+        6 => ColorSpace::Smpte170m,
+        7 => ColorSpace::Smpte240m,
+        8 => ColorSpace::Ycgco,
+        9 => ColorSpace::Bt2020Ncl,
+        10 => ColorSpace::Bt2020Cl,
+        _ => ColorSpace::Unspecified,
     }
 }
 
@@ -181,7 +357,12 @@ impl Drop for PictureGuard {
 /// The caller must keep the picture (and its `PictureGuard`) alive for the
 /// duration of this call: the raw plane and frame-header pointers stored in
 /// `Dav1dPicture` are owned by the picture's reference-counted buffers.
-fn picture_to_frame(pic: &Dav1dPicture) -> Result<Frame> {
+///
+/// `apply_grain` says whether rav1d synthesized film grain into the pixels.
+/// When it did not, the parsed grain parameters are exported as
+/// [`FrameSideDataType::FilmGrainParams`] side data, mirroring FFmpeg's
+/// libdav1d wrapper.
+fn picture_to_frame(pic: &Dav1dPicture, apply_grain: bool) -> Result<Frame> {
     let w = pic.p.w;
     let h = pic.p.h;
     debug_assert!(w >= 0 && h >= 0, "negative picture dimensions from rav1d");
@@ -243,34 +424,78 @@ fn picture_to_frame(pic: &Dav1dPicture) -> Result<Frame> {
         vec![y_plane]
     };
 
-    // Determine picture type from frame header
-    let pict_type = if let Some(frame_hdr) = pic.frame_hdr {
+    // Determine picture type from frame header, matching FFmpeg's av1dec.c:
+    // KEY and INTRA_ONLY map to I, INTER to P, SWITCH to SP, and only a real
+    // KEY frame carries the KEY flag.
+    let frame_hdr = pic.frame_hdr.map(|frame_hdr| {
         // SAFETY: `frame_hdr` points into the Arc-owned `Dav1dFrameHeader`
         // held by `pic.frame_hdr_ref`. The caller's `PictureGuard` keeps that
         // reference alive, rav1d treats the header as immutable while the
-        // picture exists, and the `frame_type` we read is a `Copy` value that
-        // does not outlive this borrow.
-        let hdr = unsafe { frame_hdr.as_ref() };
-        if hdr.frame_type == DAV1D_FRAME_TYPE_KEY || hdr.frame_type == DAV1D_FRAME_TYPE_INTRA {
-            PictureType::I
-        } else if hdr.frame_type == DAV1D_FRAME_TYPE_INTER
-            || hdr.frame_type == DAV1D_FRAME_TYPE_SWITCH
-        {
-            PictureType::P
-        } else {
-            PictureType::None
-        }
-    } else {
-        PictureType::None
+        // picture exists, and the fields we read (`frame_type`, `film_grain`)
+        // are `Copy`/plain data that do not outlive this borrow.
+        unsafe { frame_hdr.as_ref() }
+    });
+
+    let frame_type = frame_hdr.map(|hdr| hdr.frame_type);
+
+    let pict_type = match frame_type {
+        Some(DAV1D_FRAME_TYPE_KEY) | Some(DAV1D_FRAME_TYPE_INTRA) => PictureType::I,
+        Some(DAV1D_FRAME_TYPE_SWITCH) => PictureType::Sp,
+        Some(DAV1D_FRAME_TYPE_INTER) => PictureType::P,
+        _ => PictureType::None,
     };
 
-    if pict_type == PictureType::I {
+    if frame_type == Some(DAV1D_FRAME_TYPE_KEY) {
         frame.flags |= FrameFlags::KEY;
     }
 
     if let FrameData::Video(ref mut video) = frame.data {
         video.planes = planes;
         video.picture_type = pict_type;
+
+        // Color metadata from the sequence header, following FFmpeg's
+        // av1dec.c `set_context_with_sequence`: range/primaries/matrix/transfer
+        // are only reported when the bitstream carries a color description,
+        // and chroma siting is mapped from the AV1 chroma_sample_position.
+        if let Some(seq_hdr) = pic.seq_hdr {
+            // SAFETY: `seq_hdr` points into the Arc-owned `Dav1dSequenceHeader`
+            // held by `pic.seq_hdr_ref`. The caller's `PictureGuard` keeps that
+            // reference alive for this call, rav1d treats the header as
+            // immutable while the picture exists, and every field we read is
+            // `Copy` and does not outlive this borrow.
+            let seq = unsafe { seq_hdr.as_ref() };
+            if seq.color_description_present != 0 {
+                video.color_range = if seq.color_range != 0 {
+                    ColorRange::Jpeg
+                } else {
+                    ColorRange::Mpeg
+                };
+                video.color_primaries = map_color_primaries(seq.pri);
+                video.color_space = map_matrix_coefficients(seq.mtrx);
+                video.color_trc = map_transfer_characteristics(seq.trc);
+            }
+            video.chroma_location = if seq.chr == DAV1D_CHR_VERTICAL {
+                ChromaLocation::Left
+            } else if seq.chr == DAV1D_CHR_COLOCATED {
+                ChromaLocation::TopLeft
+            } else {
+                ChromaLocation::Unspecified
+            };
+        }
+
+        // When rav1d did not synthesize grain, export the parsed parameters
+        // as side data, like FFmpeg's libdav1d wrapper. `present` is the
+        // bitstream's apply_grain flag; frames without grain get no entry.
+        if !apply_grain
+            && let Some(hdr) = frame_hdr
+            && hdr.film_grain.present != 0
+        {
+            let params = film_grain_params(&hdr.film_grain.data, w, h, layout, video);
+            frame.side_data.push(FrameSideData {
+                data_type: FrameSideDataType::FilmGrainParams,
+                data: params.to_bytes(),
+            });
+        }
     }
 
     Ok(frame)
@@ -301,6 +526,9 @@ struct Rav1dDecoderWrapper {
     pending_packets: VecDeque<Packet>,
     pending_frames: VecDeque<Frame>,
     drained: bool,
+    /// Whether rav1d synthesizes film grain into the output pixels. When
+    /// false, grain parameters are exported as frame side data instead.
+    apply_grain: bool,
     codec_descriptor: CodecDescriptor,
 }
 
@@ -329,8 +557,12 @@ impl Rav1dDecoderWrapper {
             effective = settings.n_threads,
             "rav1d decoder threading"
         );
-        // Apply film grain by default (matches FFmpeg behavior)
-        settings.apply_grain = 1;
+        // Apply film grain by default, matching FFmpeg's libdav1d wrapper.
+        // `apply_grain=0` leaves the pixels un-grained and makes the adapter
+        // export the parameters as side data instead.
+        let apply_grain = params.options.get_bool("apply_grain").unwrap_or(true);
+        settings.apply_grain = if apply_grain { 1 } else { 0 };
+        tracing::debug!(apply_grain, "rav1d film grain setting");
 
         let mut ctx: Option<Dav1dContext> = None;
 
@@ -354,6 +586,7 @@ impl Rav1dDecoderWrapper {
             pending_packets: VecDeque::new(),
             pending_frames: VecDeque::new(),
             drained: false,
+            apply_grain,
             codec_descriptor: CodecDescriptor {
                 id: params.codec_id,
                 media_type: MediaType::Video,
@@ -469,7 +702,7 @@ impl Rav1dDecoderWrapper {
             // alive until `drop(guard)` below. `picture_to_frame` only reads
             // through the raw pointers and copies pixels into owned Vecs;
             // no reference to the picture escapes the call.
-            let frame_result = picture_to_frame(guard.0.as_ref().unwrap());
+            let frame_result = picture_to_frame(guard.0.as_ref().unwrap(), self.apply_grain);
 
             // Explicitly unref via the guard (drop releases it)
             drop(guard);
@@ -595,7 +828,8 @@ impl Drop for Rav1dDecoderWrapper {
 
 // --- Factory registration ---
 
-struct Rav1dAv1DecoderFactory;
+/// AV1 decoder factory backed by rav1d.
+pub struct Rav1dAv1DecoderFactory;
 
 impl DecoderFactory for Rav1dAv1DecoderFactory {
     fn descriptor(&self) -> &DecoderDescriptor {

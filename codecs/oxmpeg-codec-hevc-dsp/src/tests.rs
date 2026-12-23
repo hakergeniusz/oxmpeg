@@ -1,7 +1,7 @@
 //! Unit tests against vectors generated from FFmpeg's C source.
 //!
 //! `reference_vectors.rs` is produced by `tools/gen_vectors.py`, which extracts
-//! the C functions from `~/Projects/FFmpeg/libavcodec` verbatim, compiles them
+//! the C functions from `FFmpeg/libavcodec` verbatim, compiles them
 //! into a harness and records their outputs for deterministic inputs.
 
 use super::*;

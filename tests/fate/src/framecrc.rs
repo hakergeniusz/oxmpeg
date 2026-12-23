@@ -28,6 +28,7 @@ use oxmpeg_codec_mjpeg as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
+use oxmpeg_codec_png as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_codec_webp as _;
@@ -57,6 +58,7 @@ use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
+use oxmpeg_format_png as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_format_webp as _;
@@ -254,12 +256,25 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Optional: --raw-yuv <output.yuv> to dump raw decoded frames
-    let raw_yuv_path = if args.len() >= 4 && args[2] == "--raw-yuv" {
-        Some(args[3].clone())
-    } else {
-        None
-    };
+    // Optional: --seek <timestamp> to seek before demuxing (in stream time
+    // base units, 90 kHz for MPEG-TS) and --raw-yuv <output.yuv> to dump raw
+    // decoded frames.
+    let mut seek_ts: Option<i64> = None;
+    let mut raw_yuv_path: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seek" => {
+                seek_ts = args.get(i + 1).and_then(|v| v.parse().ok());
+                i += 2;
+            }
+            "--raw-yuv" => {
+                raw_yuv_path = args.get(i + 1).cloned();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
     let mut raw_yuv_file: Option<std::fs::File> = raw_yuv_path.as_ref().map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
             eprintln!("Error creating {p}: {e}");
@@ -275,6 +290,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Some(ts) = seek_ts
+        && let Err(e) = ctx.seek(0, ts, oxmpeg_format::demuxer::SeekFlags::empty())
+    {
+        eprintln!("Error seeking to {ts}: {e}");
+        std::process::exit(1);
+    }
 
     let stdout = io::stdout();
     let mut out = stdout.lock();

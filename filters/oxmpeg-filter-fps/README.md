@@ -1,7 +1,7 @@
 # `oxmpeg-filter-fps`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_fps.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_fps.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (constant framerate filter, registered via `inventory`)
 

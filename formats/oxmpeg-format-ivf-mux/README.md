@@ -1,7 +1,7 @@
 # `oxmpeg-format-ivf-mux`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/ivfenc.c`
+- FFmpeg reference: `FFmpeg/libavformat/ivfenc.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (IVF muxer, registered as `ivf`)
 

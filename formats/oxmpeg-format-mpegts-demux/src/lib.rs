@@ -3,16 +3,18 @@
 //!
 //! Ported from FFmpeg's `libavformat/mpegts.c` (with `mpegts.h`) with the same
 //! architecture: 188-byte packet synchronisation, PSI section reassembly for
-//! PAT/PMT/SDT, PID-to-stream mapping, and a PES assembly state machine
+//! PAT/PMT/SDT/EIT, PID-to-stream mapping, and a PES assembly state machine
 //! carrying PTS/DTS.
 //!
 //! Fibre to the home:
 //!  - `constants.rs` - FFmpeg's TS constants copied verbatim
 //!  - `section.rs` - PSI section reassembly and CRC
+//!  - `eit.rs` - DVB Event Information Table (EPG) parsing
 //!  - `pes.rs` - PES assembly and timestamp parsing
-//!  - this file - TS packet handling, PAT/PMT/SDT callbacks, `Demuxer` trait
+//!  - this file - TS packet handling, PAT/PMT/SDT/EIT callbacks, `Demuxer` trait
 
 mod constants;
+mod eit;
 mod pes;
 mod section;
 
@@ -28,7 +30,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    Program, SeekFlags, Stream,
+    Program, ProgramEvent, SeekFlags, Stream,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -37,6 +39,7 @@ use tracing::{debug, trace, warn};
 use constants::{
     SYNC_BYTE, TS_DVHS_PACKET_SIZE, TS_FEC_PACKET_SIZE, TS_PACKET_SIZE, descriptor, stream_type,
 };
+use eit::parse_eit_section;
 use pes::PesContext;
 use section::{SectionFilter, SectionKind, parse_section_header};
 
@@ -46,6 +49,15 @@ const MAX_PACKET_SIZE: usize = 204800;
 const HEADER_SCAN_PACKETS: u64 = 20000;
 /// `PROBE_PACKET_MAX_BUF` in FFmpeg `mpegts.c`.
 const PROBE_PACKET_MAX_BUF: usize = 8192;
+/// The 33-bit 90 kHz PCR base wraps every 2^33 ticks (about 26.5 hours).
+const PCR_MODULUS: i64 = 1 << 33;
+/// Packets read while looking for a PCR anchor.
+const PCR_SCAN_PACKETS: u64 = 8192;
+/// Largest backward window probed for the PCR near EOF.
+const PCR_BACKWARD_MAX_WINDOW: u64 = 8 << 20;
+/// Seconds of data scanned before the PCR estimate to absorb the mux delay
+/// between PCR and PTS.
+const PCR_SEEK_MARGIN: f64 = 3.0;
 
 /// `MpegTSContext` in FFmpeg `mpegts.c`, reduced to the state required by
 /// the synchronous `Demuxer` trait.
@@ -61,10 +73,15 @@ struct MpegTsDemuxer {
     pmt_pids: Vec<u16>,
     /// Programs declared by the PAT, enriched by their PMT.
     programs: Vec<Program>,
+    /// EPG events parsed from EIT sections, one per service/event id.
+    program_events: Vec<ProgramEvent>,
     pes: HashMap<u16, PesContext>,
     sections: HashMap<u16, SectionFilter>,
     pending_packets: VecDeque<Packet>,
     last_cc: [i8; constants::NB_PID_MAX],
+    /// PCR PID advertised by the PMT (`0x1fff` means none). `-1` accepts a
+    /// PCR on any PID, like FFmpeg's `pcr_pid == -1` filter rule.
+    pcr_pid: i32,
     header_read: bool,
     last_pos: u64,
 }
@@ -78,10 +95,12 @@ impl MpegTsDemuxer {
             stream_to_pid: Vec::new(),
             pmt_pids: Vec::new(),
             programs: Vec::new(),
+            program_events: Vec::new(),
             pes: HashMap::new(),
             sections: HashMap::new(),
             pending_packets: VecDeque::new(),
             last_cc: [-1; constants::NB_PID_MAX],
+            pcr_pid: -1,
             header_read: false,
             last_pos: 0,
         }
@@ -218,6 +237,7 @@ impl MpegTsDemuxer {
             SectionKind::Pat => self.handle_pat(&h, &section),
             SectionKind::Pmt => self.handle_pmt(&h, &section, pid),
             SectionKind::Sdt => self.handle_sdt(&h, &section),
+            SectionKind::Eit => self.handle_eit(&h, &section),
         }
     }
 
@@ -288,6 +308,10 @@ impl MpegTsDemuxer {
         if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id)) {
             program.pcr_pid = pcr_pid;
         }
+        // 0x1fff means "no PCR in this program"; keep the previous PID then.
+        if pcr_pid != constants::NULL_PID {
+            self.pcr_pid = i32::from(pcr_pid);
+        }
         if p + 2 > end {
             return;
         }
@@ -317,6 +341,7 @@ impl MpegTsDemuxer {
             let desc_end = (p + es_info_len).min(end);
             let mut es_reg_desc = 0u32;
             let mut language = None;
+            let mut desc_codec = None;
             let mut dp = p;
             while dp + 2 <= desc_end {
                 let tag = section[dp];
@@ -334,13 +359,23 @@ impl MpegTsDemuxer {
                             .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
                             .collect::<String>(),
                     );
+                } else if let Some(codec) = descriptor_codec(tag) {
+                    desc_codec = Some(codec);
                 }
                 dp += len;
             }
             p = desc_end;
 
-            let (codec_id, media_type) =
+            let (mut codec_id, mut media_type) =
                 stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
+            // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
+            // descriptor table only while the stream type left it unknown.
+            if codec_id == CodecId::None
+                && let Some((desc_codec_id, desc_media_type)) = desc_codec
+            {
+                codec_id = desc_codec_id;
+                media_type = desc_media_type;
+            }
             if codec_id == CodecId::None {
                 trace!(stream_type, es_pid, "skipping unknown stream type");
                 continue;
@@ -442,12 +477,349 @@ impl MpegTsDemuxer {
         }
     }
 
+    /// `eit_cb()` in FFmpeg `mpegts.c`, extended to parse the events FFmpeg
+    /// forwards as EPG data. Table ids 0x4E..=0x6F cover present/following
+    /// and schedule, for the actual transport stream and for others.
+    fn handle_eit(&mut self, h: &section::SectionHeader, section: &[u8]) {
+        if !(constants::EIT_TID..=constants::OEITS_END_TID).contains(&h.tid) || h.current_next == 0
+        {
+            return;
+        }
+        for event in parse_eit_section(section) {
+            self.absorb_event(event);
+        }
+    }
+
+    /// Keep one event per (service id, event id): present/following and
+    /// schedule sections repeat the same events, and their descriptors may
+    /// arrive split. A different start time replaces the old entry, otherwise
+    /// the newly known fields are merged in.
+    fn absorb_event(&mut self, event: ProgramEvent) {
+        let Some(existing) = self
+            .program_events
+            .iter_mut()
+            .find(|e| e.service_id == event.service_id && e.event_id == event.event_id)
+        else {
+            trace!(
+                service_id = event.service_id,
+                event_id = event.event_id,
+                "EIT event"
+            );
+            self.program_events.push(event);
+            return;
+        };
+        if existing.start_time != event.start_time {
+            *existing = event;
+            return;
+        }
+        existing.running_status = event.running_status;
+        if event.duration != 0 {
+            existing.duration = event.duration;
+        }
+        if event.title.is_some() {
+            existing.title = event.title;
+        }
+        if event.description.is_some() {
+            existing.description = event.description;
+        }
+        if event.extended_description.is_some() {
+            existing.extended_description = event.extended_description;
+        }
+        if event.content_genre.is_some() {
+            existing.content_genre = event.content_genre;
+        }
+    }
+
     /// Flush partial PES payloads after a seek (FFmpeg `handle_packets()`).
     fn flush_pes(&mut self) {
         for pes in self.pes.values_mut() {
             pes.flush();
         }
     }
+
+    /// Whether `packet` carries the PCR of the program clock selected by the
+    /// PMT. With no PMT-declared PCR PID, any PCR is accepted, like FFmpeg's
+    /// `pcr_pid == -1` filter rule.
+    fn is_pcr_pid(&self, packet: &[u8]) -> bool {
+        if self.pcr_pid < 0 {
+            return true;
+        }
+        let pid = ((u16::from(packet[1]) & 0x1f) << 8) | u16::from(packet[2]);
+        i32::from(pid) == self.pcr_pid
+    }
+
+    /// Scan TS packets forward from `pos` for the first PCR on the PCR PID.
+    /// Returns the packet's byte position and the 90 kHz PCR base.
+    fn find_pcr_forward(
+        &self,
+        io: &mut BufferedIo,
+        pos: u64,
+        end: u64,
+        max_packets: u64,
+    ) -> Result<Option<(u64, i64)>> {
+        io.seek(pos)?;
+        for _ in 0..max_packets {
+            let Some((packet, packet_pos)) = self.read_ts_packet(io)? else {
+                return Ok(None);
+            };
+            if packet_pos >= end {
+                return Ok(None);
+            }
+            if self.is_pcr_pid(&packet)
+                && let Some(pcr) = parse_pcr(&packet)
+            {
+                return Ok(Some((packet_pos, pcr)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Scan backward from EOF in doubling windows for the last PCR.
+    fn find_pcr_backward(&self, io: &mut BufferedIo, size: u64) -> Result<Option<(u64, i64)>> {
+        let mut window = 1u64 << 17;
+        loop {
+            let start = size.saturating_sub(window);
+            io.seek(start)?;
+            let mut last = None;
+            while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
+                if packet_pos >= size {
+                    break;
+                }
+                if self.is_pcr_pid(&packet)
+                    && let Some(pcr) = parse_pcr(&packet)
+                {
+                    last = Some((packet_pos, pcr));
+                }
+            }
+            if last.is_some() || start == 0 || window >= PCR_BACKWARD_MAX_WINDOW {
+                return Ok(last);
+            }
+            window *= 2;
+        }
+    }
+
+    /// Estimate the byte position of `target` (90 kHz) from the PCR-to-byte
+    /// ratio between the first and the last PCR of the stream, refining the
+    /// position by interpolation. This is the fast jump behind FFmpeg's
+    /// `mpegts_get_pcr()` timestamp probe used by `ff_seek_frame_binary()`,
+    /// without its binary search: the caller scans PES headers from here.
+    fn pcr_estimate(&self, io: &mut BufferedIo, target: i64) -> Result<PcrEstimate> {
+        let none = PcrEstimate {
+            pos: 0,
+            bytes_per_tick: 0.0,
+        };
+        let size = io.size().unwrap_or(0);
+        if size == 0 {
+            return Ok(none);
+        }
+        let raw = self.raw_packet_size as u64;
+        let Some((pos_lo, pcr_lo)) = self.find_pcr_forward(io, 0, size, PCR_SCAN_PACKETS)? else {
+            return Ok(none);
+        };
+        // Before the first PCR there is nothing to interpolate against.
+        if target <= pcr_lo {
+            return Ok(none);
+        }
+        let Some((pos_hi, pcr_hi_raw)) = self.find_pcr_backward(io, size)? else {
+            return Ok(PcrEstimate {
+                pos: pos_lo,
+                bytes_per_tick: 0.0,
+            });
+        };
+        if pos_hi <= pos_lo {
+            return Ok(PcrEstimate {
+                pos: pos_lo,
+                bytes_per_tick: 0.0,
+            });
+        }
+        let mut lo = (pos_lo, pcr_lo);
+        let mut hi = (pos_hi, unwrap_pcr(pcr_hi_raw, pcr_lo));
+        if hi.1 <= lo.1 {
+            return Ok(PcrEstimate {
+                pos: lo.0,
+                bytes_per_tick: 0.0,
+            });
+        }
+        // Past the last PCR: anchor on it, the PES scan will run to EOF.
+        if target >= hi.1 {
+            return Ok(PcrEstimate {
+                pos: hi.0,
+                bytes_per_tick: (hi.0 - lo.0) as f64 / (hi.1 - lo.1) as f64,
+            });
+        }
+        for _ in 0..8 {
+            if hi.0 <= lo.0 + raw || hi.1 <= lo.1 {
+                break;
+            }
+            let want = (target - lo.1) as i128;
+            let span_pos = (hi.0 - lo.0) as i128;
+            let span_pcr = (hi.1 - lo.1) as i128;
+            let mut pos = (lo.0 as i128 + want * span_pos / span_pcr) as u64;
+            pos = pos.clamp(lo.0 + raw, hi.0);
+            pos -= pos % raw;
+            if pos <= lo.0 {
+                pos = lo.0 + raw;
+            }
+            let Some((probe_pos, probe_raw)) =
+                self.find_pcr_forward(io, pos, hi.0, PCR_SCAN_PACKETS)?
+            else {
+                break;
+            };
+            // Unwrap against the middle of the bracket so a PCR wrap between
+            // lo and hi maps onto one monotonic epoch.
+            let probe = unwrap_pcr(probe_raw, lo.1 + (hi.1 - lo.1) / 2);
+            trace!(
+                probe_pos,
+                probe,
+                lo_pos = lo.0,
+                lo_pcr = lo.1,
+                hi_pos = hi.0,
+                hi_pcr = hi.1,
+                "PCR seek probe"
+            );
+            if probe <= target {
+                if probe <= lo.1 {
+                    break;
+                }
+                lo = (probe_pos, probe);
+            } else {
+                if probe >= hi.1 {
+                    break;
+                }
+                hi = (probe_pos, probe);
+            }
+            if hi.0 - lo.0 <= raw * 256 {
+                break;
+            }
+        }
+        Ok(PcrEstimate {
+            pos: lo.0,
+            bytes_per_tick: if hi.1 > lo.1 {
+                (hi.0 - lo.0) as f64 / (hi.1 - lo.1) as f64
+            } else {
+                0.0
+            },
+        })
+    }
+
+    /// Scan the PES packets of `stream_index` from `start` and pick a landing
+    /// position for `target` (90 kHz): the last PES start at or before the
+    /// target when it is within a second, otherwise the first one at or after.
+    fn scan_for_pes(
+        &self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        target: i64,
+        start: u64,
+    ) -> Result<Option<(u64, i64)>> {
+        let pid = self.stream_to_pid[stream_index];
+        io.seek(start)?;
+        let mut scanner = PesContext::new(Some(stream_index));
+        let mut before: Option<(u64, i64)> = None;
+        while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
+            let packet_pid = ((u16::from(packet[1]) & 0x1f) << 8) | u16::from(packet[2]);
+            if packet_pid != pid {
+                continue;
+            }
+            let afc = (packet[3] >> 4) & 3;
+            if afc & 1 == 0 {
+                continue;
+            }
+            let mut p = 4usize;
+            if afc & 2 != 0 {
+                p += packet.get(4).copied().unwrap_or(0) as usize + 1;
+            }
+            if p >= TS_PACKET_SIZE {
+                continue;
+            }
+            let is_start = packet[1] & 0x40 != 0;
+            for pkt in scanner.push_data(
+                &packet[p..TS_PACKET_SIZE],
+                is_start,
+                packet_pos as i64,
+                MAX_PACKET_SIZE,
+            ) {
+                if pkt.pts == oxmpeg_core::timestamp::NOPTS_VALUE {
+                    continue;
+                }
+                let pos = pkt.pos.max(0) as u64;
+                if pkt.pts >= target {
+                    // Overshooting by more than a second means the PES just
+                    // before the target is the safer landing (PCR trails PTS
+                    // by the mux delay, so the estimate can start late).
+                    if let Some((before_pos, before_pts)) = before
+                        && pkt.pts - target > 90000
+                        && target - before_pts <= 90000
+                    {
+                        return Ok(Some((before_pos, before_pts)));
+                    }
+                    return Ok(Some((pos, pkt.pts)));
+                }
+                before = Some((pos, pkt.pts));
+            }
+        }
+        Ok(before)
+    }
+
+    /// Reset parser state after an arbitrary seek, mirroring FFmpeg's
+    /// `handle_packets()` seek detection: PES buffers are flushed, continuity
+    /// counters restart, and PSI filters forget their last section version so
+    /// repeated tables are processed again.
+    fn reset_after_seek(&mut self, io: &mut BufferedIo) -> Result<()> {
+        self.flush_pes();
+        self.pending_packets.clear();
+        self.last_cc = [-1; constants::NB_PID_MAX];
+        for filter in self.sections.values_mut() {
+            filter.reset();
+        }
+        self.last_pos = io.tell()?;
+        Ok(())
+    }
+}
+
+/// Byte-position estimate for a timestamp seek, derived from the PCR clock.
+struct PcrEstimate {
+    /// Byte position of a PCR at or before the target timestamp.
+    pos: u64,
+    /// Measured bytes per 90 kHz tick around the target (0 when unknown).
+    bytes_per_tick: f64,
+}
+
+/// `parse_pcr()` in FFmpeg `mpegts.c`: the 33-bit 90 kHz PCR base carried by
+/// the adaptation field, or `None` when the packet has no PCR.
+fn parse_pcr(packet: &[u8]) -> Option<i64> {
+    let afc = (packet[3] >> 4) & 3;
+    if afc & 2 == 0 {
+        return None;
+    }
+    let af_len = *packet.get(4)? as usize;
+    if af_len < 7 {
+        return None;
+    }
+    let flags = *packet.get(5)?;
+    if flags & 0x10 == 0 {
+        return None;
+    }
+    Some(
+        (i64::from(packet[6]) << 25)
+            | (i64::from(packet[7]) << 17)
+            | (i64::from(packet[8]) << 9)
+            | (i64::from(packet[9]) << 1)
+            | (i64::from(packet[10]) >> 7),
+    )
+}
+
+/// Map a 33-bit PCR onto the epoch nearest `reference`, so one PCR wrap
+/// between two probe points still yields monotonic values.
+fn unwrap_pcr(pcr: i64, reference: i64) -> i64 {
+    let mut v = pcr;
+    while v < reference - PCR_MODULUS / 2 {
+        v += PCR_MODULUS;
+    }
+    while v > reference + PCR_MODULUS / 2 {
+        v -= PCR_MODULUS;
+    }
+    v
 }
 
 /// `getstr8()` in FFmpeg `mpegts.c`: read one length-prefixed DVB string.
@@ -494,6 +866,10 @@ fn stream_type_to_codec(
     let av1_reg = u32::from_le_bytes(*b"AV01");
     let opus_reg = u32::from_le_bytes(*b"Opus");
     let ac3_reg = u32::from_le_bytes(*b"AC-3");
+    // `mpegts_set_stream_info()` consults HDMV_types[] only when the
+    // *program* registration descriptor is "HDMV" or "HDPR".
+    let is_hdmv = prog_reg_desc == u32::from_le_bytes(*b"HDMV")
+        || prog_reg_desc == u32::from_le_bytes(*b"HDPR");
     match stream_type {
         stream_type::VIDEO_MPEG1 | stream_type::VIDEO_MPEG2 => {
             (CodecId::Mpeg2video, MediaType::Video)
@@ -508,14 +884,29 @@ fn stream_type_to_codec(
         }
         stream_type::VIDEO_HEVC => (CodecId::Hevc, MediaType::Video),
         stream_type::VIDEO_MPEG4 => (CodecId::Mpeg4, MediaType::Video),
-        stream_type::ATSC_AUDIO_AC3
-        | stream_type::ATSC_AUDIO_EAC3
-        | stream_type::HLS_SE_AUDIO_AC3
-        | stream_type::HLS_SE_AUDIO_EAC3 => (CodecId::Ac3, MediaType::Audio),
+        stream_type::ATSC_AUDIO_AC3 | stream_type::HLS_SE_AUDIO_AC3 => {
+            (CodecId::Ac3, MediaType::Audio)
+        }
+        stream_type::ATSC_AUDIO_EAC3 | stream_type::HLS_SE_AUDIO_EAC3 => {
+            (CodecId::Eac3, MediaType::Audio)
+        }
         stream_type::PRIVATE_DATA if reg_desc == av1_reg => (CodecId::Av1, MediaType::Video),
         stream_type::PRIVATE_DATA if reg_desc == opus_reg => (CodecId::Opus, MediaType::Audio),
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
+        stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
+        stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
         _ => (CodecId::None, MediaType::Data),
+    }
+}
+
+/// Codec announced by an elementary-stream descriptor: FFmpeg's `DESC_types[]`
+/// in `mpegts.c` (DVB AC-3 0x6a, enhanced AC-3 0x7a), plus the ATSC AC-3 audio
+/// descriptor (0x81, ATSC A/65), which FFmpeg's TS demuxer does not map.
+fn descriptor_codec(tag: u8) -> Option<(CodecId, MediaType)> {
+    match tag {
+        descriptor::AC3 | descriptor::ATSC_AC3 => Some((CodecId::Ac3, MediaType::Audio)),
+        descriptor::ENHANCED_AC3 => Some((CodecId::Eac3, MediaType::Audio)),
+        _ => None,
     }
 }
 
@@ -570,7 +961,9 @@ impl Demuxer for MpegTsDemuxer {
         };
         let probe = io.read_bytes(probe_len)?;
         self.raw_packet_size = detect_packet_size(&probe);
-        io.seek(pos)?;
+        // FFmpeg's seek_back(): on a pipe the seek fails and the scan just
+        // continues from the probe end.
+        seek_back(io, pos);
 
         trace!(raw_packet_size = self.raw_packet_size, "TS packet size");
 
@@ -582,6 +975,10 @@ impl Demuxer for MpegTsDemuxer {
         self.sections.insert(
             constants::SDT_PID,
             SectionFilter::new(SectionKind::Sdt, true),
+        );
+        self.sections.insert(
+            constants::EIT_PID,
+            SectionFilter::new(SectionKind::Eit, true),
         );
 
         let max_packets = if size > 0 {
@@ -665,56 +1062,57 @@ impl Demuxer for MpegTsDemuxer {
         if !self.header_read {
             return Err(Error::InvalidData);
         }
+        // A seek rewinds the byte stream, which a pipe cannot do.
+        if !io.is_seekable() {
+            return Err(Error::InvalidData);
+        }
         if flags.contains(SeekFlags::BYTE) {
             let raw = self.raw_packet_size as u64;
             let pos = (timestamp as u64) - (timestamp as u64) % raw;
             seek_back(io, pos);
-            self.flush_pes();
-            self.last_pos = io.tell()?;
-            return Ok(());
+            return self.reset_after_seek(io);
         }
 
         if self.stream_to_pid.get(stream_index).is_none() {
             return Err(Error::StreamNotFound);
         }
-        seek_back(io, 0);
-        self.flush_pes();
-        let mut scanner = PesContext::new(Some(stream_index));
-        let mut target_pos = None;
-        while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
-            let afc = (packet[3] >> 4) & 3;
-            if afc & 1 == 0 {
-                continue;
-            }
-            let mut p = 4usize;
-            if afc & 2 != 0 {
-                p += packet.get(4).copied().unwrap_or(0) as usize + 1;
-            }
-            if p >= TS_PACKET_SIZE {
-                continue;
-            }
-            let is_start = packet[1] & 0x40 != 0;
-            let pes_pos = packet_pos as i64 - self.raw_packet_size as i64;
-            for pkt in scanner.push_data(
-                &packet[p..TS_PACKET_SIZE],
-                is_start,
-                pes_pos,
-                MAX_PACKET_SIZE,
-            ) {
-                if pkt.pts != oxmpeg_core::timestamp::NOPTS_VALUE && pkt.pts >= timestamp {
-                    target_pos = Some(pkt.pos.max(0) as u64);
+
+        // Jump most of the way with the PCR-to-byte ratio, then scan PES
+        // headers for the exact packet. PCR trails PTS by the mux delay, so
+        // start scanning a few seconds of bytes before the PCR estimate.
+        let estimate = self.pcr_estimate(io, timestamp)?;
+        let margin = (PCR_SEEK_MARGIN * 90000.0 * estimate.bytes_per_tick) as u64;
+        let mut scan_start = estimate.pos.saturating_sub(margin);
+        let mut landing = None;
+        for attempt in 0..3 {
+            match self.scan_for_pes(io, stream_index, timestamp, scan_start)? {
+                Some((_, pts))
+                    if pts - timestamp > 2 * 90000
+                        && scan_start > 0
+                        && estimate.bytes_per_tick > 0.0
+                        && attempt < 2 =>
+                {
+                    // The PCR-to-PTS offset was larger than the margin: back
+                    // off by the overshoot (plus a second) and rescan.
+                    let back = ((pts - timestamp + 90000) as f64 * estimate.bytes_per_tick) as u64;
+                    scan_start = scan_start.saturating_sub(back);
+                }
+                Some((pos, _)) => {
+                    landing = Some(pos);
                     break;
                 }
-            }
-            if target_pos.is_some() {
-                break;
+                None => break,
             }
         }
-        self.flush_pes();
-        let pos = target_pos.unwrap_or(0);
+        let pos = landing.unwrap_or(scan_start);
+        trace!(
+            pos,
+            scan_start,
+            pcr_estimate = estimate.pos,
+            "PES seek landing"
+        );
         seek_back(io, pos);
-        self.last_pos = io.tell()?;
-        Ok(())
+        self.reset_after_seek(io)
     }
 
     /// MPEG-TS can seek by byte offset: the transport stream is a sequence of
@@ -723,6 +1121,15 @@ impl Demuxer for MpegTsDemuxer {
     /// same under `AVSEEK_FLAG_BYTE`).
     fn supports_byte_seek(&self) -> bool {
         true
+    }
+
+    /// EIT events parsed so far, exposed on [`InputContext`] as
+    /// `program_events()`. The list grows as EIT sections arrive, so it is
+    /// live during playback, not just after the header scan.
+    ///
+    /// [`InputContext`]: oxmpeg_format::context::InputContext
+    fn program_events(&self) -> &[ProgramEvent] {
+        &self.program_events
     }
 
     /// `mpegts_read_close()`: `mpegts_free()` releases the PID filters, which
@@ -880,15 +1287,71 @@ mod tests {
     }
 
     fn pmt(entries: &[(u8, u16)]) -> Vec<u8> {
+        let with_desc: Vec<(u8, u16, &[u8])> = entries
+            .iter()
+            .map(|&(st, pid)| (st, pid, &[][..]))
+            .collect();
+        pmt_with_desc(&with_desc)
+    }
+
+    /// A PMT whose ES entries each carry an ES_info descriptor list.
+    fn pmt_with_desc(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
         body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid, desc) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
+    /// PMT whose stream entries carry raw ES descriptors.
+    fn pmt_with_es_info(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid, desc) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
+    /// PMT with a program-level registration descriptor.
+    fn pmt_with_registration(entries: &[(u8, u16)], registration: &[u8; 4]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        let desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            registration[0],
+            registration[1],
+            registration[2],
+            registration[3],
+        ];
+        body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+        body.extend_from_slice(&desc);
         for &(st, pid) in entries {
             body.push(st);
             body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
             body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
         }
         section(constants::PMT_TID, 1, &body)
+    }
+
+    /// Demux a PAT plus the given PMT and return the parsed header.
+    fn header_for_pmt(pmt_section: &[u8]) -> DemuxerHeader {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(0x1000, pmt_section));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap()
     }
 
     fn pes(stream_id: u8, pts: i64, payload: &[u8]) -> Vec<u8> {
@@ -1116,6 +1579,159 @@ mod tests {
         assert_eq!(radio.metadata.get("service_type"), Some("2"));
     }
 
+    /// One EIT event entry: id, UTC start (MJD + BCD hh:mm:ss), BCD duration,
+    /// running status and descriptor bytes.
+    fn eit_event(
+        event_id: u16,
+        mjd: u16,
+        hms: [u8; 3],
+        dur: [u8; 3],
+        running_status: u8,
+        desc: &[u8],
+    ) -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend_from_slice(&event_id.to_be_bytes());
+        e.extend_from_slice(&mjd.to_be_bytes());
+        e.extend_from_slice(&hms);
+        e.extend_from_slice(&dur);
+        e.push((running_status << 5) | ((desc.len() >> 8) as u8 & 0x0f));
+        e.push(desc.len() as u8);
+        e.extend_from_slice(desc);
+        e
+    }
+
+    /// One EIT section (present/following, actual TS) for `service_id`.
+    fn eit(service_id: u16, events: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes()); // transport_stream_id
+        body.extend_from_slice(&1u16.to_be_bytes()); // original_network_id
+        body.push(0); // segment_last_section_number
+        body.push(constants::EIT_TID); // last_table_id
+        for event in events {
+            body.extend_from_slice(event);
+        }
+        section(constants::EIT_TID, service_id, &body)
+    }
+
+    /// A short event descriptor (0x4D).
+    fn short_event_desc(lang: &[u8; 3], name: &str, text: &str) -> Vec<u8> {
+        let mut payload = lang.to_vec();
+        payload.extend_from_slice(&str8(name));
+        payload.extend_from_slice(&str8(text));
+        let mut d = vec![constants::descriptor::SHORT_EVENT, payload.len() as u8];
+        d.extend_from_slice(&payload);
+        d
+    }
+
+    /// An extended event descriptor (0x4E) with no item list.
+    fn extended_event_desc(number: u8, last: u8, lang: &[u8; 3], text: &str) -> Vec<u8> {
+        let mut payload = vec![(number << 4) | last];
+        payload.extend_from_slice(lang);
+        payload.push(0); // length_of_items
+        payload.extend_from_slice(&str8(text));
+        let mut d = vec![constants::descriptor::EXTENDED_EVENT, payload.len() as u8];
+        d.extend_from_slice(&payload);
+        d
+    }
+
+    /// A content descriptor (0x54) from 2-byte genre entries.
+    fn content_desc(entries: &[u8]) -> Vec<u8> {
+        let mut d = vec![constants::descriptor::CONTENT, entries.len() as u8];
+        d.extend_from_slice(entries);
+        d
+    }
+
+    #[test]
+    fn parses_eit_events() {
+        let mut desc1 = short_event_desc(b"eng", "Evening News", "The evening bulletin.");
+        desc1.extend_from_slice(&content_desc(&[0x21, 0x00]));
+        let mut desc2 = short_event_desc(b"eng", "Late Movie", "A film.");
+        desc2.extend_from_slice(&extended_event_desc(0, 0, b"eng", "Director: Someone."));
+        let events = [
+            // 2026-12-22 20:15:00 UTC, one hour, running.
+            eit_event(
+                100,
+                61396,
+                [0x20, 0x15, 0x00],
+                [0x01, 0x00, 0x00],
+                4,
+                &desc1,
+            ),
+            // Same day 22:45:30 UTC, 30 minutes, not running.
+            eit_event(
+                101,
+                61396,
+                [0x22, 0x45, 0x30],
+                [0x00, 0x30, 0x00],
+                1,
+                &desc2,
+            ),
+        ];
+        let eit_section = eit(1, &events);
+        let mut eit_payload = vec![0u8]; // pointer_field
+        eit_payload.extend_from_slice(&eit_section);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_packet(constants::EIT_PID, true, 0, &eit_payload));
+        // A repeated identical section is skipped, not duplicated.
+        data.extend_from_slice(&ts_packet(constants::EIT_PID, true, 1, &eit_payload));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        let parsed = demuxer.program_events();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].service_id, 1);
+        assert_eq!(parsed[0].event_id, 100);
+        assert_eq!(parsed[0].start_time, Some(1_797_970_500));
+        assert_eq!(parsed[0].duration, 3600);
+        assert_eq!(parsed[0].running_status, 4);
+        assert_eq!(parsed[0].title.as_deref(), Some("Evening News"));
+        assert_eq!(
+            parsed[0].description.as_deref(),
+            Some("The evening bulletin.")
+        );
+        assert_eq!(parsed[0].content_genre, Some(0x21));
+        assert_eq!(parsed[0].extended_description, None);
+
+        assert_eq!(parsed[1].event_id, 101);
+        assert_eq!(
+            parsed[1].start_time,
+            Some(1_797_970_500 + 2 * 3600 + 30 * 60 + 30)
+        );
+        assert_eq!(parsed[1].duration, 1800);
+        assert_eq!(parsed[1].running_status, 1);
+        assert_eq!(parsed[1].title.as_deref(), Some("Late Movie"));
+        assert_eq!(
+            parsed[1].extended_description.as_deref(),
+            Some("Director: Someone.")
+        );
+    }
+
+    #[test]
+    fn rejects_eit_with_bad_crc() {
+        let events = [eit_event(
+            100,
+            61396,
+            [0x20, 0x15, 0x00],
+            [0x01, 0x00, 0x00],
+            4,
+            &short_event_desc(b"eng", "Evening News", "Text."),
+        )];
+        let mut bad = eit(1, &events);
+        bad[16] ^= 0xff; // inside the event, CRC no longer matches
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(constants::EIT_PID, &bad));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        assert!(demuxer.program_events().is_empty());
+    }
+
     #[test]
     fn decodes_dvb_strings() {
         assert_eq!(decode_dvb_string(b"plain"), "plain");
@@ -1124,6 +1740,60 @@ mod tests {
         assert_eq!(decode_dvb_string(&[0x10, 0x00, 0x01, 0xfc]), "ü");
         // Default ISO-6937: ASCII passes through, high bytes map one-to-one.
         assert_eq!(decode_dvb_string(&[b'a', 0xe9]), "aé");
+    }
+
+    #[test]
+    fn maps_ac3_stream_types() {
+        for (st, want) in [
+            (stream_type::ATSC_AUDIO_AC3, CodecId::Ac3),
+            (stream_type::ATSC_AUDIO_EAC3, CodecId::Eac3),
+            (stream_type::HLS_SE_AUDIO_AC3, CodecId::Ac3),
+            (stream_type::HLS_SE_AUDIO_EAC3, CodecId::Eac3),
+        ] {
+            assert_eq!(
+                stream_type_to_codec(st, 0, 0),
+                (want, MediaType::Audio),
+                "stream type {st:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ac3_descriptors_map_private_streams() {
+        // DVB AC-3 descriptor (0x6a) with component_type_flag set: the codec
+        // comes from the descriptor tag, the payload only drives disposition.
+        let desc = [constants::descriptor::AC3, 3, 0x80, 0x02, 0x00];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x101, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Ac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+
+        // ATSC AC-3 audio descriptor (0x81).
+        let desc = [constants::descriptor::ATSC_AC3, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x102, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Ac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+    }
+
+    #[test]
+    fn enhanced_ac3_descriptor_maps_private_stream() {
+        let desc = [constants::descriptor::ENHANCED_AC3, 1, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x101, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Eac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+    }
+
+    #[test]
+    fn ac3_descriptor_does_not_override_known_stream_type() {
+        // FFmpeg maps descriptors only while the codec is still unknown: an
+        // H.264 stream carrying an AC-3 descriptor stays H.264.
+        let desc = [constants::descriptor::AC3, 1, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x1b, 0x103, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::H264);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Video);
     }
 
     #[test]
@@ -1143,6 +1813,86 @@ mod tests {
     }
 
     #[test]
+    fn av1_registration_descriptor_creates_stream() {
+        // A DVB AV1 stream: private data (0x06) plus an "AV01" registration
+        // descriptor in the PMT ES info.
+        let av1_desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            b'A',
+            b'V',
+            b'0',
+            b'1',
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_es_info(&[(constants::stream_type::PRIVATE_DATA, 0x100, &av1_desc)]),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Av1);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Video);
+    }
+
+    #[test]
+    fn maps_hdmv_subtitle_stream_types() {
+        // HDMV_types[] is only consulted when the *program* registration
+        // descriptor is "HDMV" or "HDPR" (mpegts_set_stream_info()).
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_PGS,
+                u32::from_le_bytes(*b"HDMV"),
+                0
+            ),
+            (CodecId::SubPgs, MediaType::Subtitle)
+        );
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_TEXT,
+                u32::from_le_bytes(*b"HDPR"),
+                0
+            ),
+            (CodecId::SubHdmvText, MediaType::Subtitle)
+        );
+        // Without the HDMV registration the types stay unknown.
+        assert_eq!(
+            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0),
+            (CodecId::None, MediaType::Data)
+        );
+    }
+
+    #[test]
+    fn parses_pmt_with_hdmv_pgs_subtitle() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_registration(
+                &[
+                    (stream_type::BLURAY_SUBTITLE_PGS, 0x120),
+                    (stream_type::BLURAY_SUBTITLE_TEXT, 0x121),
+                ],
+                b"HDMV",
+            ),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 2);
+        let pgs = &header.streams[0].codec_params;
+        assert_eq!(pgs.codec_id, CodecId::SubPgs);
+        assert_eq!(pgs.media_type, MediaType::Subtitle);
+        assert_eq!(pgs.codec_tag, u32::from(stream_type::BLURAY_SUBTITLE_PGS));
+        let text = &header.streams[1].codec_params;
+        assert_eq!(text.codec_id, CodecId::SubHdmvText);
+        assert_eq!(text.media_type, MediaType::Subtitle);
+    }
+
+    #[test]
     fn seeks_by_timestamp_and_byte() {
         let mut io = mem_io(synthetic_stream());
         let mut demuxer = MpegTsDemuxer::new();
@@ -1158,6 +1908,139 @@ mod tests {
         let pkt = demuxer.read_packet(&mut io).unwrap();
         assert_eq!(pkt.stream_index, 0);
         assert_eq!(pkt.pts, 90000);
+    }
+
+    /// One TS packet with an adaptation field carrying a PCR plus a PES
+    /// payload.
+    fn ts_packet_with_pcr(pid: u16, pcr: i64, cc: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= TS_PACKET_SIZE - 12);
+        let mut pkt = vec![0xffu8; TS_PACKET_SIZE];
+        pkt[0] = SYNC_BYTE;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1f); // PUSI
+        pkt[2] = pid as u8;
+        pkt[3] = 0x30 | (cc & 0x0f); // adaptation + payload
+        pkt[4] = 7; // adaptation_field_length: flags + 6 PCR bytes
+        pkt[5] = 0x10; // PCR_flag
+        pkt[6] = (pcr >> 25) as u8;
+        pkt[7] = (pcr >> 17) as u8;
+        pkt[8] = (pcr >> 9) as u8;
+        pkt[9] = (pcr >> 1) as u8;
+        pkt[10] = (((pcr & 1) as u8) << 7) | 0x7e;
+        pkt[11] = 0x00;
+        pkt[12..12 + payload.len()].copy_from_slice(payload);
+        pkt
+    }
+
+    /// A PAT/PMT plus `frames` video packets, each carrying a PCR and a PES
+    /// frame whose PTS advances by 9000 (0.1 s at 90 kHz). The PCR trails the
+    /// PTS by 3600 ticks, like a mux delay.
+    fn pcr_stream(frames: i64, first_pts: i64) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(0x1000, &pmt(&[(0x02, 0x100)])));
+        for i in 0..frames {
+            let pts = first_pts + i * 9000;
+            let pcr = (pts - 3600).rem_euclid(PCR_MODULUS);
+            let payload = [(i % 256) as u8; 8];
+            data.extend_from_slice(&ts_packet_with_pcr(
+                0x100,
+                pcr,
+                (i % 16) as u8,
+                &pes(0xe0, pts, &payload),
+            ));
+        }
+        data
+    }
+
+    #[test]
+    fn pcr_guided_seek_lands_on_target_pes() {
+        let mut io = mem_io(pcr_stream(400, 90000));
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        assert_eq!(demuxer.pcr_pid, 0x100);
+
+        // Frame 200 has PTS 90000 + 200 * 9000 = 1_890_000.
+        demuxer
+            .seek(&mut io, 0, 1_890_000, SeekFlags::empty())
+            .unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 1_890_000);
+        assert_eq!(pkt.data.data(), &[200u8; 8][..]);
+
+        // Reading continues from the landing point without a gap.
+        let next = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(next.pts, 1_890_000 + 9000);
+
+        // A target between two frames lands on the first frame after it.
+        demuxer
+            .seek(&mut io, 0, 1_890_001, SeekFlags::empty())
+            .unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 1_899_000);
+    }
+
+    #[test]
+    fn unwraps_pcr_across_one_wrap() {
+        // A PCR just after the wrap maps back onto the reference's epoch.
+        assert_eq!(unwrap_pcr(1000, PCR_MODULUS - 1000), PCR_MODULUS + 1000);
+        assert_eq!(unwrap_pcr(PCR_MODULUS - 1000, 1000), -1000);
+        // Within one epoch the value is unchanged.
+        assert_eq!(unwrap_pcr(5000, 4000), 5000);
+    }
+
+    /// In-memory non-seekable input (a pipe): reads advance, seeks fail.
+    struct PipeIo {
+        data: Vec<u8>,
+        pos: u64,
+    }
+
+    impl oxmpeg_format::io::IoContext for PipeIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos as usize);
+            let n = remaining.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos as usize..self.pos as usize + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::Other("pipe is not writable".into()))
+        }
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Err(Error::Other("pipe is not seekable".into()))
+        }
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos)
+        }
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+        fn is_seekable(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn seek_rejects_non_seekable_input() {
+        // Enough data for the 8 KiB probe read; the header scan then runs
+        // forward from the probe end and still finds the repeated PAT/PMT.
+        let mut data = Vec::new();
+        while data.len() < PROBE_PACKET_MAX_BUF * 2 {
+            data.extend_from_slice(&synthetic_stream());
+        }
+        let mut io = BufferedIo::new(Box::new(PipeIo { data, pos: 0 }));
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        assert_eq!(
+            demuxer
+                .seek(&mut io, 0, 90000, SeekFlags::empty())
+                .unwrap_err(),
+            Error::InvalidData
+        );
+        assert_eq!(
+            demuxer.seek(&mut io, 0, 0, SeekFlags::BYTE).unwrap_err(),
+            Error::InvalidData
+        );
     }
 
     #[test]

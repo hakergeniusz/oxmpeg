@@ -235,7 +235,7 @@ fn qscale_to_quality(q: f64) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HuffmanMode {
     /// Per-image optimal length-limited tables, counted over the
-    /// frame's quantised coefficients (see [`crate::huffman`]).
+    /// frame's quantised coefficients (see `crate::huffman`).
     Optimized,
     /// The fixed JPEG Annex K standard tables.
     Standard,

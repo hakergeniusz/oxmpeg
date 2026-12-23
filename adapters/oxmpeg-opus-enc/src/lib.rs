@@ -10,18 +10,20 @@
 //! wrapper with mapping family 1, i.e. Vorbis channel order (RFC 7845
 //! §5.1.1), reordering the native-order input first. The encoder delay it
 //! declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
-//! CELT-only (restricted low delay), 312 for SILK/hybrid modes.
+//! CELT-only coding (restricted low delay, or 2.5/5 ms frames, which SILK
+//! cannot code), 312 for SILK/hybrid modes.
 //!
 //! Below libopus's rate-dependent stereo threshold the single-stream encoder
 //! codes mono even for stereo input (opus_encoder.c `stream_channels`): the
 //! OpusHead still declares two channels and the decoder duplicates. The
 //! adapter mirrors that decision so low-bitrate stereo matches libopus.
 //!
-//! Options: `application` (voip, audio, lowdelay), `frame_size`, `bitrate`,
-//! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr), `dtx`, `fec`
-//! and `packet_loss`. The rate-control and robustness options apply to the
-//! mono/stereo encoder only; the multistream wrapper exposes just the total
-//! bitrate.
+//! Options: `application` (voip, audio, lowdelay), `frame_size` (samples, or
+//! `auto` for the measured per-channel-size choice), `bitrate`,
+//! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr; default
+//! constrained VBR as in libopus), `dtx`, `fec` and `packet_loss`. The
+//! rate-control and robustness options apply to the mono/stereo encoder only;
+//! the multistream wrapper exposes just the total bitrate.
 
 use std::collections::VecDeque;
 
@@ -50,6 +52,16 @@ pub const MAX_PACKET_SIZE: usize = 1275;
 /// Default frame size: 20 ms at 48 kHz.
 pub const DEFAULT_FRAME_SIZE: usize = 960;
 
+/// Frame size for `frame_size=auto`: 10 ms for mono, 20 ms otherwise.
+///
+/// Measured on the RFC 6716 test vectors (64 kbps mono, 128 kbps stereo,
+/// decoded with libopus): at 10 ms mono gains 0.5-1.4 dB SNR over 20 ms with
+/// the log-spectral distance within +-0.1 dB, while stereo loses ~1 dB SNR at
+/// 10 ms. 10 ms also keeps the SILK modes available, unlike 5 ms.
+fn auto_frame_size(channels: usize, rate: usize) -> usize {
+    if channels == 1 { rate / 100 } else { rate / 50 }
+}
+
 fn to_w_error(e: rusty_opus::Error) -> Error {
     Error::Other(format!("rusty-opus: {e}"))
 }
@@ -66,12 +78,11 @@ fn parse_application(opts: &CodecOptions) -> Result<Application> {
 }
 
 /// CBR/VBR selection: an explicit `cbr` option wins, then `bitrate_mode`,
-/// then `vbr`.
+/// then `vbr`. Without any of them the encoder uses constrained VBR, matching
+/// libopus's defaults (`use_vbr = 1`, `vbr_constraint = 1`).
 ///
-/// rusty-opus's CELT rate control is always constrained VBR (libopus's
-/// `OPUS_SET_VBR_CONSTRAINT` default), so `vbr` and `cvbr` select the same
-/// path; unconstrained VBR is not exposed by the crate. The mono/stereo
-/// default stays CBR, as in M0/M1.
+/// rusty-opus's CELT rate control is always constrained VBR, so `vbr` and
+/// `cvbr` select the same path; unconstrained VBR is not exposed by the crate.
 fn bitrate_mode(opts: &CodecOptions) -> Result<Option<bool>> {
     if let Some(cbr) = opts.get_bool("cbr") {
         return Ok(Some(cbr));
@@ -110,7 +121,14 @@ fn valid_frame_size(rate: usize, frame_size: usize) -> bool {
 
 /// Encoder lookahead in 48 kHz samples, i.e. the RFC 7845 pre-skip: the CELT
 /// overlap is Fs/400 and SILK/hybrid coding adds Fs/250.
-fn pre_skip_for(application: Application) -> u16 {
+///
+/// SILK cannot code frames shorter than 10 ms, so anything shorter is always
+/// CELT-only and carries just the Fs/400 overlap. Declaring the SILK delay
+/// there would trim 192 samples of real audio off the start of the stream.
+fn pre_skip_for(application: Application, frame_size: usize, rate: usize) -> u16 {
+    if frame_size < rate / 100 {
+        return 120;
+    }
     match application {
         Application::RestrictedLowDelay => 120,
         _ => 312,
@@ -375,16 +393,21 @@ impl RustyOpusEncoder {
             )));
         }
         let application = parse_application(&b.options)?;
-        let pre_skip = pre_skip_for(application);
-        let frame_size = b
-            .options
-            .get_i64("frame_size")
-            .map_or(DEFAULT_FRAME_SIZE, |v| v as usize);
+        let frame_size = match b.options.get("frame_size") {
+            Some("auto") => auto_frame_size(channels, sample_rate as usize),
+            Some(value) => value.parse::<usize>().map_err(|_| {
+                Error::Other(format!(
+                    "opus: invalid frame size '{value}' (expected samples or auto)"
+                ))
+            })?,
+            None => DEFAULT_FRAME_SIZE,
+        };
         if !valid_frame_size(sample_rate as usize, frame_size) {
             return Err(Error::Other(format!(
                 "opus: invalid frame size {frame_size} at {sample_rate} Hz"
             )));
         }
+        let pre_skip = pre_skip_for(application, frame_size, sample_rate as usize);
         let bitrate = if b.bit_rate > 0 {
             b.bit_rate
         } else {
@@ -392,7 +415,7 @@ impl RustyOpusEncoder {
         };
         let bitrate = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
 
-        let use_cbr = bitrate_mode(&b.options)?.unwrap_or(true);
+        let use_cbr = bitrate_mode(&b.options)?.unwrap_or(false);
         let complexity = b
             .options
             .get_i64("complexity")
@@ -575,8 +598,11 @@ impl WEncoder for RustyOpusEncoder {
                     let fed = self.samples_in as usize + self.input.len() / self.enc_channels;
                     let target =
                         (fed + self.pre_skip as usize).div_ceil(self.frame_size) * self.frame_size;
+                    // `input` holds encoder-order samples, which is one channel
+                    // per sample after a stereo->mono downmix: pad at
+                    // `enc_channels`, not at the input channel count.
                     self.input
-                        .resize(self.input.len() + (target - fed) * self.channels, 0.0);
+                        .resize(self.input.len() + (target - fed) * self.enc_channels, 0.0);
                     self.encode_ready()?;
                 }
                 Ok(())
@@ -732,6 +758,40 @@ mod tests {
         assert_eq!(u16::from_le_bytes([head[10], head[11]]), 312);
     }
 
+    /// SILK cannot code frames shorter than 10 ms, so 2.5/5 ms frames are CELT-only
+    /// and declare just the 120-sample CELT lookahead even for the applications
+    /// that would otherwise use SILK. 10/20 ms keep the 312 pre-skip.
+    #[test]
+    fn short_frames_declare_celt_pre_skip() {
+        let pre_skip = |opts: &[(&str, &str)]| {
+            let b = opts.iter().fold(builder(), |b, (k, v)| b.option(k, v));
+            let head = RustyOpusEncoder::new(&b).unwrap().extradata().unwrap();
+            u16::from_le_bytes([head[10], head[11]])
+        };
+        for app in ["audio", "voip"] {
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "120")]),
+                120
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "240")]),
+                120
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "480")]),
+                312
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "960")]),
+                312
+            );
+        }
+        assert_eq!(
+            pre_skip(&[("application", "lowdelay"), ("frame_size", "960")]),
+            120
+        );
+    }
+
     /// 64 kbps CBR mono 20 ms packets must stay inside the RFC 6716 limit.
     #[test]
     fn packet_size_is_bounded() {
@@ -786,6 +846,27 @@ mod tests {
     }
 
     #[test]
+    fn non_numeric_frame_size_is_rejected() {
+        let b = builder().option("frame_size", "fast");
+        assert!(RustyOpusEncoder::new(&b).is_err());
+    }
+
+    /// `frame_size=auto` picks 10 ms for mono and keeps 20 ms otherwise; the
+    /// packet duration in the 1/48000 time base exposes the choice.
+    #[test]
+    fn auto_frame_size_follows_channel_count() {
+        let mut enc = RustyOpusEncoder::new(&builder().option("frame_size", "auto")).unwrap();
+        enc.send_frame(Some(&audio_frame(&sine(480), 1))).unwrap();
+        assert_eq!(enc.receive_packet().unwrap().duration, 480);
+
+        let mut b = builder().option("frame_size", "auto");
+        b.channel_layout = ChannelLayout::stereo();
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&audio_frame(&sine(1920), 2))).unwrap();
+        assert_eq!(enc.receive_packet().unwrap().duration, 960);
+    }
+
+    #[test]
     fn more_than_eight_channels_is_rejected() {
         let mut b = builder();
         b.channel_layout = ChannelLayout::unspec(9);
@@ -825,25 +906,51 @@ mod tests {
     }
 
     /// The bitrate-mode options pick CBR or VBR; `vbr` and `cvbr` are the
-    /// same path in rusty-opus (CELT is always constrained VBR).
+    /// same path in rusty-opus (CELT is always constrained VBR). The default
+    /// is VBR, as in libopus.
     #[test]
     fn bitrate_mode_options() {
         let use_cbr = |b: &EncoderBuilder| match RustyOpusEncoder::new(b).unwrap().inner {
             InnerEncoder::Single(enc) => enc.use_cbr,
             InnerEncoder::Multistream(_) => unreachable!(),
         };
-        assert!(use_cbr(&builder()));
+        assert!(!use_cbr(&builder()));
         assert!(use_cbr(&builder().option("cbr", "1")));
         assert!(!use_cbr(&builder().option("cbr", "0")));
         assert!(use_cbr(&builder().option("bitrate_mode", "cbr")));
         assert!(!use_cbr(&builder().option("bitrate_mode", "vbr")));
         assert!(!use_cbr(&builder().option("bitrate_mode", "cvbr")));
         assert!(!use_cbr(&builder().option("vbr", "1")));
+        assert!(use_cbr(&builder().option("vbr", "0")));
         // An explicit `cbr` wins over `bitrate_mode`.
         assert!(use_cbr(
             &builder().option("cbr", "1").option("bitrate_mode", "vbr")
         ));
         assert!(RustyOpusEncoder::new(&builder().option("bitrate_mode", "nope")).is_err());
+    }
+
+    /// The default VBR mode produces variable packet sizes, while an explicit
+    /// `cbr=1` keeps them constant (and unchanged by the default switch).
+    #[test]
+    fn default_vbr_varies_packet_sizes_and_explicit_cbr_does_not() {
+        let sizes = |opts: &[(&str, &str)]| {
+            let b = opts.iter().fold(builder(), |b, (k, v)| b.option(k, v));
+            let mut enc = RustyOpusEncoder::new(&b).unwrap();
+            encode_all(&mut enc, &sine(48_000))
+                .iter()
+                .map(|p| p.size())
+                .collect::<Vec<usize>>()
+        };
+        let vbr = sizes(&[]);
+        let cbr = sizes(&[("cbr", "1")]);
+        assert!(
+            vbr.iter().min() != vbr.iter().max(),
+            "default VBR packet sizes should vary"
+        );
+        assert!(
+            cbr.windows(2).all(|w| w[0] == w[1]),
+            "explicit CBR packet sizes should stay constant"
+        );
     }
 
     /// DTX and FEC are wired to the single-stream encoder fields; the

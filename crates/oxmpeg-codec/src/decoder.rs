@@ -1,7 +1,9 @@
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -27,6 +29,12 @@ pub struct CodecParameters {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
+
+    // Video color description (FFmpeg's AVCodecParameters color_* fields).
+    pub color_range: ColorRange,
+    pub color_space: ColorSpace,
+    pub color_primaries: ColorPrimaries,
+    pub color_trc: ColorTransferCharacteristic,
 
     pub bit_rate: i64,
     pub time_base: Rational,
@@ -55,6 +63,10 @@ impl CodecParameters {
             width: 0,
             height: 0,
             pixel_format: PixelFormat::None,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
             bit_rate: 0,
             time_base: Rational::new(0, 1),
             block_align: 0,

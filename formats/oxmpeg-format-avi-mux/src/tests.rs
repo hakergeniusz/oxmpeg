@@ -141,6 +141,23 @@ fn mux_to_vec(streams: &[Stream], packets: &[Packet]) -> Vec<u8> {
     mux_to_vec_with(streams, packets, true)
 }
 
+/// Mux with muxer options applied before the header is written.
+fn mux_to_vec_options(streams: &[Stream], packets: &[Packet], options: &[(&str, &str)]) -> Vec<u8> {
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    for (key, value) in options {
+        muxer.set_option(key, value).unwrap();
+    }
+    muxer.write_header(&mut io, streams).unwrap();
+    for packet in packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
 fn packet(stream_index: usize, payload: &[u8], key: bool, dts: i64) -> Packet {
     let mut packet = Packet::from_slice(payload);
     packet.stream_index = stream_index;
@@ -386,6 +403,64 @@ fn strh_fields_and_counters() {
 }
 
 #[test]
+fn vprp_video_properties_header() {
+    let mut video = video_stream(
+        CodecId::Rawvideo,
+        u32::from_le_bytes(*b"I420"),
+        16,
+        16,
+        Rational::new(1, 25),
+    );
+    video.sample_aspect_ratio = Rational::new(4, 3);
+    let streams = [video, pcm_stream()];
+    let packets = [packet(0, &[0u8; 384], true, 0)];
+    let bytes = mux_to_vec(&streams, &packets);
+    let (hdrl, _, _) = parse_top(&bytes);
+    let strls = find_all(&hdrl, b"LIST");
+
+    // Video stream: vprp after strf, strn and the odml JUNK placeholder.
+    let video_inner = walk(&bytes, strls[0].payload + 4, strls[0].end());
+    let vprp = find(&video_inner, b"vprp").expect("video vprp");
+    assert_eq!(vprp.size, 68, "9 header words + 8 words per field");
+    let p = vprp.payload;
+    assert_eq!(le_u32(&bytes, p), 0, "video format unknown");
+    assert_eq!(le_u32(&bytes, p + 4), 0, "video standard unknown");
+    assert_eq!(le_u32(&bytes, p + 8), 25, "frame rate");
+    assert_eq!(le_u32(&bytes, p + 12), 16, "frame width");
+    assert_eq!(le_u32(&bytes, p + 16), 16, "frame height");
+    assert_eq!(le_u16(&bytes, p + 20), 3, "aspect denominator");
+    assert_eq!(le_u16(&bytes, p + 22), 4, "aspect numerator");
+    assert_eq!(le_u32(&bytes, p + 24), 16, "active width");
+    assert_eq!(le_u32(&bytes, p + 28), 16, "active height");
+    assert_eq!(le_u32(&bytes, p + 32), 1, "fields per frame");
+    assert_eq!(le_u32(&bytes, p + 36), 16, "compressed height");
+    assert_eq!(le_u32(&bytes, p + 40), 16, "compressed width");
+    assert_eq!(le_u32(&bytes, p + 44), 16, "valid height");
+    assert_eq!(le_u32(&bytes, p + 48), 16, "valid width");
+    for offset in [52, 56, 60, 64] {
+        assert_eq!(le_u32(&bytes, p + offset), 0, "offset at {offset}");
+    }
+
+    // Audio streams never get a vprp.
+    let audio_inner = walk(&bytes, strls[1].payload + 4, strls[1].end());
+    assert!(find(&audio_inner, b"vprp").is_none());
+
+    // Without a sample aspect ratio the chunk is omitted, like FFmpeg.
+    let streams = [video_stream(
+        CodecId::Rawvideo,
+        u32::from_le_bytes(*b"I420"),
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let bytes = mux_to_vec(&streams, &[packet(0, &[0u8; 384], true, 0)]);
+    let (hdrl, _, _) = parse_top(&bytes);
+    let strl = find(&hdrl, b"LIST").unwrap();
+    let inner = walk(&bytes, strl.payload + 4, strl.end());
+    assert!(find(&inner, b"vprp").is_none());
+}
+
+#[test]
 fn idx1_entries_follow_movi_order() {
     let streams = [
         video_stream(
@@ -464,6 +539,113 @@ fn odd_sized_chunks_are_padded() {
     // the pad byte is zero
     assert_eq!(bytes[movi[0].payload + 3], 0);
     assert_eq!(idx1.size, 2 * 16);
+}
+
+// ---------------------------------------------------------------------------
+// movi alignment (movi_alignment option)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn movi_alignment_pads_movi_and_idx1() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    // Odd and even payloads exercise the per-chunk pad byte too.
+    let packets = [
+        packet(0, &[1, 2, 3, 4, 5], true, 0),
+        packet(1, &[0u8; 16], false, 0),
+        packet(0, &[6, 7, 8], true, 1),
+        packet(1, &[0u8; 8], false, 16),
+    ];
+
+    for alignment in [512usize, 2048, 4096] {
+        let value = alignment.to_string();
+        let bytes = mux_to_vec_options(&streams, &packets, &[("movi_alignment", value.as_str())]);
+        assert_eq!(le_u32(&bytes, 4) as usize, bytes.len() - 8, "RIFF size");
+        let top = walk(&bytes, 12, bytes.len());
+        let movi_list = top
+            .iter()
+            .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"movi")
+            .unwrap();
+        assert_eq!(
+            movi_list.start % alignment,
+            0,
+            "movi LIST at {} is not {alignment}-aligned",
+            movi_list.start
+        );
+        let idx1 = find(&top, b"idx1").unwrap();
+        assert_eq!(
+            idx1.start % alignment,
+            0,
+            "idx1 at {} is not {alignment}-aligned",
+            idx1.start
+        );
+
+        // A JUNK filler directly precedes movi and another one precedes idx1.
+        let header_junk = find_all(&top, b"JUNK")
+            .into_iter()
+            .find(|c| c.payload + c.size as usize == movi_list.start)
+            .expect("alignment JUNK directly before movi");
+        assert!(header_junk.size > 0);
+        let trailer_junk = top
+            .iter()
+            .find(|c| c.end() == idx1.start)
+            .expect("a chunk directly before idx1");
+        assert_eq!(trailer_junk.tag, *b"JUNK", "idx1 is preceded by JUNK");
+
+        // Alignment does not disturb the payload chunks or the index.
+        let movi = walk(&bytes, movi_list.payload + 4, movi_list.end());
+        assert_eq!(movi.len(), packets.len());
+        assert_eq!(idx1.size, packets.len() as u32 * 16);
+    }
+}
+
+#[test]
+fn movi_alignment_defaults_to_ffmpeg_behavior() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let packets = [packet(0, &[1, 2, 3], true, 0), packet(0, &[4, 5], true, 1)];
+
+    let plain = mux_to_vec(&streams, &packets);
+    let explicit = mux_to_vec_options(&streams, &packets, &[("movi_alignment", "0")]);
+    assert_eq!(plain, explicit, "the default is no alignment");
+
+    // Only FFmpeg's 1016-byte "padding for easier tag editing" JUNK is
+    // written; no alignment filler.
+    let top = walk(&plain, 12, plain.len());
+    let junks = find_all(&top, b"JUNK");
+    assert_eq!(junks.len(), 1);
+    assert_eq!(junks[0].size, 1016);
+}
+
+#[test]
+fn movi_alignment_option_is_validated() {
+    let mut muxer = AviMuxer::new();
+    assert_eq!(muxer.movi_alignment, 0);
+    muxer.set_option("movi_alignment", "2048").unwrap();
+    assert_eq!(muxer.movi_alignment, 2048);
+    // JUNK chunks are even-sized, so odd boundaries are rejected.
+    assert_eq!(
+        muxer.set_option("movi_alignment", "3").err(),
+        Some(Error::InvalidArgument)
+    );
+    assert_eq!(
+        muxer.set_option("movi_alignment", "x").err(),
+        Some(Error::InvalidArgument)
+    );
+    assert_eq!(muxer.movi_alignment, 2048, "a rejected value is not stored");
 }
 
 #[test]
@@ -663,6 +845,33 @@ fn metadata_written_as_info_list() {
 }
 
 #[test]
+fn no_metadata_output_unchanged() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let plain = mux_to_vec(&streams, &[]);
+
+    // Metadata that maps to no RIFF INFO tag must leave the file untouched:
+    // ff_riff_write_info() only emits a LIST when a valid tag is present.
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    muxer.set_metadata("not-a-riff-tag", "ignored").unwrap();
+    muxer.write_header(&mut io, &streams).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let tagged = shared.lock().unwrap().clone();
+
+    assert_eq!(plain, tagged, "unknown metadata must not change the output");
+    assert!(!plain.windows(4).any(|w| w == b"INFO".as_slice()));
+    assert!(!plain.windows(4).any(|w| w == b"strn".as_slice()));
+}
+
+#[test]
 fn stream_title_written_as_strn() {
     let mut stream = video_stream(CodecId::Mpeg4, 0, 16, 16, Rational::new(1, 25));
     stream.metadata.set("title", "Camera");
@@ -796,4 +1005,302 @@ fn stream2fourcc_names() {
     assert_eq!(stream2fourcc(10, MediaType::Audio), *b"10wb");
     assert_eq!(stream2fourcc(2, MediaType::Subtitle), *b"02sb");
     assert_eq!(stream2fourcc(3, MediaType::Data), *b"03wb");
+}
+
+// ---------------------------------------------------------------------------
+// OpenDML (multi-RIFF) output
+// ---------------------------------------------------------------------------
+
+fn le_u64(bytes: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap())
+}
+
+/// Mux with a lowered RIFF size limit so the OpenDML path is reachable
+/// without writing a real 1 GiB file. `reserve_index_space` is applied through
+/// the public option when non-zero.
+fn mux_to_vec_opendml(
+    streams: &[Stream],
+    packets: &[Packet],
+    max_riff_size: u64,
+    reserve_index_space: Option<u32>,
+) -> Vec<u8> {
+    mux_to_vec_opendml_options(streams, packets, max_riff_size, reserve_index_space, &[])
+}
+
+fn mux_to_vec_opendml_options(
+    streams: &[Stream],
+    packets: &[Packet],
+    max_riff_size: u64,
+    reserve_index_space: Option<u32>,
+    options: &[(&str, &str)],
+) -> Vec<u8> {
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    muxer.max_riff_size = max_riff_size;
+    if let Some(reserve) = reserve_index_space {
+        muxer
+            .set_option("reserve_index_space", &reserve.to_string())
+            .unwrap();
+    }
+    for (key, value) in options {
+        muxer.set_option(key, value).unwrap();
+    }
+    muxer.write_header(&mut io, streams).unwrap();
+    for packet in packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
+/// A top-level RIFF chunk.
+#[derive(Debug, Clone, Copy)]
+struct Riff {
+    /// 'AVI ' or 'AVIX'.
+    tag: [u8; 4],
+    /// Offset of the form type fourcc (after `RIFF` + size).
+    payload: usize,
+    end: usize,
+}
+
+fn riffs(bytes: &[u8]) -> Vec<Riff> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos + 12 <= bytes.len() {
+        assert_eq!(&bytes[pos..pos + 4], b"RIFF");
+        let size = le_u32(bytes, pos + 4) as usize;
+        out.push(Riff {
+            tag: [
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+            ],
+            payload: pos + 8,
+            end: pos + 8 + size + (size & 1),
+        });
+        pos += 8 + size + (size & 1);
+    }
+    out
+}
+
+/// Walk every chunk nested in a top-level RIFF, returning the chunks of each
+/// `LIST` as flattened `Chunk`s (the list itself included).
+fn all_chunks(bytes: &[u8], riff: &Riff) -> Vec<Chunk> {
+    let mut out = Vec::new();
+    let mut queue = walk(bytes, riff.payload + 4, riff.end);
+    while let Some(chunk) = queue.pop() {
+        if chunk.tag == *b"LIST" {
+            queue.extend(walk(bytes, chunk.payload + 4, chunk.end()));
+        }
+        out.push(chunk);
+    }
+    out
+}
+
+fn movi_list(bytes: &[u8], riff: &Riff) -> Chunk {
+    walk(bytes, riff.payload + 4, riff.end)
+        .into_iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"movi")
+        .unwrap()
+}
+
+#[test]
+fn opendml_multi_riff_structure() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    let mut packets = Vec::new();
+    for i in 0..12 {
+        packets.push(packet(0, &[i as u8; 30], true, i));
+        packets.push(packet(1, &[0u8; 20], false, i));
+    }
+    // Every RIFF holds a couple of packets.
+    let bytes = mux_to_vec_opendml(&streams, &packets, 100, None);
+    let riffs = riffs(&bytes);
+    assert!(
+        riffs.len() > 2,
+        "expected several RIFFs, got {}",
+        riffs.len()
+    );
+    assert_eq!(riffs[0].tag, *b"AVI ");
+    for riff in &riffs[1..] {
+        assert_eq!(riff.tag, *b"AVIX");
+    }
+
+    // The first RIFF still ends with idx1; the AVIX ones have none.
+    let first_top = walk(&bytes, riffs[0].payload + 4, riffs[0].end);
+    assert!(find(&first_top, b"idx1").is_some());
+    for riff in &riffs[1..] {
+        let top = walk(&bytes, riff.payload + 4, riff.end);
+        assert!(find(&top, b"idx1").is_none());
+    }
+
+    // hdrl dmlh was turned into a LIST and carries the total frame count.
+    let hdrl = walk(&bytes, riffs[0].payload + 4, riffs[0].end)
+        .into_iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"hdrl")
+        .unwrap();
+    let hdrl_chunks = walk(&bytes, hdrl.payload + 4, hdrl.end());
+    let odml = hdrl_chunks
+        .iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"odml")
+        .expect("odml placeholder turned into LIST");
+    assert_eq!(&bytes[odml.payload + 4..odml.payload + 8], b"dmlh");
+    assert_eq!(le_u32(&bytes, odml.payload + 8), 248);
+    assert_eq!(le_u32(&bytes, odml.payload + 12), 12, "dmlh total frames");
+
+    // The per-stream master index (JUNK -> indx) has one entry per RIFF and
+    // each points at the matching ix## leaf chunk.
+    let chunk_map: Vec<(usize, [u8; 4], u32)> = riffs
+        .iter()
+        .flat_map(|riff| {
+            let movi = movi_list(&bytes, riff);
+            walk(&bytes, movi.payload + 4, movi.end())
+                .into_iter()
+                .map(|c| (c.start, c.tag, c.size))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    for stream_index in 0..streams.len() {
+        let fourcc =
+            super::riff::stream2fourcc(stream_index, streams[stream_index].codec_params.media_type);
+        let indx = all_chunks(&bytes, &riffs[0])
+            .into_iter()
+            .find(|c| c.tag == *b"indx" && bytes[c.payload + 8..c.payload + 12] == fourcc)
+            .expect("master index patched from JUNK to indx");
+        assert_eq!(le_u16(&bytes, indx.payload), 4, "wLongsPerEntry");
+        assert_eq!(bytes[indx.payload + 2], 0, "frame index");
+        assert_eq!(bytes[indx.payload + 3], 0, "index of indexes");
+        assert_eq!(
+            le_u32(&bytes, indx.payload + 4) as usize,
+            riffs.len(),
+            "one master entry per RIFF"
+        );
+        for (j, _riff) in riffs.iter().enumerate() {
+            let entry = indx.payload + 24 + j * 16;
+            let offset = le_u64(&bytes, entry) as usize;
+            let size = le_u32(&bytes, entry + 8);
+            let duration = le_u32(&bytes, entry + 12);
+            let ix_tag = [b'i', b'x', b'0', b'0'.wrapping_add(stream_index as u8)];
+            assert_eq!(&bytes[offset..offset + 4], &ix_tag, "master -> ix chunk");
+            assert_eq!(size as usize, 8 + le_u32(&bytes, offset + 4) as usize);
+            let ix = walk(&bytes, offset, offset + size as usize)[0];
+            // Leaf entries address real chunks inside the leaf RIFF.
+            let base = le_u64(&bytes, ix.payload + 12) as usize;
+            assert_eq!(base, movi_list(&bytes, &riffs[j]).payload);
+            let count = le_u32(&bytes, ix.payload + 4);
+            assert_eq!(
+                duration,
+                if streams[stream_index].codec_params.media_type == MediaType::Audio {
+                    // 20 bytes per RIFF / block_align 4.
+                    count * 5
+                } else {
+                    count
+                },
+                "dwDuration"
+            );
+            for k in 0..count as usize {
+                let e = ix.payload + 24 + k * 8;
+                let pos = base + le_u32(&bytes, e) as usize - 8;
+                let len = le_u32(&bytes, e + 4) & 0x7fff_ffff;
+                let (_, tag, size) = chunk_map
+                    .iter()
+                    .find(|(start, _, _)| *start == pos)
+                    .unwrap_or_else(|| {
+                        panic!("ix entry {k} of stream {stream_index} points nowhere")
+                    });
+                assert_eq!(*tag, fourcc);
+                assert_eq!(*size, len);
+            }
+        }
+    }
+}
+
+#[test]
+fn opendml_movi_alignment_applies_to_first_riff() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    let mut packets = Vec::new();
+    for i in 0..12 {
+        packets.push(packet(0, &[i as u8; 30], true, i));
+        packets.push(packet(1, &[0u8; 20], false, i));
+    }
+    let bytes =
+        mux_to_vec_opendml_options(&streams, &packets, 100, None, &[("movi_alignment", "2048")]);
+    let riffs = riffs(&bytes);
+    assert!(riffs.len() > 2);
+
+    // The movi list and the idx1 of the first RIFF are sector aligned.
+    let movi = movi_list(&bytes, &riffs[0]);
+    assert_eq!(movi.start % 2048, 0, "first movi LIST");
+    let first_top = walk(&bytes, riffs[0].payload + 4, riffs[0].end);
+    let idx1 = find(&first_top, b"idx1").expect("first RIFF keeps idx1");
+    assert_eq!(idx1.start % 2048, 0, "first idx1");
+    assert!(movi.end() <= idx1.start, "padding sits outside movi");
+
+    // The alignment filler does not leak into the AVIX RIFFs.
+    for riff in &riffs[1..] {
+        assert_eq!(riff.tag, *b"AVIX");
+        let m = movi_list(&bytes, riff);
+        assert_eq!(&bytes[m.payload..m.payload + 4], b"movi");
+    }
+}
+
+#[test]
+fn opendml_master_index_grows() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let packets: Vec<Packet> = (0..40)
+        .map(|i| packet(0, &[i as u8; 20], true, i))
+        .collect();
+    // reserve_index_space = prefix (32) + 16 * 16 entries: the master index
+    // overflows after 16 RIFFs and a second one is appended.
+    let bytes = mux_to_vec_opendml(&streams, &packets, 60, Some(32 + 16 * 16));
+    let riffs = riffs(&bytes);
+    assert!(riffs.len() > 16, "need > 16 RIFFs, got {}", riffs.len());
+
+    let indexes: Vec<Chunk> = (0..riffs.len())
+        .flat_map(|r| all_chunks(&bytes, &riffs[r]))
+        .filter(|c| c.tag == *b"indx")
+        .collect();
+    assert_eq!(indexes.len(), 2, "master index chain");
+
+    let first = indexes[0];
+    assert_eq!(le_u32(&bytes, first.payload + 4), 16, "first master full");
+    // The last entry of the first master points at the second master.
+    let last = first.payload + 24 + 15 * 16;
+    assert_eq!(le_u64(&bytes, last) as usize, indexes[1].start);
+    assert_eq!(
+        le_u32(&bytes, last + 8) as usize,
+        8 + indexes[1].size as usize
+    );
+    // The second master covers the remaining RIFFs.
+    assert_eq!(
+        le_u32(&bytes, indexes[1].payload + 4) as usize,
+        riffs.len() - 15
+    );
 }

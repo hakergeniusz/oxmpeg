@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-format-tiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "TIFF still-image demuxer for oxmpeg"
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-codec-tiff = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

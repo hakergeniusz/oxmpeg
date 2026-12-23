@@ -1,24 +1,28 @@
 //! HEVC/H.265 encoder with IDR intra, P and B inter pictures.
 //!
-//! The first picture is a single-slice IDR_W_RADL intra picture; later
-//! anchors are single-slice P pictures and, with the `bframes` option, the
-//! pictures between two anchors are B pictures (IBBP with a B pyramid). The
+//! The first picture is an IDR_W_RADL intra picture; later
+//! anchors are P pictures and, with the `bframes` option, the
+//! pictures between two anchors are B pictures (IBBP with a B pyramid). With
+//! the `slices` option a picture is split into independent slice segments
+//! along CTB rows, each its own NAL unit with its own CABAC engine and
+//! context initialisation. The
 //! short-term RPS of every inter slice carries exactly the pictures its
 //! L0/L1 lists need; B slices activate two entries per list, enable temporal
 //! MVP and rely on the SPS reorder fields for display-order output.
-//! Pictures are made of 16x16 CTBs, each one unsplit 16x16 coding unit:
+//! Pictures are made of CTBs (32x32 by default, 16 or 64 selectable), each
+//! coded by a recursive coding quadtree with an RD choice at every depth:
 //!
-//! - intra CUs are 2Nx2N, with a residual quadtree that splits the 16x16
-//!   luma transform block into 8x8 TUs (and the 8x8 chroma block into 4x4
-//!   chroma TUs) when rate-distortion says so, down to 4x4 TUs with
+//! - a CU is coded as 2Nx2N intra, with a residual quadtree that splits the
+//!   CU's luma transform block into smaller TUs (and the chroma block along
+//!   with it) when rate-distortion says so, down to 4x4 TUs with
 //!   `tu_depth = 2` (the 4x4 chroma is then carried to the last child);
 //!   `max_transform_hierarchy_depth_intra` signals the depth;
-//! - inter CUs are 16x16 (`part_mode = PART_2Nx2N`), either merge/skip
+//! - inter CUs are 2Nx2N (`part_mode = PART_2Nx2N`), either merge/skip
 //!   (candidate list derived exactly like the decoder's, temporal candidate
 //!   included) or AMVP (MVP per list from the AMVP candidate list, signalled
 //!   MVD), with L0, L1 or averaged bi-prediction through the decoder's DSP
 //!   kernels;
-//! - each inter CTB picks intra or inter, and the merge/AMVP and prediction
+//! - each inter CU picks intra or inter, and the merge/AMVP and prediction
 //!   direction, by rate-distortion cost.
 //!
 //! Residuals are forward-transformed, quantised and coded with the CABAC
@@ -62,7 +66,7 @@ use crate::intra::{self, Picture};
 use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
-use crate::params::{CTB_SIZE, EncoderParams};
+use crate::params::{EncoderParams, SubpelSearch};
 use crate::rate_control::{
     PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
     resolve_i_qp_offset, resolve_vbv,
@@ -70,19 +74,22 @@ use crate::rate_control::{
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
-/// Chroma samples per CTB side for 4:2:0.
-const CHROMA_CTB: usize = CTB_SIZE as usize / 2;
 /// Quantiser used when the caller sets no `qp` option.
 const DEFAULT_QP: i32 = 26;
-/// `log2` of the CTB size, the only CU depth the encoder emits.
-const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
-/// Maximum number of past references a B picture signals per list. Two past
-/// entries plus the future anchor make ref_idx > 0 select a distinct picture.
-const MAX_B_NEG: usize = 2;
-/// Maximum number of references kept per list for the explicit-prediction RD.
-const MAX_EXPLICIT_REFS: usize = 2;
+/// Largest coding unit the intra prediction and DSP kernels support (32x32),
+/// so a 64x64 CTB always splits at least once.
+const MAX_CU_LOG2: u32 = 5;
+/// Default number of past references searched per list: the behaviour the
+/// encoder had before the `refs` option existed.
+const DEFAULT_MAX_REFS: u32 = 2;
+/// Upper bound of the `refs` option: the DPB declaration and ref_idx syntax
+/// stay small, and three past pictures plus a future anchor fit MAX_REFS.
+const MAX_REFS_OPTION: u32 = 3;
+/// Half-range of the per-picture deblocking offset search, in div2 units:
+/// the full slice header syntax range (H.265 7.3.6.1, -6..=6).
+const DEBLOCK_SEARCH_RANGE: i32 = 6;
 
 /// Intra part-mode policy (`intra_part` option): RD choice (default), or a
 /// forced mode for tests and A/B comparisons.
@@ -91,6 +98,18 @@ enum IntraPart {
     Auto,
     Force2Nx2N,
     ForceNxN,
+}
+
+/// Intra mode decision policy (`intra_rd` option).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntraRd {
+    /// Shortlist the 35 luma modes by SAD, then refine the best few by
+    /// squared error. The historical decision.
+    SadRefine,
+    /// Full rate-distortion decision: every mode is transform-coded and
+    /// scored by SSE plus `lambda^2` times its estimated bits, including the
+    /// MPM-aware mode signalling.
+    Full,
 }
 
 /// Tightly packed 8-bit 4:2:0 planes of one picture.
@@ -190,6 +209,9 @@ fn pack_plane(
 struct CodedBlock {
     levels: Vec<i32>,
     info: Option<ResidualInfo>,
+    /// The block codes `transform_skip_flag = 1` (only possible when the PPS
+    /// enables transform skip and the block is small enough).
+    transform_skip: bool,
     /// Reconstructed samples (prediction plus inverse-transformed residual).
     recon: Vec<u16>,
 }
@@ -260,6 +282,86 @@ impl TuPlan {
     }
 }
 
+/// Rate-only CABAC shadow for RD cost estimates.
+///
+/// It starts from a coder's context models and arithmetic interval at a
+/// decision point and prices candidate syntax by running the real encoder
+/// functions into a scratch bit writer: every bin's cost comes from the
+/// actual context state through the arithmetic interval subdivision, not
+/// from a constant bits-per-symbol guess. The coder itself is never touched.
+struct RateProbe {
+    cabac: CabacEncoder,
+    ctx: [u8; HEVC_CONTEXTS],
+    bw: BitWriter,
+    /// `pending_cost()` of the engine the probe was created from, so
+    /// [`Self::bits`] reports only what the probe spent.
+    start_pending: f64,
+    /// PPS `transform_skip_enabled_flag`.
+    transform_skip_enabled: bool,
+    /// PPS `log2_max_transform_skip_block_size`.
+    log2_max_transform_skip_block_size: u32,
+}
+
+impl RateProbe {
+    /// `transform_skip_max` is the PPS limit from
+    /// [`Encoder::transform_skip_max_log2`], `None` when the PPS disables
+    /// transform skip.
+    fn new(
+        cabac: &CabacEncoder,
+        ctx: [u8; HEVC_CONTEXTS],
+        transform_skip_max: Option<u32>,
+    ) -> Self {
+        let (transform_skip_enabled, log2_max_transform_skip_block_size) = match transform_skip_max
+        {
+            Some(max) => (true, max),
+            None => (false, 0),
+        };
+        Self {
+            cabac: cabac.clone(),
+            ctx,
+            bw: BitWriter::default(),
+            start_pending: cabac.pending_cost(),
+            transform_skip_enabled,
+            log2_max_transform_skip_block_size,
+        }
+    }
+
+    fn bin(&mut self, idx: usize, bin: bool) {
+        self.cabac.encode_bin(&mut self.bw, &mut self.ctx[idx], bin);
+    }
+
+    /// CABAC cost of one block's residual syntax at the probe's current
+    /// context state. The context models adapt exactly as in the real write.
+    fn residual(&mut self, block: &CodedBlock, c_idx: usize, log2: u32, scan: ScanType) -> f64 {
+        let Some(info) = block.info else {
+            return 0.0;
+        };
+        let bw_before = self.bw.bits_written();
+        let pending_before = self.cabac.pending_cost();
+        coeff::encode_residual(
+            &mut self.bw,
+            &mut self.cabac,
+            &mut self.ctx,
+            &block.levels,
+            &ResidualParams {
+                c_idx,
+                log2_trafo_size: log2,
+                scan_idx: scan,
+                transform_skip_enabled: self.transform_skip_enabled,
+                log2_max_transform_skip_block_size: self.log2_max_transform_skip_block_size,
+                transform_skip: block.transform_skip,
+            },
+            &info,
+        );
+        (self.bw.bits_written() - bw_before) as f64 + (self.cabac.pending_cost() - pending_before)
+    }
+
+    /// Fractional bits the probe has spent since it was created.
+    fn bits(&self) -> f64 {
+        self.bw.bits_written() as f64 + (self.cabac.pending_cost() - self.start_pending)
+    }
+}
+
 /// The chosen explicit AMVP coding of one CTB: direction, motion field,
 /// prediction and the per-list MVD/MVP flag the syntax codes.
 struct ExplicitChoice {
@@ -283,6 +385,73 @@ struct RefEntry {
     anchor: bool,
 }
 
+/// Slice segment header fields shared by every segment of one picture
+/// (H.265 7.3.6.1).
+///
+/// The encoder emits independent slice segments only (the PPS keeps
+/// `dependent_slice_segments_enabled_flag` 0), so every segment repeats the
+/// full picture-level header: `slice_type`, the POC/RPS of a non-IDR picture,
+/// the SAO flags, the reference-list overrides, the weight table, merge
+/// candidates and the QP delta. Only the first flag and the segment address
+/// differ between segments, so the shared part is built once and replayed.
+#[derive(Clone)]
+struct SliceHeaderPlan {
+    /// IRAP NAL unit: `no_output_of_prior_pics_flag` follows the first flag.
+    irap: bool,
+    pps_id: u32,
+    /// `slice_segment_address` width: `ceil(log2(PicSizeInCtbsY))`.
+    addr_bits: u32,
+    /// Everything from `slice_type` through `slice_qp_delta`.
+    tail: BitWriter,
+}
+
+impl SliceHeaderPlan {
+    /// Write one slice segment header up to (and including)
+    /// `byte_alignment()`.
+    fn write(&self, bw: &mut BitWriter, slice_start_rs: u32) {
+        let first = slice_start_rs == 0;
+        bw.put_bit(first); // first_slice_segment_in_pic_flag
+        if self.irap {
+            bw.put_bit(false); // no_output_of_prior_pics_flag
+        }
+        bw.put_ue(self.pps_id); // slice_pic_parameter_set_id
+        if !first {
+            // slice_segment_address, in CTB raster scan order.
+            bw.put_bits(slice_start_rs, self.addr_bits);
+        }
+        bw.append(&self.tail);
+        bw.byte_alignment();
+    }
+}
+
+/// Width of `slice_segment_address`: `ceil(log2(PicSizeInCtbsY))` bits, the
+/// same length the decoder reads (FFmpeg's `av_ceil_log2(ctb_width*ctb_height)`).
+fn slice_addr_bits(ctb_count: u32) -> u32 {
+    32 - (ctb_count.max(1) - 1).leading_zeros()
+}
+
+/// Total payload bytes of a picture's slice segments.
+fn rbsp_bytes(data: &[Vec<u8>]) -> usize {
+    data.iter().map(Vec::len).sum()
+}
+
+/// Prepend each slice segment's header (7.3.6.1) to its CABAC slice data
+/// (7.3.8.1), producing one RBSP per segment.
+fn assemble_slices(plan: &SliceHeaderPlan, starts: &[u32], data: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    debug_assert_eq!(starts.len(), data.len());
+    starts
+        .iter()
+        .zip(data)
+        .map(|(&start, data)| {
+            let mut bw = BitWriter::with_capacity(16 + data.len());
+            plan.write(&mut bw, start);
+            let mut rbsp = bw.into_bytes();
+            rbsp.extend_from_slice(&data);
+            rbsp
+        })
+        .collect()
+}
+
 /// Setup for one picture's slice data writer.
 struct SliceSetup<'a> {
     params: &'a EncoderParams,
@@ -301,10 +470,15 @@ struct SliceSetup<'a> {
     pps: &'a Pps,
     sh: SliceHeader,
     rpl: [RefPicList; 2],
+    /// First CTB (raster scan address) of each slice segment, ascending.
+    /// `[0]` is always 0; one segment covers the CTB rows between two entries.
+    slice_starts: Vec<u32>,
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// Gather weighted-prediction statistics (analysis pass only).
     collect_weights: bool,
 }
@@ -354,10 +528,22 @@ struct SliceCoder<'a> {
     /// Boundary-strength calls the decoder will make while parsing this
     /// picture, in coding order: `(x, y, log2_trafo_size)`.
     tu_events: Vec<(usize, usize, u32)>,
+    /// First CTB (raster scan address) of each slice segment, ascending.
+    slice_starts: Vec<u32>,
+    /// Raster address of the current slice segment's first CTB
+    /// (`SliceAddrRs`): neighbour availability is relative to it.
+    slice_start_rs: usize,
+    /// Index of the current slice segment in `slice_starts`.
+    slice_idx: usize,
+    /// Per-CTB `SliceAddrRs` of the picture (the decoder's
+    /// `tab_slice_address`), read by the deblocking boundary strengths.
+    slice_addr_tab: Vec<i32>,
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// Gather weighted-prediction statistics (analysis pass only).
     collect_weights: bool,
     /// Running least-squares sums per list and reference.
@@ -365,22 +551,25 @@ struct SliceCoder<'a> {
 }
 
 impl<'a> SliceCoder<'a> {
+    /// `log2` of the CTB size signalled in this session's SPS.
+    fn ctb_log2(&self) -> u32 {
+        self.sps.log2_ctb_size
+    }
+
+    /// CTB side in luma samples.
+    fn ctb_size(&self) -> usize {
+        1usize << self.sps.log2_ctb_size
+    }
+
     fn new(setup: SliceSetup<'a>, ctb_count: u32) -> Self {
         let qp = setup.qp;
-        // initType = 2 - slice_type (9.3.2.2: I -> 0, P -> 1, B -> 2);
-        // cabac_init_flag is 0.
-        let init_type = 2 - setup.slice_type as usize;
-        let mut ctx = [0u8; HEVC_CONTEXTS];
-        for (i, &init) in INIT_VALUES[init_type].iter().enumerate() {
-            ctx[i] = init_context(init, qp);
-        }
         let min_pu_width = setup.params.width as usize >> setup.sps.log2_min_pu_size;
         let min_pu_height = setup.params.height as usize >> setup.sps.log2_min_pu_size;
         let min_cb_width = setup.params.width as usize >> setup.sps.log2_min_cb_size;
         let min_cb_height = setup.params.height as usize >> setup.sps.log2_min_cb_size;
         let min_tb_width = setup.sps.min_tb_width as usize;
         let min_tb_height = setup.sps.min_tb_height as usize;
-        Self {
+        let mut coder = Self {
             params: setup.params,
             planes: setup.planes,
             qp,
@@ -388,7 +577,7 @@ impl<'a> SliceCoder<'a> {
             pcm_fallback: setup.pcm_fallback,
             bw: BitWriter::with_capacity(16 + ctb_count as usize * 128),
             cabac: CabacEncoder::new(),
-            ctx,
+            ctx: [0u8; HEVC_CONTEXTS],
             pic: Picture::new(setup.params.width as usize, setup.params.height as usize),
             ipm: vec![1u8; min_pu_width * min_pu_height],
             min_pu_width,
@@ -408,10 +597,28 @@ impl<'a> SliceCoder<'a> {
             ct_depth: vec![0u8; min_cb_width * min_cb_height],
             max_tu_depth: setup.params.tu_depth,
             tu_events: Vec::new(),
+            slice_starts: setup.slice_starts,
+            slice_start_rs: 0,
+            slice_idx: 0,
+            slice_addr_tab: vec![-1; ctb_count as usize],
             sao: setup.sao,
             intra_part: setup.intra_part,
+            intra_rd: setup.intra_rd,
             collect_weights: setup.collect_weights,
             weight_stats: WeightStats::default(),
+        };
+        coder.init_ctx();
+        coder
+    }
+
+    /// Initialise the CABAC context models for an independent slice segment
+    /// (H.265 9.3.2.2): `initType = 2 - slice_type` (I -> 0, P -> 1, B -> 2)
+    /// and `cabac_init_flag` 0. Every independent segment restarts from these
+    /// initial states, exactly like the decoder's `ff_hevc_cabac_init`.
+    fn init_ctx(&mut self) {
+        let init_type = 2 - self.slice_type as usize;
+        for (i, &init) in INIT_VALUES[init_type].iter().enumerate() {
+            self.ctx[i] = init_context(init, self.qp);
         }
     }
 
@@ -539,27 +746,60 @@ impl<'a> SliceCoder<'a> {
             .unwrap_or(0)
     }
 
-    /// Code the whole picture's slice data and return the RBSP bytes.
-    fn encode_picture(&mut self) -> Vec<u8> {
+    /// Start a slice segment at raster CTB `rs`: open a fresh bit writer,
+    /// restart the arithmetic coder and re-initialise the context models
+    /// (independent segment).
+    fn begin_slice(&mut self, rs: usize) {
+        self.slice_start_rs = rs;
+        self.bw = BitWriter::with_capacity(64 + self.params.ctb_width as usize * 128);
+        self.cabac = CabacEncoder::new();
+        self.init_ctx();
+    }
+
+    /// Code the picture's slice data and return the CABAC bytes of each slice
+    /// segment (the caller prepends each segment header and wraps it in a NAL
+    /// unit).
+    ///
+    /// One independent slice segment starts at every entry of `slice_starts`.
+    /// A segment ends with `end_of_slice_segment_flag = 1` (the terminate-1
+    /// flush), the CABAC engine is byte-aligned and closed, and the next
+    /// segment begins with its own arithmetic coder and initial context
+    /// states.
+    fn encode_picture(&mut self) -> Vec<Vec<u8>> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
-        let mut ctb = 0u32;
-        for ctb_y in 0..self.params.ctb_height {
-            for ctb_x in 0..self.params.ctb_width {
-                let x0 = ctb_x as usize * CTB_SIZE as usize;
-                let y0 = ctb_y as usize * CTB_SIZE as usize;
-                self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
-                self.encode_ctb(x0, y0);
-                ctb += 1;
-                self.encode_terminate(ctb == ctb_count);
+        let ctb_size = self.ctb_size();
+        let mut ends: Vec<u32> = self.slice_starts[1..].to_vec();
+        ends.push(ctb_count);
+        let mut out = Vec::with_capacity(self.slice_starts.len());
+        self.slice_idx = 0;
+        self.begin_slice(0);
+        for ctb in 0..ctb_count {
+            let ctb_x = ctb % self.params.ctb_width;
+            let ctb_y = ctb / self.params.ctb_width;
+            let x0 = ctb_x as usize * ctb_size;
+            let y0 = ctb_y as usize * ctb_size;
+            self.slice_addr_tab[ctb as usize] = self.slice_start_rs as i32;
+            let flags = self.ctb_flags(ctb_x as i32, ctb_y as i32);
+            self.write_sao_params(ctb as usize, flags.ctb_left_flag, flags.ctb_up_flag);
+            self.encode_ctb(x0, y0);
+            let slice_end = ctb + 1 == ends[self.slice_idx];
+            self.encode_terminate(slice_end);
+            if slice_end {
+                // rbsp_slice_segment_trailing_bits(): the terminate-1 flush
+                // already wrote the stop bit; only alignment zeros remain.
+                self.bw.byte_align_zero();
+                out.push(std::mem::take(&mut self.bw).into_bytes());
+                self.slice_idx += 1;
+                if self.slice_idx < self.slice_starts.len() {
+                    let next = self.slice_starts[self.slice_idx] as usize;
+                    self.begin_slice(next);
+                }
             }
         }
         if !self.sh.disable_deblocking_filter_flag || self.sao.is_some() {
             self.apply_filters();
         }
-        // rbsp_slice_segment_trailing_bits(): the terminate-1 flush already
-        // wrote the stop bit; only alignment zeros remain.
-        self.bw.byte_align_zero();
-        std::mem::take(&mut self.bw).into_bytes()
+        out
     }
 
     /// Run the decoder's in-loop filters over this picture's reconstruction:
@@ -607,7 +847,7 @@ impl<'a> SliceCoder<'a> {
         dpic.cbf_luma.copy_from_slice(&self.cbf_luma);
         dpic.is_pcm.copy_from_slice(&self.is_pcm);
         dpic.tab_mvf = self.mvf.clone();
-        dpic.tab_slice_address.fill(0);
+        dpic.tab_slice_address.copy_from_slice(&self.slice_addr_tab);
         dpic.tab_rpl.fill(self.rpl);
         dpic.deblock_beta.fill(self.sh.beta_offset);
         dpic.deblock_tc.fill(self.sh.tc_offset);
@@ -636,6 +876,13 @@ impl<'a> SliceCoder<'a> {
                     Some(pps),
                 );
             }
+            if self.params.deblock_search {
+                let (beta, tc) = self.pick_deblock_offsets(&mut dpic);
+                self.sh.beta_offset = beta;
+                self.sh.tc_offset = tc;
+                dpic.deblock_beta.fill(beta);
+                dpic.deblock_tc.fill(tc);
+            }
         }
         filter_picture(&mut dpic, sps, pps, &self.rpl)
             .expect("valid deblock parameters for this picture");
@@ -650,6 +897,74 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// The deblocking offsets chosen for this picture (already doubled, the
+    /// units the slice header signals in div2).
+    fn deblock_offsets(&self) -> (i32, i32) {
+        (self.sh.beta_offset, self.sh.tc_offset)
+    }
+
+    /// Pick the deblocking offset pair of this picture: run the real filter
+    /// with every candidate pair over the coded reconstruction and keep the
+    /// SSD-minimal one.
+    ///
+    /// Boundary strengths come from the coded picture, so intra, residual and
+    /// motion edges all weigh in. The pair is signalled in this picture's
+    /// slice header (the offsets are syntax, not a coding decision: the slice
+    /// data does not depend on them).
+    fn pick_deblock_offsets(&self, pic: &mut HevcPicture) -> (i32, i32) {
+        let mut sps = self.sps.clone();
+        // Measure the deblocked samples only; SAO is decided afterwards.
+        sps.sao_enabled = false;
+        let saved = pic.planes.clone();
+        let mut best = self.deblock_offsets();
+        let mut best_sse = self.deblocked_sse(pic, &sps, best);
+        pic.planes.clone_from(&saved);
+        for beta_div2 in -DEBLOCK_SEARCH_RANGE..=DEBLOCK_SEARCH_RANGE {
+            for tc_div2 in -DEBLOCK_SEARCH_RANGE..=DEBLOCK_SEARCH_RANGE {
+                let cand = (2 * beta_div2, 2 * tc_div2);
+                if cand == best {
+                    continue;
+                }
+                let sse = self.deblocked_sse(pic, &sps, cand);
+                pic.planes.clone_from(&saved);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best = cand;
+                }
+            }
+        }
+        best
+    }
+
+    /// Squared error of the source against `pic` deblocked with `offsets`.
+    /// Leaves `pic`'s samples filtered; the caller restores them.
+    fn deblocked_sse(&self, pic: &mut HevcPicture, sps: &Sps, offsets: (i32, i32)) -> u64 {
+        pic.deblock_beta.fill(offsets.0);
+        pic.deblock_tc.fill(offsets.1);
+        filter_picture(pic, sps, self.pps, &self.rpl)
+            .expect("valid deblock parameters for this picture");
+        let luma_stride = self.params.width as usize;
+        let mut sse = 0u64;
+        for c in 0..3 {
+            let (pw, ph) = pic.plane_size[c];
+            let stride = if c == 0 { luma_stride } else { luma_stride / 2 };
+            let src = match c {
+                0 => &self.planes.luma,
+                1 => &self.planes.cb,
+                _ => &self.planes.cr,
+            };
+            for y in 0..ph {
+                let s = &src[y * stride..][..pw];
+                let d = &pic.planes[c][(y + HEVC_PAD) * pic.stride[c] + HEVC_PAD..][..pw];
+                for (&a, &b) in s.iter().zip(d) {
+                    let e = i32::from(a) - i32::from(b);
+                    sse += (e * e) as u64;
+                }
+            }
+        }
+        sse
+    }
+
     /// Choose SAO parameters per CTB and component from the deblocked
     /// reconstruction against the source, minimising distortion plus a rate
     /// penalty. PCM CTBs are left unfiltered: the decoder restores their
@@ -659,8 +974,14 @@ impl<'a> SliceCoder<'a> {
         let ctb_height = self.params.ctb_height as usize;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        let ctb = CTB_SIZE as usize;
-        let lambda2 = self.lambda2();
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
+        // SAO is an in-loop filter, so its distortion reduction also carries
+        // into the reference pictures of later frames; the picture lambda
+        // (calibrated on residual coding) under-weights it. The 0.5 scale was
+        // measured over 3 clips x 4 QPs: -2.3% mean BD-rate (0.35 and 0.25 are
+        // within noise of it, 1.25 and 1.5 lose 0.5-1.7%).
+        let lambda2 = self.lambda2() * self.params.sao_lambda_scale;
         let mut plan = vec![SaoParams::default(); ctb_width * ctb_height];
         for ctb_y in 0..ctb_height {
             for ctb_x in 0..ctb_width {
@@ -687,8 +1008,8 @@ impl<'a> SliceCoder<'a> {
                     height: size.min(self.pic.heights[c] - y0),
                 };
                 let luma = region(0, x0, y0, ctb);
-                let cb = region(1, x0 / 2, y0 / 2, CHROMA_CTB);
-                let cr = region(2, x0 / 2, y0 / 2, CHROMA_CTB);
+                let cb = region(1, x0 / 2, y0 / 2, chroma_ctb);
+                let cr = region(2, x0 / 2, y0 / 2, chroma_ctb);
                 let mut params = SaoParams::default();
                 sao::decide_luma(&luma, lambda2).write_into(&mut params, 0);
                 let (cb_choice, cr_choice) = sao::decide_chroma(&cb, &cr, lambda2);
@@ -780,13 +1101,14 @@ impl<'a> SliceCoder<'a> {
 
     /// One coding tree block: forced PCM, or the recursive coding quadtree.
     fn encode_ctb(&mut self, x0: usize, y0: usize) {
+        let log2 = self.ctb_log2();
         if self.slice_type == SliceType::I && (self.force_pcm || self.qp <= 0) {
             self.encode_pcm(x0, y0);
-            self.set_ct_depth(x0, y0, CTB_LOG2, 0);
-            self.tu_events.push((x0, y0, CTB_LOG2));
+            self.set_ct_depth(x0, y0, log2, 0);
+            self.tu_events.push((x0, y0, log2));
             return;
         }
-        self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
+        self.encode_coding_tree(x0, y0, log2, 0);
     }
 
     /// Recursive coding quadtree (H.265 7.3.8.4) with a rate-distortion choice
@@ -800,20 +1122,42 @@ impl<'a> SliceCoder<'a> {
             return;
         }
         // split_cu_flag context (8.4.3): whether the left/above minimum CB
-        // belongs to a deeper coding tree than this node.
-        let left_deeper =
-            x0 > 0 && u32::from(self.ct_depth_at(x0 as isize - 1, y0 as isize)) > depth;
-        let above_deeper =
-            y0 > 0 && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
+        // belongs to a deeper coding tree than this node. A slice boundary
+        // makes those neighbours unavailable, exactly like the decoder's
+        // `hls_coding_quadtree` gating on the CTB flags.
+        let ctb_size = self.ctb_size();
+        let flags = self.ctb_flags((x0 / ctb_size) as i32, (y0 / ctb_size) as i32);
+        let x0b = x0 & (ctb_size - 1);
+        let y0b = y0 & (ctb_size - 1);
+        let left_deeper = (flags.ctb_left_flag || x0b != 0)
+            && u32::from(self.ct_depth_at(x0 as isize - 1, y0 as isize)) > depth;
+        let above_deeper = (flags.ctb_up_flag || y0b != 0)
+            && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
+        let split_ctx =
+            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize;
+        // The intra prediction and DSP kernels top out at 32x32, so a 64x64
+        // node is always split (the split flag is still explicit).
+        let must_split = log2 > MAX_CU_LOG2;
+        // A search-depth cap codes the whole CU: the split flag is still
+        // present above the minimum CB size, just always 0.
+        if must_split || depth >= self.params.max_cu_depth {
+            self.encode_bin(split_ctx, must_split);
+            if must_split {
+                let half = (1usize << log2) >> 1;
+                for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                    self.encode_coding_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+                }
+            } else {
+                self.encode_cu(x0, y0, log2, depth);
+            }
+            return;
+        }
         let lambda2 = self.lambda2();
 
         // Alternative 1: the whole CU.
         let saved = self.clone();
         let rate0 = self.rate_state();
-        self.encode_bin(
-            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
-            false,
-        );
+        self.encode_bin(split_ctx, false);
         self.encode_cu(x0, y0, log2, depth);
         let cost_whole = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
         let state_whole = self.clone();
@@ -821,10 +1165,7 @@ impl<'a> SliceCoder<'a> {
         // Alternative 2: split into four children coded in z-order.
         *self = saved;
         let rate0 = self.rate_state();
-        self.encode_bin(
-            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
-            true,
-        );
+        self.encode_bin(split_ctx, true);
         let half = (1usize << log2) >> 1;
         let mut distortion = 0u64;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
@@ -860,7 +1201,8 @@ impl<'a> SliceCoder<'a> {
         // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
         // residual's distortion and rate, at the picture's `lambda^2`
         // (`rd_lambda2`).
-        if log2 == CTB_LOG2 && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
+        if log2 == self.ctb_log2() && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr)
+        {
             self.encode_pcm(x0, y0);
             self.tu_events.push((x0, y0, log2));
             return;
@@ -868,7 +1210,7 @@ impl<'a> SliceCoder<'a> {
 
         // coding_unit(): above the minimum CB size intra part_mode is inferred
         // to PART_2Nx2N, so only pcm_flag follows.
-        if log2 == CTB_LOG2 {
+        if log2 == self.ctb_log2() {
             self.encode_terminate(false);
         }
 
@@ -982,14 +1324,16 @@ impl<'a> SliceCoder<'a> {
         let mut cands = [[0u8; 3]; 4];
         for (k, &(dx, dy)) in offsets.iter().enumerate() {
             let (px, py) = (x0 + dx, y0 + dy);
+            let (up, left) = self.pu_neighbour_avail(px, py);
             cands[k] = intra::mpm_candidates(
                 &self.ipm,
                 self.min_pu_width,
                 self.sps.log2_min_pu_size,
+                self.sps.log2_ctb_size,
                 px,
                 py,
-                py > 0,
-                px > 0,
+                up,
+                left,
             );
             let (mode, block) = self.choose_luma(px, py, pu_log2);
             self.pic.store_block(0, px, py, pu, &block.recon);
@@ -1032,8 +1376,10 @@ impl<'a> SliceCoder<'a> {
     /// RD cost, and for inter the merge/AMVP and prediction-direction choice
     /// as well.
     fn encode_cu_inter(&mut self, x0: usize, y0: usize, log2: u32, ct_depth: u32) {
-        let x_ctb = (x0 / CTB_SIZE as usize) as i32;
-        let y_ctb = (y0 / CTB_SIZE as usize) as i32;
+        let ctb_size = self.ctb_size();
+        let ctb_log2 = self.ctb_log2();
+        let x_ctb = (x0 / ctb_size) as i32;
+        let y_ctb = (y0 / ctb_size) as i32;
         let flags = self.ctb_flags(x_ctb, y_ctb);
         let size = 1usize << log2;
         let na = set_neighbour_available(
@@ -1041,13 +1387,13 @@ impl<'a> SliceCoder<'a> {
             y0 as i32,
             size as i32,
             size as i32,
-            CTB_LOG2,
+            ctb_log2,
             flags,
         );
         let x_cb = x0 >> self.sps.log2_min_cb_size;
         let y_cb = y0 >> self.sps.log2_min_cb_size;
-        let left_avail = flags.ctb_left_flag || (x0 & (CTB_SIZE as usize - 1)) != 0;
-        let up_avail = flags.ctb_up_flag || (y0 & (CTB_SIZE as usize - 1)) != 0;
+        let left_avail = flags.ctb_left_flag || (x0 & (ctb_size - 1)) != 0;
+        let up_avail = flags.ctb_up_flag || (y0 & (ctb_size - 1)) != 0;
         let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
         let above_skip = up_avail && self.skip_at(x_cb, y_cb, 0, -1);
         let skip_inc = left_skip as usize + above_skip as usize;
@@ -1135,8 +1481,14 @@ impl<'a> SliceCoder<'a> {
                 if ri as u32 >= self.sh.nb_refs[list] {
                     break;
                 }
-                let mut mv =
-                    inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+                let mut mv = inter::motion_estimate(
+                    src_luma,
+                    stride,
+                    reference,
+                    &merge_mvs[list],
+                    block,
+                    self.params.me_subpel,
+                );
                 // Weighted trials re-run the fractional refinement under
                 // the weight table: the search above minimises unweighted
                 // SSD, whose optimum shifts when the coded prediction is
@@ -1224,7 +1576,7 @@ impl<'a> SliceCoder<'a> {
                 ref_cands[list].push((ri as u32, mv, ssd));
             }
             ref_cands[list].sort_unstable_by_key(|&(_, _, ssd)| ssd);
-            ref_cands[list].truncate(MAX_EXPLICIT_REFS);
+            ref_cands[list].truncate(self.params.max_refs as usize);
         }
 
         // Rate cost of ref_idx_lx: truncated unary, idx bins plus one when a
@@ -1363,6 +1715,7 @@ impl<'a> SliceCoder<'a> {
                         self.qp,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let cb = code_block(
                         &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1372,6 +1725,7 @@ impl<'a> SliceCoder<'a> {
                         qp_c,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let cr = code_block(
                         &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1381,6 +1735,7 @@ impl<'a> SliceCoder<'a> {
                         qp_c,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let dist = intra::sse(
                         &self.planes.luma[y0 * stride + x0..],
@@ -1455,6 +1810,7 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1464,6 +1820,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1473,16 +1830,37 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
         // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
-        // no transform tree at all.
+        // no transform tree at all, so its reconstruction is the prediction.
         let skip = use_merge && all_zero;
-        let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
+        // The intra candidate is priced with its reconstruction SSE, so the
+        // inter candidate is too: the prediction-only SSE ignores the residual
+        // that is actually coded and already reconstructed above.
+        let inter_dist = if skip {
+            pred_sse
         } else {
-            pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
+            intra::sse(src_luma, stride, &luma.recon, size)
+                + intra::sse(
+                    &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cb.recon,
+                    csize,
+                )
+                + intra::sse(
+                    &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cr.recon,
+                    csize,
+                )
+        };
+        let inter_cost = if skip {
+            inter_dist as f64 + lambda2 * (3.0 + merge_idx as f64)
+        } else {
+            inter_dist as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
 
         if inter_cost < intra_cost {
@@ -1546,7 +1924,7 @@ impl<'a> SliceCoder<'a> {
             if log2 == self.sps.log2_min_cb_size {
                 self.encode_intra_min_cb(x0, y0, log2);
             } else {
-                if log2 == CTB_LOG2 {
+                if log2 == self.ctb_log2() {
                     self.encode_terminate(false); // pcm_flag
                 }
                 self.encode_intra_body(
@@ -1629,26 +2007,40 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// CTB neighbour flags of the CTB containing `(x0, y0)`.
-    fn na_flags(&self, x0: usize, y0: usize) -> NeighbourCtbFlags {
-        self.ctb_flags(
-            (x0 / CTB_SIZE as usize) as i32,
-            (y0 / CTB_SIZE as usize) as i32,
+    /// Whether the left/above neighbours of the PU at `(x0, y0)` are
+    /// available for intra mode prediction (MPM derivation): the CTB flags
+    /// plus the position inside the CTB, mirroring the decoder's
+    /// `luma_intra_pred_mode`. Returns `(up, left)`.
+    fn pu_neighbour_avail(&self, x0: usize, y0: usize) -> (bool, bool) {
+        let flags = self.na_flags(x0, y0);
+        let mask = self.ctb_size() - 1;
+        (
+            flags.ctb_up_flag || (y0 & mask) != 0,
+            flags.ctb_left_flag || (x0 & mask) != 0,
         )
     }
 
-    /// The CTB neighbour flags for a single-slice, single-tile picture
-    /// (mirror of the decoder's `hls_decode_neighbour`).
+    /// CTB neighbour flags of the CTB containing `(x0, y0)`.
+    fn na_flags(&self, x0: usize, y0: usize) -> NeighbourCtbFlags {
+        let ctb = self.ctb_size();
+        self.ctb_flags((x0 / ctb) as i32, (y0 / ctb) as i32)
+    }
+
+    /// The CTB neighbour flags for the current picture and slice segment
+    /// (mirror of the decoder's `hls_decode_neighbour`): the left/above
+    /// neighbours are unavailable at a slice boundary, exactly as the
+    /// decoder derives them from `CtbAddrRs - SliceAddrRs`.
     fn ctb_flags(&self, x_ctb: i32, y_ctb: i32) -> NeighbourCtbFlags {
         let ctb_width = self.params.ctb_width as i32;
         let rs = y_ctb * ctb_width + x_ctb;
+        let rs_in_slice = rs - self.slice_start_rs as i32;
         NeighbourCtbFlags {
-            ctb_left_flag: x_ctb > 0 && rs > 0,
-            ctb_up_flag: y_ctb > 0 && rs >= ctb_width,
-            ctb_up_right_flag: y_ctb > 0 && rs + 1 >= ctb_width,
-            ctb_up_left_flag: x_ctb > 0 && y_ctb > 0 && rs > ctb_width,
+            ctb_left_flag: x_ctb > 0 && rs_in_slice > 0,
+            ctb_up_flag: y_ctb > 0 && rs_in_slice >= ctb_width,
+            ctb_up_right_flag: y_ctb > 0 && rs_in_slice + 1 >= ctb_width,
+            ctb_up_left_flag: x_ctb > 0 && y_ctb > 0 && rs_in_slice > ctb_width,
             end_of_tiles_x: self.params.width as i32,
-            end_of_tiles_y: ((y_ctb + 1) * CTB_SIZE as i32).min(self.params.height as i32),
+            end_of_tiles_y: ((y_ctb + 1) * self.ctb_size() as i32).min(self.params.height as i32),
         }
     }
 
@@ -1761,6 +2153,14 @@ impl<'a> SliceCoder<'a> {
         rd_lambda2(self.qp)
     }
 
+    /// Largest transform block (as `log2`) that codes the transform_skip_flag,
+    /// when the PPS enables transform skip.
+    fn transform_skip_max_log2(&self) -> Option<u32> {
+        self.pps
+            .transform_skip_enabled_flag
+            .then_some(self.pps.log2_max_transform_skip_block_size)
+    }
+
     /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
     ///
     /// PCM costs 8 bits per sample and reconstructs exactly; the intra path
@@ -1776,46 +2176,53 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
         let c = y0 / 2 * cstride + x0 / 2;
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         let mut sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &luma.recon,
-            CTB_SIZE as usize,
-        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, CHROMA_CTB)
-            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, CHROMA_CTB);
+            ctb,
+        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, chroma_ctb)
+            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, chroma_ctb);
         sse = sse.max(1);
         let nz = |b: &CodedBlock| b.levels.iter().filter(|&&v| v != 0).count() as u64;
         let bits = 24 + 2 * (nz(luma) + nz(cb) + nz(cr));
         let lambda2 = rd_lambda2(self.qp);
-        let pcm_cost = lambda2 * (8.0 * 384.0 + 16.0);
+        // 8-bit samples of a 4:2:0 CTB (luma plus two half-size chroma
+        // planes) plus the pcm_alignment_zero_bit run.
+        let samples = (ctb * ctb * 3 / 2) as f64;
+        let pcm_cost = lambda2 * (8.0 * samples + 16.0);
         let intra_cost = sse as f64 + lambda2 * bits as f64;
         pcm_cost < intra_cost
     }
 
     /// I_PCM fallback (H.265 7.3.8.7): no prediction, no transform.
     fn encode_pcm(&mut self, x0: usize, y0: usize) {
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         self.encode_bin(ctx::PART_MODE_OFFSET, true);
         self.encode_terminate(true);
         self.bw.byte_align_zero();
         self.put_pcm_samples(x0, y0);
         // The decoder derives boundary strengths for the PCM CU in
         // hls_pcm_sample() (hls_transform_tree never runs for it).
-        self.tu_events.push((x0, y0, CTB_LOG2));
+        self.tu_events.push((x0, y0, self.ctb_log2()));
         // The PCM samples were raw bytes; re-arm the engine.
         self.cabac = CabacEncoder::new();
         // hls_pcm_sample(): the CU's samples are the source; the mode map is
         // reset to DC by intra_defaults().
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
-            for x in 0..CTB_SIZE as usize {
+        for y in 0..ctb {
+            for x in 0..ctb {
                 let v = self.planes.luma[(y0 + y) * luma_stride + x0 + x];
                 self.pic.set_sample(0, x0 + x, y0 + y, u16::from(v));
             }
         }
         for (c_idx, plane) in [(1usize, &self.planes.cb), (2usize, &self.planes.cr)] {
-            for y in 0..CHROMA_CTB {
-                for x in 0..CHROMA_CTB {
+            for y in 0..chroma_ctb {
+                for x in 0..chroma_ctb {
                     let v = plane[(y0 / 2 + y) * chroma_stride + x0 / 2 + x];
                     self.pic
                         .set_sample(c_idx, x0 / 2 + x, y0 / 2 + y, u16::from(v));
@@ -1826,8 +2233,8 @@ impl<'a> SliceCoder<'a> {
         // pcm_loop_filter_disabled, so deblock and SAO leave it untouched.
         if self.sps.pcm.pcm_loop_filter_disabled {
             let log2_min_pu = self.sps.log2_min_pu_size;
-            for y in 0..CTB_SIZE as usize {
-                for x in 0..CTB_SIZE as usize {
+            for y in 0..ctb {
+                for x in 0..ctb {
                     let px = (x0 + x) >> log2_min_pu;
                     let py = (y0 + y) >> log2_min_pu;
                     if let Some(v) = self.is_pcm.get_mut(py * self.min_pu_width + px) {
@@ -1837,7 +2244,7 @@ impl<'a> SliceCoder<'a> {
             }
         }
         let min_pu = self.sps.log2_min_pu_size;
-        let n = (CTB_SIZE as usize) >> min_pu;
+        let n = ctb >> min_pu;
         for j in 0..n {
             for i in 0..n {
                 let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
@@ -1850,27 +2257,141 @@ impl<'a> SliceCoder<'a> {
 
     /// `pcm_sample()` (H.265 7.3.8.7): luma block, then Cb and Cr blocks.
     fn put_pcm_samples(&mut self, x0: usize, y0: usize) {
+        let ctb = self.ctb_size();
+        let chroma_ctb = ctb / 2;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
+        for y in 0..ctb {
             let row = (y0 + y) * luma_stride + x0;
-            for &sample in &self.planes.luma[row..row + CTB_SIZE as usize] {
+            for &sample in &self.planes.luma[row..row + ctb] {
                 self.bw.put_bits(u32::from(sample), 8);
             }
         }
         for plane in [&self.planes.cb, &self.planes.cr] {
-            for y in 0..CHROMA_CTB {
+            for y in 0..chroma_ctb {
                 let row = (y0 / 2 + y) * chroma_stride + x0 / 2;
-                for &sample in &plane[row..row + CHROMA_CTB] {
+                for &sample in &plane[row..row + chroma_ctb] {
                     self.bw.put_bits(u32::from(sample), 8);
                 }
             }
         }
     }
 
+    /// Pick the luma mode by the configured [`IntraRd`] policy.
+    fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+        match self.intra_rd {
+            IntraRd::SadRefine => self.choose_luma_sad(x0, y0, log2),
+            IntraRd::Full => self.choose_luma_rd(x0, y0, log2),
+        }
+    }
+
+    /// `rem_intra_luma_pred_mode` for a non-MPM mode: the mode value with
+    /// the three MPM modes removed from the alphabet (7.3.8.5).
+    fn rem_mode(mode: u8, cands: [u8; 3]) -> u32 {
+        let mut sorted = cands;
+        sorted.sort_unstable();
+        let less = sorted.iter().filter(|&&c| c < mode).count() as u32;
+        u32::from(mode) - less
+    }
+
+    /// Exact CABAC cost of one luma mode's signalling from the current
+    /// engine state: the prev flag, then the unary MPM index or the 5-bit
+    /// remainder.
+    fn luma_mode_cost(&self, mode: u8, cands: [u8; 3]) -> f64 {
+        let mut cabac = self.cabac.clone();
+        let mut contexts = self.ctx;
+        let mut bw = self.bw.clone();
+        let before = (bw.bits_written(), cabac.pending_cost());
+        let mpm = cands.iter().position(|&c| c == mode);
+        cabac.encode_bin(
+            &mut bw,
+            &mut contexts[ctx::PREV_INTRA_LUMA_PRED_FLAG_OFFSET],
+            mpm.is_some(),
+        );
+        match mpm {
+            Some(idx) => {
+                for i in 0..2 {
+                    let bin = idx > i;
+                    cabac.encode_bypass(&mut bw, bin);
+                    if !bin {
+                        break;
+                    }
+                }
+            }
+            None => cabac.encode_bypass_bits(&mut bw, Self::rem_mode(mode, cands), 5),
+        }
+        (bw.bits_written() - before.0) as f64 + (cabac.pending_cost() - before.1)
+    }
+
+    /// Exact CABAC cost of `intra_chroma_pred_mode` for one signalled index.
+    fn chroma_mode_cost(&self, idx: u8) -> f64 {
+        let mut cabac = self.cabac.clone();
+        let mut contexts = self.ctx;
+        let mut bw = self.bw.clone();
+        let before = (bw.bits_written(), cabac.pending_cost());
+        if idx == 4 {
+            cabac.encode_bin(
+                &mut bw,
+                &mut contexts[ctx::INTRA_CHROMA_PRED_MODE_OFFSET],
+                false,
+            );
+        } else {
+            cabac.encode_bin(
+                &mut bw,
+                &mut contexts[ctx::INTRA_CHROMA_PRED_MODE_OFFSET],
+                true,
+            );
+            cabac.encode_bypass_bits(&mut bw, u32::from(idx), 2);
+        }
+        (bw.bits_written() - before.0) as f64 + (cabac.pending_cost() - before.1)
+    }
+
+    /// Estimated bits of one coded block's residual syntax: its CBF flag plus
+    /// the coefficient model shared with [`Self::tu_cost`].
+    fn block_bits(block: &CodedBlock, cbf_bit: f64) -> f64 {
+        match block.info {
+            Some(_) => {
+                let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
+                cbf_bit + 6.0 + 2.0 * nz
+            }
+            None => cbf_bit,
+        }
+    }
+
+    /// Full-RD luma mode decision: transform-code every mode and minimise
+    /// SSE + lambda^2 * estimated bits (residual plus MPM-aware signalling).
+    fn choose_luma_rd(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+        let stride = self.params.width as usize;
+        let size = 1usize << log2;
+        let src = &self.planes.luma[y0 * stride + x0..];
+        let cands = intra::mpm_candidates(
+            &self.ipm,
+            self.min_pu_width,
+            self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
+            x0,
+            y0,
+            y0 > 0,
+            x0 > 0,
+        );
+        let lambda2 = self.lambda2();
+        let mut best: Option<(f64, u8, CodedBlock)> = None;
+        for mode in 0..35u8 {
+            let block = self.code_luma_block(x0, y0, log2, mode);
+            let dist = intra::sse(src, stride, &block.recon, size) as f64;
+            let bits = self.luma_mode_cost(mode, cands) + Self::block_bits(&block, 1.5);
+            let cost = dist + lambda2 * bits;
+            if best.as_ref().is_none_or(|&(c, _, _)| cost < c) {
+                best = Some((cost, mode, block));
+            }
+        }
+        let (_, mode, block) = best.expect("35 modes evaluated");
+        (mode, block)
+    }
+
     /// Pick the luma mode among all 35 by SAD, then refine the best few by
     /// squared error after transform and quantisation.
-    fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+    fn choose_luma_sad(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
         let stride = self.params.width as usize;
         let size = 1usize << log2;
         let flags = self.na_flags(x0, y0);
@@ -1916,11 +2437,91 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             scan_for_mode(mode, log2),
             log2 == 2,
+            self.transform_skip_max_log2(),
         )
     }
 
-    /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
+    /// Pick the signalled chroma mode index (0..4) by the configured policy.
     fn choose_chroma(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
+        match self.intra_rd {
+            IntraRd::SadRefine => self.choose_chroma_sad(x0, y0, log2, luma_mode),
+            IntraRd::Full => self.choose_chroma_rd(x0, y0, log2, luma_mode),
+        }
+    }
+
+    /// Full-RD chroma mode decision over the five signalled indices.
+    fn choose_chroma_rd(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
+        let stride = self.params.width as usize / 2;
+        let cx = x0 / 2;
+        let cy = y0 / 2;
+        let csize = (1usize << log2) >> 1;
+        let clog2 = log2 - 1;
+        let flags = self.na_flags(x0, y0);
+        let qp_c = chroma_qp(self.qp);
+        let lambda2 = self.lambda2();
+        let mut best: Option<(f64, u8, CodedBlock, CodedBlock)> = None;
+        for idx in 0..5u8 {
+            let mode = intra::chroma_mode_from_idx(luma_mode, idx);
+            let scan = scan_for_mode(mode, log2);
+            let pred_cb = intra::predict_tu(&self.pic, self.geo, flags, 1, x0, y0, log2, mode);
+            let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
+            let cb = code_block(
+                &self.planes.cb[cy * stride + cx..],
+                stride,
+                &pred_cb,
+                clog2,
+                qp_c,
+                scan,
+                false,
+                self.transform_skip_max_log2(),
+            );
+            let cr = code_block(
+                &self.planes.cr[cy * stride + cx..],
+                stride,
+                &pred_cr,
+                clog2,
+                qp_c,
+                scan,
+                false,
+                self.transform_skip_max_log2(),
+            );
+            let dist = (intra::sse(
+                &self.planes.cb[cy * stride + cx..],
+                stride,
+                &cb.recon,
+                csize,
+            ) + intra::sse(
+                &self.planes.cr[cy * stride + cx..],
+                stride,
+                &cr.recon,
+                csize,
+            )) as f64;
+            let bits = self.chroma_mode_cost(idx)
+                + Self::block_bits(&cb, 1.5)
+                + Self::block_bits(&cr, 1.5);
+            let cost = dist + lambda2 * bits;
+            if best.as_ref().is_none_or(|&(c, _, _, _)| cost < c) {
+                best = Some((cost, idx, cb, cr));
+            }
+        }
+        let (_, idx, cb, cr) = best.expect("5 chroma modes evaluated");
+        (idx, cb, cr)
+    }
+
+    /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
+    fn choose_chroma_sad(
         &self,
         x0: usize,
         y0: usize,
@@ -1958,6 +2559,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_c,
             false,
+            self.transform_skip_max_log2(),
         );
         let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
         let cr = code_block(
@@ -1968,20 +2570,23 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_c,
             false,
+            self.transform_skip_max_log2(),
         );
         (best_idx, cb, cr)
     }
 
     /// prev_intra_luma_pred_flag, then mpm_idx or rem_intra_luma_pred_mode.
     fn encode_luma_mode(&mut self, x0: usize, y0: usize, mode: u8) {
+        let (up, left) = self.pu_neighbour_avail(x0, y0);
         let cands = intra::mpm_candidates(
             &self.ipm,
             self.min_pu_width,
             self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
             x0,
             y0,
-            y0 > 0,
-            x0 > 0,
+            up,
+            left,
         );
         self.encode_bin(ctx::PREV_INTRA_LUMA_PRED_FLAG_OFFSET, cands.contains(&mode));
         self.encode_luma_mode_cands(cands, mode);
@@ -2000,10 +2605,7 @@ impl<'a> SliceCoder<'a> {
                 }
             }
         } else {
-            let mut sorted = cands;
-            sorted.sort_unstable();
-            let less = sorted.iter().filter(|&&c| c < mode).count() as u32;
-            self.encode_bypass_bits(u32::from(mode) - less, 5);
+            self.encode_bypass_bits(Self::rem_mode(mode, cands), 5);
         }
     }
 
@@ -2035,12 +2637,16 @@ impl<'a> SliceCoder<'a> {
         // Intra NxN forces the luma split at the CU root, like the decoder's
         // intra_split (max_transform_hierarchy_depth_intra + 1).
         let force_split = matches!(pred, TuPred::IntraNxn { .. }) && log2 == 3;
+        let inter = matches!(pred, TuPred::Inter { .. });
         let saved = self.pic.clone();
         let mut leaf = None;
         let mut leaf_cost = f64::INFINITY;
-        if !force_split {
+        // A CU larger than the maximum transform block cannot code a single
+        // leaf TU: hls_transform_tree infers split_transform_flag = 1 above
+        // MaxTbLog2SizeY (H.265 7.3.8.8), so only the split alternative runs.
+        if !force_split && log2 <= self.sps.log2_max_trafo_size {
             let l = self.try_tu_leaf(x0, y0, log2, pred);
-            leaf_cost = self.tu_cost(&l, depth, parent_cbf);
+            leaf_cost = self.tu_cost(&l, depth, parent_cbf, inter);
             if depth >= self.max_tu_depth || log2 <= self.sps.log2_min_tb_size {
                 return l;
             }
@@ -2085,7 +2691,9 @@ impl<'a> SliceCoder<'a> {
             y: y0,
             log2,
             split: true,
-            forced_split: force_split,
+            // An intra NxN root split and every split above the maximum
+            // transform block are inferred by the decoder, never written.
+            forced_split: force_split || log2 > self.sps.log2_max_trafo_size,
             cbf_cb: if log2 == 3 {
                 cb.as_ref().is_some_and(|b| b.info.is_some())
             } else {
@@ -2113,7 +2721,7 @@ impl<'a> SliceCoder<'a> {
                 TuPred::Inter { .. } => 0,
             },
         };
-        if force_split || self.tu_cost(&split, depth, parent_cbf) < leaf_cost {
+        if force_split || self.tu_cost(&split, depth, parent_cbf, inter) < leaf_cost {
             return split;
         }
         let leaf = leaf.expect("a non-forced node planned a leaf");
@@ -2159,6 +2767,7 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             scan_luma,
             intra && log2 == 2,
+            self.transform_skip_max_log2(),
         );
         let (cb, cr, chroma_sse) = self.try_tu_chroma(x0, y0, log2, pred);
         let mut sse = intra::sse(
@@ -2245,6 +2854,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_chroma,
             false,
+            self.transform_skip_max_log2(),
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -2254,6 +2864,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_chroma,
             false,
+            self.transform_skip_max_log2(),
         );
         let mut sse = intra::sse(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -2305,48 +2916,75 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// RD cost of a planned subtree: squared error plus `lambda^2` times a
-    /// bin-count estimate (split/CBF flags plus per-block coefficient cost).
-    fn tu_cost(&self, plan: &TuPlan, depth: u32, parent_cbf: (bool, bool)) -> f64 {
-        let lambda2 = self.lambda2();
-        let mut cost = plan.sse;
-        let mut bits = 0.0;
-        let chroma = plan.log2 > 2;
-        let can_split = depth < self.max_tu_depth
-            && plan.log2 > self.sps.log2_min_tb_size
-            && !plan.forced_split;
+    /// RD cost of a planned subtree: squared error plus `lambda^2` times the
+    /// exact CABAC cost of its syntax, priced through a [`RateProbe`] at the
+    /// current context state (split/CBF flags and every residual block).
+    fn tu_cost(&self, plan: &TuPlan, depth: u32, parent_cbf: (bool, bool), inter: bool) -> f64 {
+        let mut probe = RateProbe::new(&self.cabac, self.ctx, self.transform_skip_max_log2());
+        self.tu_cost_rec(plan, depth, parent_cbf, inter, &mut probe);
+        plan.sse + self.lambda2() * probe.bits()
+    }
+
+    /// Walk one planned subtree in the exact syntax order of [`Self::write_tu`],
+    /// pricing every bin and residual block into `probe`.
+    fn tu_cost_rec(
+        &self,
+        plan: &TuPlan,
+        depth: u32,
+        parent_cbf: (bool, bool),
+        inter: bool,
+        probe: &mut RateProbe,
+    ) {
+        let log2 = plan.log2;
+        let chroma = log2 > 2;
+        let can_split =
+            depth < self.max_tu_depth && log2 > self.sps.log2_min_tb_size && !plan.forced_split;
         if can_split {
-            bits += 1.0; // split_transform_flag
+            probe.bin(
+                ctx::SPLIT_TRANSFORM_FLAG_OFFSET + 5 - log2 as usize,
+                plan.split,
+            );
         }
         if chroma {
             if depth == 0 || parent_cbf.0 {
-                bits += 1.5; // cbf_cb
+                probe.bin(ctx::CBF_CB_CR_OFFSET + depth as usize, plan.cbf_cb);
             }
             if depth == 0 || parent_cbf.1 {
-                bits += 1.5; // cbf_cr
+                probe.bin(ctx::CBF_CB_CR_OFFSET + depth as usize, plan.cbf_cr);
             }
         }
         if plan.split {
             for child in &plan.children {
-                cost += self.tu_cost(child, depth + 1, (plan.cbf_cb, plan.cbf_cr));
+                self.tu_cost_rec(child, depth + 1, (plan.cbf_cb, plan.cbf_cr), inter, probe);
             }
-            // Coefficient cost of chroma carried at an 8x8 split node.
-            for block in [&plan.cb, &plan.cr].into_iter().flatten() {
-                if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+            // Chroma carried at an 8x8 split node is coded at its last 4x4
+            // child, after the children's syntax.
+            if plan.log2 == 3 {
+                let scan_chroma = scan_for_mode(plan.chroma_mode, plan.log2 - 1);
+                for (c_idx, block) in [(1usize, &plan.cb), (2usize, &plan.cr)] {
+                    if let Some(b) = block {
+                        probe.residual(b, c_idx, plan.log2 - 1, scan_chroma);
+                    }
                 }
             }
-        } else {
-            bits += 1.5; // cbf_luma
-            for block in [&plan.luma, &plan.cb, &plan.cr].into_iter().flatten() {
-                if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+            return;
+        }
+        let scan_luma = scan_for_mode(plan.luma_mode, log2);
+        let scan_chroma = scan_for_mode(plan.chroma_mode, log2);
+        let cbf_luma = plan.luma.as_ref().is_some_and(|b| b.info.is_some());
+        if !inter || depth != 0 || plan.cbf_cb || plan.cbf_cr {
+            probe.bin(ctx::CBF_LUMA_OFFSET + usize::from(depth == 0), cbf_luma);
+        }
+        if let Some(block) = &plan.luma {
+            probe.residual(block, 0, log2, scan_luma);
+        }
+        if chroma {
+            for (c_idx, block) in [(1usize, &plan.cb), (2usize, &plan.cr)] {
+                if let Some(b) = block {
+                    probe.residual(b, c_idx, log2 - 1, scan_chroma);
                 }
             }
         }
-        cost + lambda2 * bits
     }
 
     /// `transform_tree()` (7.3.8.8) for one planned subtree of a CU.
@@ -2391,6 +3029,7 @@ impl<'a> SliceCoder<'a> {
                             c_idx,
                             plan.log2 - 1,
                             scan_chroma,
+                            b.transform_skip,
                         );
                     }
                 }
@@ -2413,7 +3052,14 @@ impl<'a> SliceCoder<'a> {
         if let Some(block) = &plan.luma
             && let Some(info) = block.info
         {
-            self.encode_residual_block(&block.levels, &info, 0, log2, scan_luma);
+            self.encode_residual_block(
+                &block.levels,
+                &info,
+                0,
+                log2,
+                scan_luma,
+                block.transform_skip,
+            );
             // hls_transform_tree() marks every minimum TB of a luma TU with
             // a coded residual; deblocking reads this map for its bs=1 test.
             self.mark_cbf_luma(plan.x, plan.y, log2);
@@ -2423,7 +3069,14 @@ impl<'a> SliceCoder<'a> {
                 if let Some(b) = block
                     && let Some(info) = b.info
                 {
-                    self.encode_residual_block(&b.levels, &info, c_idx, log2 - 1, scan_chroma);
+                    self.encode_residual_block(
+                        &b.levels,
+                        &info,
+                        c_idx,
+                        log2 - 1,
+                        scan_chroma,
+                        b.transform_skip,
+                    );
                 }
             }
         }
@@ -2437,7 +3090,13 @@ impl<'a> SliceCoder<'a> {
         c_idx: usize,
         log2: u32,
         scan: ScanType,
+        transform_skip: bool,
     ) {
+        let (transform_skip_enabled, log2_max_transform_skip_block_size) =
+            match self.transform_skip_max_log2() {
+                Some(max) => (true, max),
+                None => (false, 0),
+            };
         coeff::encode_residual(
             &mut self.bw,
             &mut self.cabac,
@@ -2447,6 +3106,9 @@ impl<'a> SliceCoder<'a> {
                 c_idx,
                 log2_trafo_size: log2,
                 scan_idx: scan,
+                transform_skip_enabled,
+                log2_max_transform_skip_block_size,
+                transform_skip,
             },
             info,
         );
@@ -2900,8 +3562,26 @@ fn scan_for_mode(mode: u8, log2: u32) -> ScanType {
     }
 }
 
+/// Squared error between a residual and its reconstruction.
+fn residual_sse(residual: &[i32], recon: &[i16]) -> f64 {
+    residual
+        .iter()
+        .zip(recon)
+        .map(|(&r, &c)| {
+            let e = i64::from(r) - i64::from(c);
+            (e * e) as f64
+        })
+        .sum()
+}
+
 /// Transform-code one block: forward transform, quantisation, analysis and
 /// decoder-exact reconstruction.
+///
+/// `ts_max_log2` is the PPS transform-skip limit
+/// (`log2_max_transform_skip_block_size`) when `transform_skip_enabled_flag`
+/// is set. Blocks up to that size code the flag bin, so each is also tried
+/// without the transform and the lower-RD candidate wins.
+#[allow(clippy::too_many_arguments)] // geometry, QP, scan and transform-skip limit
 fn code_block(
     src: &[u8],
     stride: usize,
@@ -2910,17 +3590,18 @@ fn code_block(
     qp: i32,
     scan: ScanType,
     intra_luma_4x4: bool,
+    ts_max_log2: Option<u32>,
 ) -> CodedBlock {
     let size = 1usize << log2;
     let residual: Vec<i32> = (0..size * size)
         .map(|i| i32::from(src[(i / size) * stride + i % size]) - i32::from(pred[i]))
         .collect();
     let fdct = transform::forward(&residual, log2);
-    let levels = transform::quantize(&fdct, log2, qp);
-    let info = coeff::analyse(&levels, log2, scan);
-    let recon_residual = match info {
+    let dct_levels = transform::quantize(&fdct, log2, qp);
+    let dct_info = coeff::analyse(&dct_levels, log2, scan);
+    let dct_residual = match dct_info {
         Some(info) => transform::reconstruct(
-            &levels,
+            &dct_levels,
             log2,
             qp,
             8,
@@ -2930,6 +3611,29 @@ fn code_block(
         ),
         None => vec![0i16; size * size],
     };
+    let (mut levels, mut info, mut transform_skip, mut recon_residual) =
+        (dct_levels, dct_info, false, dct_residual);
+
+    if ts_max_log2.is_some_and(|max| log2 <= max) {
+        let lambda2 = rd_lambda2(qp);
+        let skip_levels = transform::quantize_skip(&residual, qp);
+        if let Some(skip_info) = coeff::analyse(&skip_levels, log2, scan) {
+            let skip_residual = transform::reconstruct_skip(&skip_levels, log2, qp, 8);
+            let nz_dct = levels.iter().filter(|&&v| v != 0).count() as f64;
+            let nz_skip = skip_levels.iter().filter(|&&v| v != 0).count() as f64;
+            // Both candidates code the flag bin (0 or 1), so it is left out
+            // of the comparison; the coefficient rate is approximated like
+            // the transform-tree cost does (2 bins per nonzero level).
+            let cost_dct = residual_sse(&residual, &recon_residual) + lambda2 * 2.0 * nz_dct;
+            let cost_skip = residual_sse(&residual, &skip_residual) + lambda2 * 2.0 * nz_skip;
+            if cost_skip < cost_dct {
+                levels = skip_levels;
+                info = Some(skip_info);
+                transform_skip = true;
+                recon_residual = skip_residual;
+            }
+        }
+    }
     let recon: Vec<u16> = pred
         .iter()
         .zip(recon_residual.iter())
@@ -2938,6 +3642,7 @@ fn code_block(
     CodedBlock {
         levels,
         info,
+        transform_skip,
         recon,
     }
 }
@@ -2966,6 +3671,8 @@ pub struct HevcEncoder {
     pcm_fallback: bool,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// POC (= display index) of the next picture to encode.
     next_poc: i32,
     /// Reconstructed anchor pictures, the DPB references of later slices.
@@ -2976,6 +3683,9 @@ pub struct HevcEncoder {
     out_queue: VecDeque<Packet>,
     /// B pictures per anchor interval (0 = P-only low delay).
     bframes: u32,
+    /// First CTB (raster scan address) of each slice segment of a picture:
+    /// one independent segment per group of CTB rows (`slices` option).
+    slice_starts: Vec<u32>,
     /// Reconstruction of the last encoded picture (test diagnostics).
     #[cfg(test)]
     last_recon: Option<[Vec<u8>; 3]>,
@@ -3007,12 +3717,31 @@ impl HevcEncoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        let mut params = EncoderParams::new(builder.width, builder.height)?;
+        // Coding-tree geometry: CTB size (16/32/64) and the maximum RD split
+        // depth below it. The defaults are the measured best (32 CTB, full
+        // search down to the 8x8 minimum coding block).
+        let ctu_size = match builder.options.get_i64("ctu_size") {
+            Some(v) => u32::try_from(v).map_err(|_| Error::InvalidArgument)?,
+            None => crate::params::CTB_SIZE,
+        };
+        let mut params = EncoderParams::with_ctu_size(builder.width, builder.height, ctu_size)?;
+        let full_depth = params.full_cu_depth();
+        params.max_cu_depth = match builder.options.get_i64("max_cu_depth") {
+            Some(v) => v.clamp(0, i64::from(full_depth)) as u32,
+            None => full_depth,
+        };
         params.deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let offset =
             |key: &str| -> i32 { builder.options.get_i64(key).unwrap_or(0).clamp(-6, 6) as i32 };
         params.deblock_beta_div2 = offset("deblock_beta");
         params.deblock_tc_div2 = offset("deblock_tc");
+        // Per-picture offsets are searched unless the caller pins them.
+        let manual_offsets = builder.options.get("deblock_beta").is_some()
+            || builder.options.get("deblock_tc").is_some();
+        params.deblock_search = builder
+            .options
+            .get_bool("deblock_search")
+            .unwrap_or(!manual_offsets);
         let qp = match builder.options.get_i64("qp") {
             Some(qp) => i32::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
             None => DEFAULT_QP,
@@ -3043,6 +3772,10 @@ impl HevcEncoder {
             Some("nxn") => IntraPart::ForceNxN,
             _ => IntraPart::Auto,
         };
+        let intra_rd = match builder.options.get("intra_rd") {
+            Some("full") => IntraRd::Full,
+            _ => IntraRd::SadRefine,
+        };
         // Rate control (see rate_control.rs): a target bitrate turns the
         // fixed `qp` into the base QP the controller adjusts around.
         let target_bitrate = resolve_bitrate(builder)?;
@@ -3064,9 +3797,20 @@ impl HevcEncoder {
         };
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
+        params.sao_lambda_scale = builder.options.get_f64("sao_lambda_scale").unwrap_or(0.5);
         // Weighted prediction: the PPS enables it for P and B slices, and
         // each picture estimates its weights before coding.
         params.weighted_pred = builder.options.get_bool("weighted_pred").unwrap_or(false);
+        // Transform skip for 4x4 residual blocks: the PPS codes the flag and
+        // each block picks the lower-RD of transform and no transform.
+        params.transform_skip = builder.options.get_bool("transform_skip").unwrap_or(false);
+        // Sub-pel motion refinement: the default keeps the historical
+        // positive-quadrant SSD search bit-exact; `full` runs the complete
+        // half-pel then quarter-pel SATD neighbourhood.
+        params.me_subpel = match builder.options.get("me_subpel") {
+            Some("full") => SubpelSearch::Full,
+            _ => SubpelSearch::Legacy,
+        };
         // Residual quadtree depth: 0 keeps one TU per CU, 1 splits 16x16 into
         // 8x8 TUs, 2 also splits 8x8 into 4x4 TUs (chroma carried to the last
         // 4x4 child, like the decoder's hls_transform_unit blk_idx == 3 path).
@@ -3083,6 +3827,25 @@ impl HevcEncoder {
             builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as u32
         };
         params.bframes = bframes;
+        // Slice segmentation: up to one independent slice segment per CTB row,
+        // balanced over the picture height. `slices = 1` is one slice per
+        // picture; more than `ctb_height` rows cannot start more segments.
+        let slices = builder
+            .options
+            .get_i64("slices")
+            .unwrap_or(1)
+            .clamp(1, i64::from(params.ctb_height)) as u32;
+        let slice_starts: Vec<u32> = (0..slices)
+            .map(|i| i * params.ctb_height / slices * params.ctb_width)
+            .collect();
+        // Past references kept per list. 1 is the single-reference encoder,
+        // 2 the historical default, 3 the deepest setting the DPB declaration
+        // and ref_idx syntax are sized for.
+        params.max_refs = builder
+            .options
+            .get_i64("refs")
+            .unwrap_or(i64::from(DEFAULT_MAX_REFS))
+            .clamp(1, i64::from(MAX_REFS_OPTION)) as u32;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp(0, false);
@@ -3110,11 +3873,13 @@ impl HevcEncoder {
             force_pcm,
             pcm_fallback,
             intra_part,
+            intra_rd,
             next_poc: 0,
             refs: Vec::new(),
             hold: VecDeque::new(),
             out_queue: VecDeque::new(),
             bframes,
+            slice_starts,
             #[cfg(test)]
             last_recon: None,
             #[cfg(test)]
@@ -3228,28 +3993,57 @@ impl HevcEncoder {
             anchor: slice_type != SliceType::B,
         });
         // Keep the current mini-GOP's pictures: anchors plus the B pictures
-        // that later B pictures of the pyramid predict from.
+        // that later B pictures of the pyramid predict from, and at least
+        // `refs` past pictures for multi-reference prediction.
         let newest = self.refs.iter().map(|e| e.pic.poc).max().unwrap_or(0);
-        let horizon = newest - (self.bframes as i32 + 1);
+        let keep = (self.bframes + 2).max(self.params.max_refs);
+        let horizon = newest - (keep as i32 - 1);
         self.refs.retain(|e| e.pic.poc >= horizon);
     }
 
-    /// Slice header (H.265 7.3.6.1) for an IDR I slice, followed by the CABAC
-    /// slice data (7.3.8.1).
-    fn idr_slice_rbsp(&mut self, planes: &PackedPlanes, poc: i32) -> Vec<u8> {
-        let ctb_count = self.params.ctb_width * self.params.ctb_height;
-        let mut bw = BitWriter::with_capacity(32);
-        // slice_segment_header()
-        bw.put_bit(true); // first_slice_segment_in_pic_flag
-        bw.put_bit(false); // no_output_of_prior_pics_flag (IRAP)
-        bw.put_ue(0); // slice_pic_parameter_set_id
-        bw.put_ue(2); // slice_type: I
-        if self.params.sao {
-            bw.put_bit(true); // slice_sao_luma_flag
-            bw.put_bit(true); // slice_sao_chroma_flag
+    /// `slice_deblocking_filter_override_flag` and, when it is set, the
+    /// overridden deblocking parameters (H.265 7.3.6.1).
+    ///
+    /// The offsets are a property of the filtered picture, not of the slice
+    /// data, so the caller writes this after coding the picture and before
+    /// `byte_alignment`.
+    fn write_deblock_header(&self, bw: &mut BitWriter, disable: bool, offsets: (i32, i32)) {
+        if !self.pps.deblocking_filter_control_present_flag
+            || !self.pps.deblocking_filter_override_enabled_flag
+        {
+            return;
         }
-        bw.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
-        bw.byte_alignment();
+        let override_flag = disable != self.pps.disable_dbf
+            || offsets.0 != self.pps.beta_offset
+            || offsets.1 != self.pps.tc_offset;
+        bw.put_bit(override_flag);
+        if override_flag {
+            bw.put_bit(disable); // slice_deblocking_filter_disabled_flag
+            if !disable {
+                bw.put_se(offsets.0 / 2); // slice_beta_offset_div2
+                bw.put_se(offsets.1 / 2); // slice_tc_offset_div2
+            }
+        }
+    }
+
+    /// Slice headers (H.265 7.3.6.1) and CABAC slice data (7.3.8.1) of an IDR
+    /// I picture: one independent slice segment per entry of `slice_starts`,
+    /// each returned as its own RBSP (the caller wraps each in a NAL unit).
+    fn idr_slice_rbsp(&mut self, planes: &PackedPlanes, poc: i32) -> Vec<Vec<u8>> {
+        let ctb_count = self.params.ctb_width * self.params.ctb_height;
+        let mut tail = BitWriter::with_capacity(8);
+        tail.put_ue(2); // slice_type: I
+        if self.params.sao {
+            tail.put_bit(true); // slice_sao_luma_flag
+            tail.put_bit(true); // slice_sao_chroma_flag
+        }
+        tail.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
+        let mut header = SliceHeaderPlan {
+            irap: true,
+            pps_id: 0,
+            addr_bits: slice_addr_bits(ctb_count),
+            tail,
+        };
 
         // The decoder derives these from the PPS: deblocking_filter_override
         // is disabled, so the slice inherits the PPS filter settings.
@@ -3281,11 +4075,13 @@ impl HevcEncoder {
             pps: &self.pps,
             sh: sh.clone(),
             rpl: [RefPicList::default(); 2],
+            slice_starts: self.slice_starts.clone(),
             sao: sao_plan,
             intra_part: self.intra_part,
+            intra_rd: self.intra_rd,
             collect_weights: false,
         };
-        let (slice_data, recon, mvf) = if self.params.sao {
+        let (slice_data, recon, mvf, deblock) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -3295,17 +4091,21 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
+            let deblock = writer.deblock_offsets();
+            (data, writer.pic, writer.mvf, deblock)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
+            let deblock = writer.deblock_offsets();
+            (data, writer.pic, writer.mvf, deblock)
         };
         self.finish_picture(recon, poc, SliceType::I, mvf, [RefPicList::default(); 2]);
 
-        let mut out = bw.into_bytes();
-        out.extend_from_slice(&slice_data);
-        out
+        // The header comes last: the deblocking offsets are only known once
+        // the picture has been coded and filtered.
+        self.write_deblock_header(&mut header.tail, sh.disable_deblocking_filter_flag, deblock);
+
+        assemble_slices(&header, &self.slice_starts, slice_data)
     }
 
     /// Slice header and slice data of a P or B picture.
@@ -3321,18 +4121,17 @@ impl HevcEncoder {
         slice_type: SliceType,
         before: i32,
         after: Option<i32>,
-    ) -> Vec<u8> {
+    ) -> Vec<Vec<u8>> {
         let refs = std::mem::take(&mut self.refs);
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
         let b_slice = slice_type == SliceType::B;
 
         // Past references on the DPB, nearest first. The DPB keeps the
         // current mini-GOP's pictures, so a B picture can predict from the
-        // earlier B of its pyramid and from the previous anchor. At most two
-        // negative entries are signalled: with the future anchor, L0 then
-        // carries two distinct past pictures, so ref_idx > 0 selects a
-        // different reference instead of the same pair swapped. P pictures
-        // keep a single reference.
+        // earlier B of its pyramid and from the previous anchor. Up to
+        // `refs` negative entries are signalled: with the future anchor, L0
+        // then carries distinct past pictures, so ref_idx > 0 selects a
+        // different reference instead of the same pair swapped.
         let mut neg: Vec<i32> = refs
             .iter()
             .filter(|e| e.pic.poc < poc)
@@ -3343,7 +4142,7 @@ impl HevcEncoder {
         }
         neg.sort_unstable_by(|a, b| b.cmp(a));
         neg.dedup();
-        neg.truncate(MAX_B_NEG);
+        neg.truncate(self.params.max_refs as usize);
         if neg.is_empty() {
             neg.push(before);
         }
@@ -3454,8 +4253,10 @@ impl HevcEncoder {
                 pps: &self.pps,
                 sh: sh.clone(),
                 rpl,
+                slice_starts: self.slice_starts.clone(),
                 sao: sao_plan,
                 intra_part: self.intra_part,
+                intra_rd: self.intra_rd,
                 collect_weights,
             };
 
@@ -3502,17 +4303,19 @@ impl HevcEncoder {
                     let mut writer =
                         SliceCoder::new(make_setup(Some(plan), &sh_f, false), ctb_count);
                     let data = writer.encode_picture();
-                    let cost = rd_cost(data.len(), writer.picture_sse(), table.as_ref());
-                    (cost, data, writer.pic, writer.mvf)
+                    let cost = rd_cost(rbsp_bytes(&data), writer.picture_sse(), table.as_ref());
+                    let deblock = writer.deblock_offsets();
+                    (cost, data, writer.pic, writer.mvf, deblock)
                 } else {
-                    let cost = rd_cost($data.len(), coder.picture_sse(), table.as_ref());
-                    (cost, $data, coder.pic, coder.mvf)
+                    let cost = rd_cost(rbsp_bytes(&$data), coder.picture_sse(), table.as_ref());
+                    let deblock = coder.deblock_offsets();
+                    (cost, $data, coder.pic, coder.mvf, deblock)
                 }
             }};
         }
 
         // The unweighted candidate exactly as it would be emitted.
-        let (base_cost, base_data, base_pic, base_mvf) = match probe {
+        let (base_cost, base_data, base_pic, base_mvf, base_deblock) = match probe {
             Some((probe_coder, probe_data)) => finalize_candidate!(probe_coder, probe_data, None),
             None => {
                 let mut coder = SliceCoder::new(make_setup(None, &sh, false), ctb_count);
@@ -3538,18 +4341,19 @@ impl HevcEncoder {
                 let mut trial = SliceCoder::new(make_setup(None, &sh_w, true), ctb_count);
                 let data = trial.encode_picture();
                 let stats2 = trial.weight_stats;
-                let (cost, data, pic, mvf) = finalize_candidate!(trial, data, Some(table.clone()));
-                weighted_best = Some((cost, table.clone(), data, pic, mvf));
+                let (cost, data, pic, mvf, deblock) =
+                    finalize_candidate!(trial, data, Some(table.clone()));
+                weighted_best = Some((cost, table.clone(), data, pic, mvf, deblock));
                 let table2 = estimate_weight_table(&stats2, nb_refs, b_slice, lambda2);
                 if !weight_table_is_identity(&table2) && table2 != table {
                     let mut sh_w2 = sh.clone();
                     sh_w2.pred_weight_table = Some(table2.clone());
                     let mut trial2 = SliceCoder::new(make_setup(None, &sh_w2, false), ctb_count);
                     let data2 = trial2.encode_picture();
-                    let (cost2, data2, pic2, mvf2) =
+                    let (cost2, data2, pic2, mvf2, deblock2) =
                         finalize_candidate!(trial2, data2, Some(table2.clone()));
                     if weighted_best.as_ref().is_none_or(|best| cost2 < best.0) {
-                        weighted_best = Some((cost2, table2, data2, pic2, mvf2));
+                        weighted_best = Some((cost2, table2, data2, pic2, mvf2, deblock2));
                     }
                 }
             }
@@ -3557,19 +4361,23 @@ impl HevcEncoder {
 
         // 0 selects the plain PPS, 1 the weighted one.
         let mut pps_id = 0u32;
-        let (slice_data, recon, mvf) = match weighted_best {
-            Some((cost, table, data, pic, mvf)) if cost < base_cost => {
+        let (slice_data, recon, mvf, deblock) = match weighted_best {
+            Some((cost, table, data, pic, mvf, deblock)) if cost < base_cost => {
                 sh.pred_weight_table = Some(table);
                 pps_id = 1;
-                (data, pic, mvf)
+                (data, pic, mvf, deblock)
             }
-            _ => (base_data, base_pic, base_mvf),
+            _ => (base_data, base_pic, base_mvf, base_deblock),
         };
+        // The header signals the offsets the emitted encode chose.
+        sh.beta_offset = deblock.0;
+        sh.tc_offset = deblock.1;
 
-        // Slice segment header, with the weight table the analysis pass chose.
+        // Shared slice segment header fields (7.3.6.1): every independent
+        // segment of this picture repeats them, with the weight table chosen
+        // above. The first flag and the segment address are written per
+        // segment by `assemble_slices`.
         let mut bw = BitWriter::with_capacity(32);
-        bw.put_bit(true); // first_slice_segment_in_pic_flag
-        bw.put_ue(pps_id); // slice_pic_parameter_set_id
         bw.put_ue(match slice_type {
             SliceType::B => 0,
             SliceType::P => 1,
@@ -3633,7 +4441,13 @@ impl HevcEncoder {
         }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
-        bw.byte_alignment();
+        self.write_deblock_header(&mut bw, sh.disable_deblocking_filter_flag, deblock);
+        let header = SliceHeaderPlan {
+            irap: false,
+            pps_id,
+            addr_bits: slice_addr_bits(ctb_count),
+            tail: bw,
+        };
 
         // slice_data/recon/mvf came from the winning candidate above: the
         // encode that was compared is the encode that is emitted.
@@ -3641,9 +4455,7 @@ impl HevcEncoder {
         self.use_weighted_pps = pps_id == 1;
         self.finish_picture(recon, poc, slice_type, mvf, rpl);
 
-        let mut out = bw.into_bytes();
-        out.extend_from_slice(&slice_data);
-        out
+        assemble_slices(&header, &self.slice_starts, slice_data)
     }
 
     /// Code one picture of the stream and return its packet.
@@ -3670,7 +4482,7 @@ impl HevcEncoder {
         }
         #[cfg(test)]
         self.qp_trace.push(self.qp);
-        let (slice_rbsp, nal_type) = match kind {
+        let (slice_rbsps, nal_type) = match kind {
             SliceType::I => (self.idr_slice_rbsp(&planes, poc), NAL_TYPE_IDR_W_RADL),
             SliceType::P => {
                 let before = self.ref_before(poc).ok_or(Error::InvalidData)?;
@@ -3689,8 +4501,9 @@ impl HevcEncoder {
             }
         };
 
+        let slice_len: usize = slice_rbsps.iter().map(Vec::len).sum();
         let mut data = Vec::with_capacity(
-            self.vps_rbsp.len() + self.sps_rbsp.len() + self.pps_rbsp.len() + slice_rbsp.len() + 64,
+            self.vps_rbsp.len() + self.sps_rbsp.len() + self.pps_rbsp.len() + slice_len + 64,
         );
         // Parameter sets precede IDR pictures only: repeating them before an
         // inter picture would make decoders treat the SPS as a new sequence
@@ -3709,7 +4522,10 @@ impl HevcEncoder {
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_PPS, pps));
             self.pps_weighted_sent = true;
         }
-        data.extend_from_slice(&nal_to_annexb(nal_type, &slice_rbsp));
+        // One VCL NAL unit per slice segment of the picture.
+        for rbsp in &slice_rbsps {
+            data.extend_from_slice(&nal_to_annexb(nal_type, rbsp));
+        }
 
         // The coded size includes parameter sets on IDR pictures, as it
         // would in the stream a muxer writes.
@@ -3935,8 +4751,11 @@ mod tests {
     }
 
     /// Compare the decoded visible samples with the encoder's last
-    /// reconstruction, plane by plane.
-    fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3]) {
+    /// reconstruction, plane by plane. The reconstruction planes cover the
+    /// whole coded picture, so the visible region is read with the coded
+    /// luma stride (`coded_width`), which may exceed the visible width when
+    /// the source is not CTB-aligned.
+    fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3], coded_width: u32) {
         let v = dec.video().unwrap();
         for c in 0..3 {
             let p = &v.planes[c];
@@ -3944,10 +4763,11 @@ mod tests {
             let shift = usize::from(c > 0);
             let w = (v.width as usize) >> shift;
             let h = (v.height as usize) >> shift;
+            let stride = (coded_width as usize) >> shift;
             for y in 0..h {
                 for x in 0..w {
                     let dv = bytes[p.offset + y * p.linesize + x];
-                    let rv = recon[c][y * w + x];
+                    let rv = recon[c][y * stride + x];
                     assert_eq!(dv, rv, "plane {c} ({x},{y})");
                 }
             }
@@ -3962,7 +4782,59 @@ mod tests {
         let mut enc = HevcEncoder::new(&builder(64, 48, 26)).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+    }
+
+    /// Squared error of the source against a reconstruction, all planes.
+    fn recon_sse(f: &Frame, recon: &[Vec<u8>; 3]) -> u64 {
+        let v = f.video().unwrap();
+        let mut sse = 0u64;
+        for (c, p) in v.planes.iter().enumerate() {
+            let shift = usize::from(c > 0);
+            let w = (v.width as usize) >> shift;
+            let h = (v.height as usize) >> shift;
+            let bytes = p.buffer.data();
+            for y in 0..h {
+                for x in 0..w {
+                    let a = i32::from(bytes[p.offset + y * p.linesize + x]);
+                    let b = i32::from(recon[c][y * w + x]);
+                    sse += ((a - b) * (a - b)) as u64;
+                }
+            }
+        }
+        sse
+    }
+
+    /// The offset search minimises the deblocked SSD, so it can never lose
+    /// to the fixed zero offsets, and the signalled offsets must still decode
+    /// to the encoder's own reconstruction.
+    #[test]
+    fn deblock_search_never_loses_to_fixed_offsets() {
+        let content = |x: u32, y: u32| ((x * 5 + y * 11) % 256) as u8;
+        let mut fixed_b = builder(64, 48, 32);
+        fixed_b.options.set("deblock_search", "0");
+        let mut fixed = HevcEncoder::new(&fixed_b).unwrap();
+        let fixed_data = encode_packet(&mut fixed, &frame(64, 48, content));
+        let fixed_sse = recon_sse(&frame(64, 48, content), fixed.last_recon.as_ref().unwrap());
+
+        let mut searched = HevcEncoder::new(&builder(64, 48, 32)).unwrap();
+        let searched_data = encode_packet(&mut searched, &frame(64, 48, content));
+        let searched_sse = recon_sse(
+            &frame(64, 48, content),
+            searched.last_recon.as_ref().unwrap(),
+        );
+        eprintln!(
+            "fixed SSE {fixed_sse} ({} bytes), searched SSE {searched_sse} ({} bytes)",
+            fixed_data.len(),
+            searched_data.len()
+        );
+        assert!(searched_sse <= fixed_sse);
+        let dec = decode(&searched_data);
+        assert_recon_matches(
+            &dec,
+            searched.last_recon.as_ref().unwrap(),
+            searched.params.width,
+        );
     }
 
     /// A residual quadtree split must keep the encoder's prediction loop
@@ -3976,8 +4848,53 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
         }
+    }
+
+    /// Larger coding tree blocks (and a capped split search) must keep the
+    /// encoder's prediction loop bit-identical with the decoder.
+    #[test]
+    fn ctu_size_reconstruction_matches_decoder() {
+        for ctu in [32u32, 64] {
+            for (w, h) in [(64u32, 64u32), (128, 96), (48, 40)] {
+                for depth in ["0", "1", "9"] {
+                    let f = frame(w, h, |x, y| ((x * 7 + y * 13) % 256) as u8);
+                    let mut b = builder(w, h, 26);
+                    b.options.set("ctu_size", ctu.to_string());
+                    b.options.set("max_cu_depth", depth);
+                    let mut enc = HevcEncoder::new(&b).unwrap();
+                    let data = encode_packet(&mut enc, &f);
+                    let dec = decode(&data);
+                    assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+                }
+            }
+        }
+    }
+
+    /// Full-RD intra mode decision must keep the prediction loop bit-exact.
+    #[test]
+    fn intra_rd_reconstruction_matches_decoder() {
+        for (w, h) in [(16u32, 16u32), (32, 16), (16, 32), (32, 32), (64, 48)] {
+            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+            let mut b = builder(w, h, 26);
+            b.options.set("intra_rd", "full");
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+        }
+    }
+
+    /// `rem_intra_luma_pred_mode` removes the MPM modes from the alphabet.
+    #[test]
+    fn rem_mode_skips_mpm_values() {
+        let cands = [5u8, 1, 26];
+        assert_eq!(SliceCoder::rem_mode(0, cands), 0);
+        assert_eq!(SliceCoder::rem_mode(1, cands), 1); // MPM itself: not coded this way
+        assert_eq!(SliceCoder::rem_mode(2, cands), 1);
+        assert_eq!(SliceCoder::rem_mode(7, cands), 5);
+        assert_eq!(SliceCoder::rem_mode(34, cands), 31);
     }
 
     /// The 8x8 -> 4x4 split carries chroma at the last 4x4 child; the
@@ -3991,7 +4908,7 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
         }
     }
 
@@ -4004,7 +4921,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&builder(64, 48, 34)).unwrap();
         let packets = [encode_packet(&mut enc, &f1), encode_packet(&mut enc, &f2)];
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The prediction loop of a B GOP must still match the decoder sample for
@@ -4028,7 +4945,7 @@ mod tests {
             packets.push(p.data.data().to_vec());
         }
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// Weighted prediction keeps the prediction loop bit-identical with the
@@ -4050,7 +4967,7 @@ mod tests {
             encode_packet(&mut enc, &f3),
         ];
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The same bit-identity for a B GOP with weighted bi-prediction.
@@ -4073,7 +4990,7 @@ mod tests {
             packets.push(p.data.data().to_vec());
         }
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// The estimated table carries a fitted global gain and offset.
@@ -4129,7 +5046,7 @@ mod tests {
         // the trailing B pictures are drained as P anchors.
         assert_eq!(qps, [30, 30, 30, 32, 34, 30, 30, 32, 34, 30, 30, 30]);
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, &recon);
+        assert_recon_matches(&dec, &recon, b.width);
     }
 
     /// The measured default allocation: the first B of a mini-GOP 2 QP above
@@ -4141,7 +5058,47 @@ mod tests {
         let (packets, qps, recon) = encode_qp_trace(&b);
         assert_eq!(qps, [30, 29, 32, 34, 34, 29, 32, 34, 34, 29, 29, 29]);
         let dec = decode_packets(&packets);
-        assert_recon_matches(&dec, &recon);
+        assert_recon_matches(&dec, &recon, b.width);
+    }
+
+    /// The `refs` option sets the reference depth: the default is two past
+    /// references, 1 and 3 change the stream, and every picture still
+    /// reconstructs exactly like the decoder.
+    #[test]
+    fn refs_option_selects_reference_depth() {
+        let f = |t: u32| {
+            frame(64, 48, move |x, y| {
+                ((x * (5 + t) + y * 11 + t * 17) % 256) as u8
+            })
+        };
+        let encode = |refs: Option<&str>| -> Vec<Vec<u8>> {
+            let mut b = builder(64, 48, 30);
+            if let Some(r) = refs {
+                b.options.set("refs", r);
+            }
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let mut packets = Vec::new();
+            for t in 0..10 {
+                enc.send_frame(Some(&f(t))).unwrap();
+                while let Ok(p) = enc.receive_packet() {
+                    packets.push(p.data.data().to_vec());
+                }
+            }
+            enc.send_frame(None).unwrap();
+            while let Ok(p) = enc.receive_packet() {
+                packets.push(p.data.data().to_vec());
+            }
+            packets
+        };
+        let default = encode(None);
+        let two = encode(Some("2"));
+        assert_eq!(default, two, "the default is two references");
+        let one = encode(Some("1"));
+        let three = encode(Some("3"));
+        assert_ne!(one, default, "refs=1 must drop the second reference");
+        assert_ne!(three, default, "refs=3 must add a third reference");
+        decode_packets(&one);
+        decode_packets(&three);
     }
 
     /// A lower QP must reconstruct closer to the source than a higher one.
@@ -4194,7 +5151,7 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
             let v = dec.video().unwrap();
             let src = f.video().unwrap();
             let mut sse = 0u64;
@@ -4282,7 +5239,7 @@ mod tests {
         let mut enc = HevcEncoder::new(&b).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
     }
 
     /// SAO and PCM fallback in the same picture: PCM CTBs are restored by the
@@ -4296,6 +5253,210 @@ mod tests {
         let mut enc = HevcEncoder::new(&b).unwrap();
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
-        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+    }
+
+    /// The rate probe must price a residual block exactly like the real
+    /// CABAC writer spends bits on it, context adaptation included.
+    #[test]
+    fn rate_probe_matches_real_residual_coding() {
+        let qp = 32;
+        let mut ctx = [0u8; HEVC_CONTEXTS];
+        for (i, &init) in INIT_VALUES[0].iter().enumerate() {
+            ctx[i] = init_context(init, qp);
+        }
+        let mut levels = vec![0i32; 16 * 16];
+        for (pos, level) in [
+            (0usize, 3i32),
+            (5, -1),
+            (17, 2),
+            (90, 7),
+            (200, -4),
+            (255, 1),
+        ] {
+            levels[pos] = level;
+        }
+        let info = coeff::analyse(&levels, 4, ScanType::Diag).expect("non-zero block");
+        let cabac = CabacEncoder::new();
+        let start = cabac.pending_cost();
+        let mut probe = RateProbe::new(&cabac, ctx, None);
+        let block = CodedBlock {
+            levels: levels.clone(),
+            info: Some(info),
+            transform_skip: false,
+            recon: Vec::new(),
+        };
+        let estimated = probe.residual(&block, 0, 4, ScanType::Diag);
+
+        let mut bw = BitWriter::default();
+        let mut real_cabac = cabac;
+        let mut real_ctx = ctx;
+        coeff::encode_residual(
+            &mut bw,
+            &mut real_cabac,
+            &mut real_ctx,
+            &levels,
+            &ResidualParams {
+                c_idx: 0,
+                log2_trafo_size: 4,
+                scan_idx: ScanType::Diag,
+                transform_skip_enabled: false,
+                log2_max_transform_skip_block_size: 0,
+                transform_skip: false,
+            },
+            &info,
+        );
+        let real = bw.bits_written() as f64 + (real_cabac.pending_cost() - start);
+        assert!(
+            (estimated - real).abs() < 1e-9,
+            "probe estimated {estimated} bits, writer spent {real}"
+        );
+    }
+
+    /// Split an Annex B packet into NAL units (two-byte header included).
+    fn nal_units(annexb: &[u8]) -> Vec<Vec<u8>> {
+        oxmpeg_codec_hevc_ps::annex_b_split(annexb)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// Number of VCL NAL units (one per slice segment) in a packet.
+    fn vcl_count(annexb: &[u8]) -> usize {
+        nal_units(annexb)
+            .iter()
+            .filter(|nal| {
+                oxmpeg_codec_hevc_ps::parse_nal_header(nal)
+                    .is_ok_and(|(h, _)| h.nal_unit_type.is_vcl())
+            })
+            .count()
+    }
+
+    /// `slices` splits a picture into independent slice segments along CTB
+    /// rows: each picture carries `min(slices, CTB rows)` VCL NAL units and
+    /// every stream still reconstructs exactly like the decoder.
+    #[test]
+    fn slice_segmentation_reconstruction_matches_decoder() {
+        for (w, h) in [(64u32, 48u32), (32, 64)] {
+            for slices in [1i64, 2, 4] {
+                let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+                let mut b = builder(w, h, 26);
+                b.options.set("slices", slices.to_string());
+                let mut enc = HevcEncoder::new(&b).unwrap();
+                let ctb_rows = i64::from(enc.params.ctb_height);
+                let data = encode_packet(&mut enc, &f);
+                let dec = decode(&data);
+                assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+                assert_eq!(
+                    vcl_count(&data),
+                    slices.min(ctb_rows) as usize,
+                    "{w}x{h} slices={slices}"
+                );
+            }
+        }
+    }
+
+    /// Slice segmentation holds for P and B pictures (and weighted slices,
+    /// whose weight table each segment repeats): every picture of the
+    /// sequence reconstructs exactly like the decoder.
+    #[test]
+    fn multi_slice_inter_reconstruction_matches_decoder() {
+        for (bframes, weighted) in [("2", "0"), ("0", "1"), ("2", "1")] {
+            let mut b = builder(64, 48, 30);
+            b.options.set("bframes", bframes);
+            b.options.set("weighted_pred", weighted);
+            b.options.set("slices", "2");
+            let (packets, _, recon) = encode_qp_trace(&b);
+            let dec = decode_packets(&packets);
+            assert_recon_matches(&dec, &recon, b.width);
+            // Every coded picture carries two slice segments (2 CTB rows,
+            // split as row 0 | row 1).
+            for packet in &packets {
+                assert_eq!(
+                    vcl_count(packet),
+                    2,
+                    "bframes={bframes} weighted={weighted}"
+                );
+            }
+        }
+    }
+
+    /// The slice segment headers of an IDR and a P picture parse back with the
+    /// expected segment addresses (the first CTB of each row group), no
+    /// dependent segments, and the picture-level fields repeated per segment.
+    #[test]
+    fn slice_headers_parse_with_row_addresses() {
+        use oxmpeg_codec_hevc_ps::{
+            ParamSets, SliceHeaderParams, SliceType as PsSliceType, annex_b_split, ebsp_to_rbsp,
+            parse_nal_header,
+        };
+
+        let f = |t: u32| frame(64, 48, move |x, y| ((x * (5 + t) + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("slices", "2");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = [
+            encode_packet(&mut enc, &f(0)),
+            encode_packet(&mut enc, &f(1)),
+        ];
+
+        let mut ps = ParamSets::new();
+        let mut prev_sh = None;
+        let mut parsed = Vec::new();
+        for packet in &packets {
+            let mut pic = Vec::new();
+            for nal in annex_b_split(packet) {
+                let (header, ebsp) = parse_nal_header(nal).unwrap();
+                if !header.nal_unit_type.is_vcl() {
+                    ps.decode_nal(nal).unwrap();
+                    continue;
+                }
+                let rbsp = ebsp_to_rbsp(ebsp);
+                let sh = ps
+                    .parse_slice_header(
+                        &rbsp,
+                        0,
+                        header,
+                        SliceHeaderParams {
+                            poc_tid0: 0,
+                            last_eos: false,
+                            slice_initialized: prev_sh.is_some(),
+                            prev_sh: prev_sh.as_ref(),
+                        },
+                    )
+                    .unwrap();
+                pic.push(sh.clone());
+                prev_sh = Some(sh);
+            }
+            parsed.push(pic);
+        }
+
+        // 64x48 is 2x2 CTBs; two segments cover row 0 then row 1, in both
+        // the IDR and the P picture.
+        assert_eq!(parsed.len(), 2);
+        for (idx, pic) in parsed.iter().enumerate() {
+            assert_eq!(pic.len(), 2, "picture {idx}");
+            for (k, sh) in pic.iter().enumerate() {
+                assert_eq!(
+                    sh.first_slice_in_pic_flag,
+                    k == 0,
+                    "picture {idx} segment {k}"
+                );
+                assert!(!sh.dependent_slice_segment_flag);
+                assert_eq!(sh.slice_segment_addr, if k == 0 { 0 } else { 2 });
+                assert_eq!(sh.slice_addr, sh.slice_segment_addr);
+                assert_eq!(
+                    sh.slice_type,
+                    if idx == 0 {
+                        PsSliceType::I
+                    } else {
+                        PsSliceType::P
+                    }
+                );
+                // All segments of a picture share the picture-level state.
+                assert_eq!(sh.poc, pic[0].poc);
+                assert_eq!(sh.slice_qp, pic[0].slice_qp);
+            }
+        }
     }
 }

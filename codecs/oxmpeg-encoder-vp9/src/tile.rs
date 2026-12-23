@@ -23,7 +23,7 @@ use oxmpeg_codec_vp9::header::FrameHeader;
 use oxmpeg_codec_vp9::loopfilter::loop_filter_frame;
 use oxmpeg_codec_vp9::mvs::{MvSearchCtx, find_ref_mvs};
 use oxmpeg_codec_vp9::prob::{CoefProbArray, CountContext};
-use oxmpeg_codec_vp9::quant::get_ac_quant;
+use oxmpeg_codec_vp9::quant::{get_ac_quant, get_dc_quant};
 use oxmpeg_codec_vp9::recon::{FrameBuffer, Plane};
 use oxmpeg_codec_vp9::refs::MvRefPair;
 use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode, ProbContext, TxSize};
@@ -142,11 +142,18 @@ struct FrameParams<'a> {
     tx8p: [u8; 2],
     tx16p: [[u8; 2]; 2],
     tx32p: [[u8; 3]; 2],
-    /// Distortion per bit for the partition and mode searches
-    /// (`0.85 * ac_q^2`).
+    /// Distortion per bit for the partition and mode searches.
     lambda: f64,
     /// Lambda scale (percent) for the transform-size decision.
     tx_lambda_pct: u32,
+    /// Force the 64x64 root to split into 32x32 quadrants (the `sb_size = 32`
+    /// option). VP9 has no superblock-size field in the bitstream, so this is
+    /// the closest legal 32x32-superblock emulation: the tile grid is still
+    /// 64x64, but no block larger than 32x32 is coded.
+    force_sb32: bool,
+    /// Whether the partition planner uses the exact RD block search for each
+    /// candidate cost (instead of the cheap prediction-SSE ranking).
+    part_rd: u64,
 }
 
 /// Maximum transform size per block size, indexed by `BlockSize`
@@ -255,6 +262,29 @@ fn write_tx_size(
     }
 }
 
+/// Distortion-per-bit weight for the partition and mode searches.
+///
+/// `mode == 0` keeps the legacy heuristic `0.85 * ac_quant(qp)^2`.
+///
+/// `mode == 1` applies libvpx's lambda scaled to this encoder's units.
+/// libvpx computes `rdmult = dc_quant^2 * (factor + 0.001 * qindex)` with
+/// `factor` 4.35 for key frames, 4.25 for golden-frame refreshes and 4.15
+/// otherwise, then compares candidates with
+/// `RDCOST = rate_512 * rdmult / 2^9 + dist * 2^7`, where `rate_512` is the
+/// cost in units of 1/512 bit and `dist = 16 * SSE`. Rearranged to
+/// `SSE + rate * lambda` that is `lambda = rdmult / (16 * 2^7)`. Golden frames
+/// use the inter factor here; the encoder never refreshes golden outside a
+/// small fraction of frames and the difference is 2.4%.
+fn rd_lambda_sse_per_bit(qp: u8, is_keyframe: bool, mode: u64) -> f64 {
+    if mode == 1 {
+        let q = f64::from(get_dc_quant(qp, 0, 8));
+        let factor = if is_keyframe { 4.35 } else { 4.15 };
+        (q * q * (factor + 0.001 * f64::from(qp))) / 2048.0
+    } else {
+        0.85 * f64::from(get_ac_quant(qp, 0, 8)).powi(2)
+    }
+}
+
 /// Write the tile bitstream for one frame.
 ///
 /// `inter` selects the frame type: `None` writes an intra keyframe, `Some`
@@ -269,6 +299,9 @@ pub(crate) fn write_tile(
     src: &SourceFrame<'_>,
     tx_select: bool,
     tx_lambda_pct: u32,
+    sb_size: u32,
+    rd_lambda: u64,
+    part_rd: u64,
     inter: Option<&InterFrame<'_>>,
     prob: &ProbContext,
     coef: &CoefProbArray,
@@ -314,8 +347,10 @@ pub(crate) fn write_tile(
         tx8p: probs.tx8p,
         tx16p: probs.tx16p,
         tx32p: probs.tx32p,
-        lambda: 0.85 * f64::from(get_ac_quant(qp, 0, 8)).powi(2),
+        lambda: rd_lambda_sse_per_bit(qp, is_keyframe, rd_lambda),
         tx_lambda_pct,
+        force_sb32: sb_size == 32,
+        part_rd,
     };
 
     let mut blocks: Vec<BlockRec> = Vec::new();
@@ -324,8 +359,8 @@ pub(crate) fn write_tile(
         for sb_col in 0..sb_cols {
             let base = st.clone();
             let (plan, _) = plan_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0);
-            // The search ran with cheap block coding; re-code the chosen
-            // plan for real so every leaf gets the full mode search.
+            // The search may have run with cheap block coding; re-code the
+            // chosen plan for real so every leaf gets the full mode search.
             st = base;
             emit_sb(
                 &mut st,
@@ -537,8 +572,52 @@ fn plan_sb(
     if bl == 3 {
         // 8x8 is the leaf level: always a full partition tree, always NONE.
         st.be.put(false, p[0]);
-        let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true, false, None);
+        let cost = write_block(
+            st,
+            fp,
+            row,
+            col,
+            bs_from_bl_bp(bl, 0),
+            fp.part_rd == 0,
+            false,
+            None,
+        );
         return (Plan::Blocks(BlockPartition::None), cost);
+    }
+
+    if bl == 0 && fp.force_sb32 {
+        // Forced 32x32 root: code SPLIT and search each quadrant the decoder
+        // can read at this position, never considering a 64x64 or 64x32/32x64
+        // block.
+        let bits_before = st.be.output_bits();
+        let coords: Vec<(usize, usize)> = if col + hbs < cols && row + hbs < rows {
+            write_partition(&mut st.be, &p, BlockPartition::Split);
+            vec![
+                (row, col),
+                (row, col + hbs),
+                (row + hbs, col),
+                (row + hbs, col + hbs),
+            ]
+        } else if col + hbs < cols {
+            st.be.put(true, p[1]);
+            vec![(row, col), (row, col + hbs)]
+        } else if row + hbs < rows {
+            st.be.put(true, p[2]);
+            vec![(row, col), (row + hbs, col)]
+        } else {
+            // Corner: SPLIT is forced and only the top-left child exists.
+            let (plan, cost) = plan_sb(st, fp, row, col, bl + 1);
+            return (Plan::Split(vec![plan]), cost);
+        };
+        let mut total = Cost::default();
+        let mut plans = Vec::with_capacity(coords.len());
+        for (r, c) in coords {
+            let (plan, child) = plan_sb(st, fp, r, c, bl + 1);
+            plans.push(plan);
+            total = total.merge(child);
+        }
+        total.bits = st.be.output_bits() - bits_before;
+        return (Plan::Split(plans), total);
     }
 
     // Candidate partitions and the child coordinates each one covers.
@@ -596,7 +675,17 @@ fn plan_sb(
             }
             (Plan::Split(plans), total)
         } else {
-            let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true, false, None);
+            let cost = write_partition_blocks(
+                &mut trial,
+                fp,
+                row,
+                col,
+                bl,
+                bp,
+                fp.part_rd == 0,
+                false,
+                None,
+            );
             (Plan::Blocks(bp), cost)
         };
         // Charge the partition tree symbols to this candidate: the child
@@ -2260,49 +2349,107 @@ mod tests {
     #[test]
     fn closed_loop_reconstruction_matches_decoder() {
         for (width, height) in [(320usize, 240usize), (322, 242), (65, 65), (96, 96)] {
-            let (y, u, v) = gradient(width, height);
-            let src = source(&y, &u, &v, width, height);
-            let qp = 60u8;
-            let tile = write_tile(
-                width as u32,
-                height as u32,
-                qp,
-                &src,
-                true,
-                100,
-                None,
-                &default_prob_context(),
-                &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
-            );
-            let frame = decode_frame(
-                width as u32,
-                height as u32,
-                qp,
-                &tile.data,
-                tile.filter_level,
-            );
-            let video = frame.video().unwrap();
+            check_closed_loop(width, height, true, 64, 0);
+        }
+    }
 
-            let uv_w = width.div_ceil(2);
-            let uv_h = height.div_ceil(2);
-            for (index, pw, ph) in [(0usize, width, height), (1, uv_w, uv_h), (2, uv_w, uv_h)] {
-                let plane = &video.planes[index];
-                let (recon, stride) = match index {
-                    0 => (&tile.recon.y, tile.recon.y.stride),
-                    1 => (&tile.recon.u, tile.recon.u.stride),
-                    _ => (&tile.recon.v, tile.recon.v.stride),
-                };
-                for row in 0..ph {
-                    for x in 0..pw {
-                        let dec = plane.buffer.data()[plane.offset + row * plane.linesize + x];
-                        let enc = recon.data[row * stride + x];
-                        assert_eq!(
-                            dec, enc,
-                            "{width}x{height} plane {index} mismatch at ({x}, {row}): decoder {dec}, encoder {enc}"
-                        );
-                    }
+    /// The same closed-loop check with the partition planner running the exact
+    /// RD block search.
+    #[test]
+    fn closed_loop_reconstruction_matches_decoder_with_rd_planning() {
+        for (width, height) in [(65usize, 65usize), (96, 96)] {
+            check_closed_loop(width, height, true, 64, 1);
+        }
+    }
+
+    /// Encode one gradient frame with the given search options, decode it and
+    /// compare the encoder's closed-loop reference against the decoder output.
+    fn check_closed_loop(width: usize, height: usize, tx_select: bool, sb_size: u32, part_rd: u64) {
+        let (y, u, v) = gradient(width, height);
+        let src = source(&y, &u, &v, width, height);
+        let qp = 60u8;
+        let tile = write_tile(
+            width as u32,
+            height as u32,
+            qp,
+            &src,
+            tx_select,
+            100,
+            sb_size,
+            0,
+            part_rd,
+            None,
+            &default_prob_context(),
+            &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
+        );
+        let frame = decode_frame(
+            width as u32,
+            height as u32,
+            qp,
+            &tile.data,
+            tile.filter_level,
+        );
+        let video = frame.video().unwrap();
+
+        let uv_w = width.div_ceil(2);
+        let uv_h = height.div_ceil(2);
+        for (index, pw, ph) in [(0usize, width, height), (1, uv_w, uv_h), (2, uv_w, uv_h)] {
+            let plane = &video.planes[index];
+            let (recon, stride) = match index {
+                0 => (&tile.recon.y, tile.recon.y.stride),
+                1 => (&tile.recon.u, tile.recon.u.stride),
+                _ => (&tile.recon.v, tile.recon.v.stride),
+            };
+            for row in 0..ph {
+                for x in 0..pw {
+                    let dec = plane.buffer.data()[plane.offset + row * plane.linesize + x];
+                    let enc = recon.data[row * stride + x];
+                    assert_eq!(
+                        dec, enc,
+                        "{width}x{height} plane {index} mismatch at ({x}, {row}): decoder {dec}, encoder {enc} (tx_select {tx_select}, part_rd {part_rd})"
+                    );
                 }
             }
         }
+    }
+
+    /// `sb_size = 32` forces the 64x64 root to SPLIT: every superblock codes
+    /// SPLIT at block level 0 and no other partition type.
+    #[test]
+    fn sb_size_32_forces_root_split() {
+        let (width, height) = (320usize, 240usize);
+        let (y, u, v) = gradient(width, height);
+        let src = source(&y, &u, &v, width, height);
+        let tile = write_tile(
+            width as u32,
+            height as u32,
+            60,
+            &src,
+            true,
+            100,
+            32,
+            0,
+            0,
+            None,
+            &default_prob_context(),
+            &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
+        );
+        let level0 = &tile.counts.partition[0][0];
+        let split: u32 = level0
+            .iter()
+            .map(|c| c[BlockPartition::Split as usize])
+            .sum();
+        let other: u32 = level0
+            .iter()
+            .flat_map(|c| {
+                c.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != BlockPartition::Split as usize)
+                    .map(|(_, n)| *n)
+            })
+            .sum();
+        let superblocks = width.div_ceil(64) * height.div_ceil(64);
+        assert_eq!(split, superblocks as u32);
+        assert_eq!(other, 0);
     }
 }

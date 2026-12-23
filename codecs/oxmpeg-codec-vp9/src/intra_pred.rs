@@ -79,7 +79,7 @@ fn dst_idx(x: usize, y: usize, stride: usize) -> usize {
 /// * `stride` — row stride of `dst`.
 /// * `above` — row of `size` pixels immediately above the block.
 /// * `left` — column of `size` pixels to the left of the block, stored in
-///   bottom-to-top order (left[0] is the bottom-left pixel).
+///   bottom-to-top order (`left[0]` is the bottom-left pixel).
 /// * `top_left` — the single pixel at position (row-1, col-1) relative to the block.
 /// * `mode` — intra prediction mode.
 /// * `size` — block dimension in pixels (4, 8, 16, or 32).

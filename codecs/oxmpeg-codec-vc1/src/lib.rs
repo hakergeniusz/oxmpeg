@@ -1,29 +1,46 @@
 #![forbid(unsafe_code)]
-//! VC-1 / WMV3 decoder, pure Rust (milestone M1: headers only).
+//! VC-1 / WMV3 decoder, pure Rust (headers, intra pictures, P pictures).
 //!
 //! FFmpeg references: `libavcodec/vc1.c` (sequence/entry-point/frame
-//! headers), `libavcodec/vc1dec.c` (frame dispatch, extradata),
-//! `libavcodec/vc1_common.h` (profiles, start codes),
+//! headers, bitplanes), `libavcodec/vc1dec.c` (frame dispatch,
+//! extradata), `libavcodec/vc1_common.h` (profiles, start codes),
 //! `libavcodec/vc1data.c` (quantizer / bfraction / aspect tables),
+//! `libavcodec/vc1_block.c` (intra/inter MB/block VLC decode),
+//! `libavcodec/vc1_pred.c` (DC/MV prediction),
+//! `libavcodec/vc1_mc.c` (motion compensation),
+//! `libavcodec/vc1_loopfilter.c` (overlap smoothing, loop filter),
+//! `libavcodec/vc1dsp.c` (8x8 integer transform, overlap, loop filter),
 //! `libavcodec/unary.h` + `get_bits.h` (`get_unary`, `decode012`).
 //! LGPL-2.1-or-later; no FFI, no bindgen.
 //!
-//! M1 scope: sequence header (Simple/Main/Complex + Advanced), entry
-//! point, and the common part of the frame header up to the quantizer
-//! fields. Pixel decoding (bitplanes, VLC/MB layer, IDCT, motion
-//! compensation, loop filter) is not implemented yet - see
-//! `VC1_M0.md` for the milestone plan. `WNV1` is a separate codec
-//! (`wnv1dec.c`) and is out of scope here.
+//! Scope: progressive I/BI pictures (Simple/Main with RES_FASTTX,
+//! Advanced progressive) and progressive P pictures - bitplanes,
+//! MB CBP/DC/AC VLC, DC/AC prediction, 8x8/8x4/4x8/4x4 inverse
+//! transforms, overlap smoothing, the in-loop deblocking filter for
+//! loop-filtered pictures, motion-vector prediction, 1MV/4MV motion
+//! compensation (half-pel and VC-1 bicubic quarter-pel), intensity
+//! compensation. B pictures, interlaced/field pictures, slices,
+//! intrax8 (x8_type) and the Simple/Main non-fasttx simple-IDCT path
+//! are clean-unsupported (no frame produced) - see `VC1_M0.md`.
+//! `WNV1` is a separate codec (`wnv1dec.c`) and is out of scope here.
 
 use inventory as _;
 use oxmpeg_codec as _;
 use oxmpeg_core as _;
 
+pub mod bitplane;
 pub mod bitreader;
 pub mod decoder;
+pub mod dsp;
 pub mod headers;
+pub mod inter;
+pub mod intertables;
+pub mod intra;
+pub mod mc;
 pub mod startcode;
 pub mod tables;
+pub mod vlc;
+pub mod vlctables;
 
 pub use bitreader::BitReader;
 pub use decoder::Vc1Decoder;

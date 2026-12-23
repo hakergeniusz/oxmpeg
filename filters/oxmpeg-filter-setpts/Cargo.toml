@@ -1,0 +1,18 @@
+[package]
+name = "oxmpeg-filter-setpts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Set presentation timestamps filter (FFmpeg vf_setpts/af_setpts port)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

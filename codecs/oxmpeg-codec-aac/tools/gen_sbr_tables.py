@@ -5,7 +5,7 @@ aacdec_tab.c into Rust.
 These are the ISO/IEC 14496-3 SBR QMF window, noise and Huffman tables; the
 same numbers appear in the specification.  Run against an FFmpeg checkout:
 
-    python3 gen_sbr_tables.py /var/cache/zstd5/aac1/ffsrc out.rs
+    python3 gen_sbr_tables.py FFmpeg/libavcodec out.rs
 """
 import re
 import sys

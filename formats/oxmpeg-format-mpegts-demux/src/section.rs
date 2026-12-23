@@ -9,6 +9,7 @@ pub enum SectionKind {
     Pat,
     Pmt,
     Sdt,
+    Eit,
 }
 
 /// `MpegTSSectionFilter` in FFmpeg `mpegts.c` (the fields used here).
@@ -34,6 +35,15 @@ impl SectionFilter {
             last_crc: 0,
             check_crc,
         }
+    }
+
+    /// Forget the last section version/CRC, so the next identical section is
+    /// processed again. FFmpeg does this after a seek (`last_ver = -1` in
+    /// `handle_packets()`), where the demuxer may have jumped past a PMT
+    /// update.
+    pub fn reset(&mut self) {
+        self.last_ver = None;
+        self.last_crc = 0;
     }
 
     /// `skip_identical()` in FFmpeg `mpegts.c`.

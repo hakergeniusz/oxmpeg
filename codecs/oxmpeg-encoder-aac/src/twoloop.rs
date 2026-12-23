@@ -228,7 +228,7 @@ pub fn codebook_trellis_rate(
 ///
 /// `pns` mirrors `s->options.pns`: it gates the noise-band bit estimate and
 /// the band-zeroing pass, which rely on `can_pns` from
-/// [`crate::pns::mark_pns`].
+/// `crate::pns::mark_pns`.
 #[allow(clippy::too_many_arguments)]
 pub fn search_for_quantizers_twoloop(
     sce: &mut SingleChannelElement,
@@ -937,8 +937,8 @@ pub(crate) fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
         for g in 0..sce.num_swb {
             let idx = w * 16 + g;
             if sce.zeroes[idx] == 0 && sce.band_type[idx] < 12 {
+                nextband[prevband as usize] = idx as u8;
                 prevband = idx as u8;
-                nextband[prevband as usize] = prevband;
             }
         }
         w += sce.group_len[w] as usize;

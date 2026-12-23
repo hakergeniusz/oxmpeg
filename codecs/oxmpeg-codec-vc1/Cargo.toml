@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pure-Rust VC-1 / WMV3 sequence, entry-point and frame-header parsing (M1, no pixel decoding yet)"
+description = "Pure-Rust VC-1 / WMV3 decoder: sequence/entry/frame headers (M1) and progressive intra pixel decoding (M2)"
 repository.workspace = true
 publish = false
 

@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-format-mjpeg-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raw MJPEG/JPEG still-image muxer for oxmpeg"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-encoder-mjpeg = { workspace = true }
+oxmpeg-codec-mjpeg = { workspace = true }
+
+[lints]
+workspace = true

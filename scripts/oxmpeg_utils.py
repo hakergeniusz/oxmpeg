@@ -25,10 +25,10 @@ from pathlib import Path
 
 # ── Shared build lock ────────────────────────────────────────────────────────
 #
-# All agents on this machine serialize heavy cargo builds through one flock
-# file (scripts/agent_env.sh, AGENTS.md). Anything that can rebuild a shared
-# binary must take the same lock, or it competes with another agent's build for
-# CPU/RAM and silently replaces the binary that build is measuring.
+# Agents sharing one machine can serialize heavy cargo builds through one flock
+# file (set OXMPEG_BUILD_LOCK). Anything that can rebuild a shared binary must
+# take the same lock, or it competes for CPU/RAM and silently replaces the
+# binary another build is measuring.
 
 try:
     import fcntl
@@ -44,9 +44,6 @@ def _shared_build_lock_path() -> Path:
     override = os.environ.get("OXMPEG_BUILD_LOCK")
     if override:
         return Path(override)
-    shared = Path("/var/cache/zstd5/.build-slot.lock")
-    if shared.parent.is_dir():
-        return shared
     return Path(tempfile.gettempdir()) / "oxmpeg-build.lock"
 
 
@@ -71,7 +68,7 @@ def _lock_fd_held_here(lock_path: Path) -> int | None:
 
 @contextlib.contextmanager
 def shared_build_lock(timeout: float | None = None):
-    """Hold the machine-wide build slot lock (skipped if already held here)."""
+    """Hold the shared build lock (skipped if already held here)."""
     if timeout is None:
         timeout = float(os.environ.get("OXMPEG_LOCK_TIMEOUT", "1800"))
     lock_path = _shared_build_lock_path()
@@ -122,7 +119,7 @@ def _source_dirs() -> list[Path]:
 
 
 def target_root() -> Path:
-    """Cargo target dir, honouring the shared CARGO_TARGET_DIR from agent_env.sh."""
+    """Cargo target dir, honouring CARGO_TARGET_DIR when it is set."""
     return Path(os.environ.get("CARGO_TARGET_DIR", "target"))
 
 
@@ -463,13 +460,8 @@ def pin_run_binaries(
 # ── Large Temp Artifacts ─────────────────────────────────────────────────────
 #
 # Raw YUV decodes are hundreds of MB per vector. Large temp artifacts therefore
-# resolve their own directory: an explicit OXMPEG_TMP_DIR wins, then the shared
-# local scratch, then TMPDIR, then the system temp. The shared scratch stays on
-# local btrfs: the CIFS build cache (/mnt/remote-cache) can stall with "Host is
-# down" and hang a decode for minutes, so network paths are opt-in only via
-# OXMPEG_TMP_DIR.
-
-SHARED_TMP_DIR = Path("/var/cache/zstd5/tmp")
+# resolve their own directory: an explicit OXMPEG_TMP_DIR wins, then TMPDIR,
+# then the system temp. Point these at a disk with room, never a small tmpfs.
 
 
 def large_temp_dir() -> Path:
@@ -477,15 +469,12 @@ def large_temp_dir() -> Path:
 
     Resolution order:
       1. $OXMPEG_TMP_DIR - explicit override
-      2. SHARED_TMP_DIR  - shared local scratch (/var/cache/zstd5/tmp), if present
-      3. $TMPDIR
-      4. the system temp dir
+      2. $TMPDIR
+      3. the system temp dir
     """
     override = os.environ.get("OXMPEG_TMP_DIR")
     if override:
         return Path(override)
-    if SHARED_TMP_DIR.is_dir() and os.access(SHARED_TMP_DIR, os.W_OK):
-        return SHARED_TMP_DIR
     tmpdir = os.environ.get("TMPDIR")
     if tmpdir:
         return Path(tmpdir)

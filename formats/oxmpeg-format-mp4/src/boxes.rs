@@ -28,7 +28,7 @@ impl BoxHeader {
         if self.size == 0 {
             None
         } else {
-            Some(self.size - self.header_size as u64)
+            Some(self.size.saturating_sub(self.header_size as u64))
         }
     }
 }
@@ -49,6 +49,13 @@ pub fn read_box_header(io: &mut BufferedIo) -> Result<BoxHeader> {
     } else {
         (size32 as u64, 8u8)
     };
+
+    // A box size covers its own header. Anything smaller is malformed and
+    // would underflow the payload/seek arithmetic (FFmpeg rejects it too in
+    // ff_mov_read_box_header()).
+    if size != 0 && size < u64::from(header_size) {
+        return Err(Error::InvalidData);
+    }
 
     Ok(BoxHeader {
         box_type,
@@ -194,6 +201,8 @@ pub fn parse_tkhd(io: &mut BufferedIo) -> Result<Tkhd> {
 pub struct Mdhd {
     pub timescale: u32,
     pub duration: u64,
+    /// Raw 15-bit ISO 639-2/T language field (0x55C4 is "und").
+    pub language: u16,
 }
 
 pub fn parse_mdhd(io: &mut BufferedIo) -> Result<Mdhd> {
@@ -203,20 +212,42 @@ pub fn parse_mdhd(io: &mut BufferedIo) -> Result<Mdhd> {
         io.skip(8)?; // modification_time
         let timescale = io.read_u32be()?;
         let duration = io.read_u64be()?;
+        let language = io.read_u16be()?;
+        io.skip(2)?; // pre_defined
         Ok(Mdhd {
             timescale,
             duration,
+            language,
         })
     } else {
         io.skip(4)?; // creation_time
         io.skip(4)?; // modification_time
         let timescale = io.read_u32be()?;
         let duration = io.read_u32be()? as u64;
+        let language = io.read_u16be()?;
+        io.skip(2)?; // pre_defined
         Ok(Mdhd {
             timescale,
             duration,
+            language,
         })
     }
+}
+
+/// Decode the mdhd 15-bit language field into a 3-letter ISO 639-2 code
+/// (`ff_mov_lang_to_iso639()` in isom.c). Returns `None` for the unspecified
+/// value and for legacy QuickTime language codes, which are not 5-bit packed.
+pub fn mdhd_language(code: u16) -> Option<String> {
+    if code < 0x400 || code == 0x7fff {
+        return None;
+    }
+    let mut bytes = [0u8; 3];
+    let mut code = code;
+    for byte in bytes.iter_mut().rev() {
+        *byte = 0x60 + (code & 0x1f) as u8;
+        code >>= 5;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +286,65 @@ pub struct StsdEntry {
     pub sample_rate: u32,
     /// Codec-specific extradata (avcC for H.264, AudioSpecificConfig for AAC)
     pub extradata: Vec<u8>,
+    /// Colour information from a `colr` box in a visual sample entry.
+    pub color: Option<ColorInfo>,
+}
+
+/// Colour information from a `colr` box (`mov_read_colr` in FFmpeg's mov.c).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    /// `Some(full_range)` for the `nclx` type, `None` for `nclc`, which has
+    /// no range byte.
+    pub full_range: Option<bool>,
+}
+
+/// Parse the payload of a `colr` box.
+///
+/// `nclx`/`nclc` carry primaries, transfer, matrix and (for `nclx`) a byte
+/// whose top bit is the full-range flag; `prof` carries an ICC profile,
+/// which is not represented in stream parameters and is skipped.
+fn parse_colr_box(io: &mut BufferedIo, payload: u64) -> Result<Option<ColorInfo>> {
+    if payload < 4 {
+        io.skip(payload)?;
+        return Ok(None);
+    }
+    let mut color_type = [0u8; 4];
+    io.read_exact(&mut color_type)?;
+    let rest = payload - 4;
+    match &color_type {
+        b"nclx" if rest >= 7 => {
+            let primaries = io.read_u16be()?;
+            let transfer = io.read_u16be()?;
+            let matrix = io.read_u16be()?;
+            let full_range = io.read_u8()? >> 7 != 0;
+            io.skip(rest - 7)?;
+            Ok(Some(ColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range: Some(full_range),
+            }))
+        }
+        b"nclc" if rest >= 6 => {
+            let primaries = io.read_u16be()?;
+            let transfer = io.read_u16be()?;
+            let matrix = io.read_u16be()?;
+            io.skip(rest - 6)?;
+            Ok(Some(ColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range: None,
+            }))
+        }
+        _ => {
+            io.skip(rest)?;
+            Ok(None)
+        }
+    }
 }
 
 /// Parse every entry of a Sample Description box.
@@ -299,6 +389,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
                     channel_count: 0,
                     sample_rate: 0,
                     extradata: Vec::new(),
+                    color: None,
                 }
             }
         };
@@ -351,6 +442,7 @@ fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color: None,
     })
 }
 
@@ -372,8 +464,9 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
-    // Parse sub-boxes looking for avcC
+    // Parse sub-boxes looking for avcC and colr
     let mut extradata = Vec::new();
+    let mut color = None;
     let fixed_fields_size = 6 + 2 + 2 + 2 + 12 + 2 + 2 + 4 + 4 + 4 + 2 + 32 + 2 + 2;
     let remaining = payload_size.saturating_sub(fixed_fields_size);
     let end_pos = start_pos + payload_size;
@@ -388,6 +481,11 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         let sub_payload = sub.payload_size().unwrap_or(0);
         if &sub.box_type == b"avcC" {
             extradata = io.read_bytes(sub_payload as usize)?;
+            consumed += sub.header_size as u64 + sub_payload;
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
             consumed += sub.header_size as u64 + sub_payload;
         } else {
             if sub_payload > 0 {
@@ -410,6 +508,7 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -437,6 +536,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     let end_pos = start_pos + payload_size;
 
     let mut extradata = Vec::new();
+    let mut color = None;
     let mut consumed = 0u64;
     while consumed + 8 <= remaining {
         let current = io.tell()?;
@@ -447,6 +547,10 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         let sub_payload = sub.payload_size().unwrap_or(0);
         if &sub.box_type == b"hvcC" {
             extradata = io.read_bytes(sub_payload as usize)?;
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
         }
@@ -465,6 +569,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -492,8 +597,9 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
-    // Parse sub-boxes looking for av1C
+    // Parse sub-boxes looking for av1C and colr
     let mut extradata = Vec::new();
+    let mut color = None;
     let end_pos = start_pos + payload_size;
 
     loop {
@@ -510,6 +616,10 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
             let obu_len = sub_payload as usize - 4;
             if obu_len > 0 {
                 extradata = io.read_bytes(obu_len)?;
+            }
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
             }
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
@@ -529,6 +639,7 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -559,7 +670,20 @@ fn parse_prores_entry(
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
+    // Scan sub-boxes for colr; everything else is irrelevant to the stream.
+    let mut color = None;
     let end_pos = start_pos + payload_size;
+    while io.tell()? + 8 <= end_pos {
+        let sub = read_box_header(io)?;
+        let sub_payload = sub.payload_size().unwrap_or(0);
+        if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
+        } else if sub_payload > 0 {
+            io.skip(sub_payload)?;
+        }
+    }
     let actual_end = io.tell()?;
     if actual_end < end_pos {
         io.skip(end_pos - actual_end)?;
@@ -572,6 +696,7 @@ fn parse_prores_entry(
         channel_count: 0,
         sample_rate: 0,
         extradata: Vec::new(),
+        color,
     })
 }
 
@@ -619,6 +744,7 @@ fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count,
         sample_rate,
         extradata,
+        color: None,
     })
 }
 
@@ -673,6 +799,7 @@ fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count,
         sample_rate: 48_000,
         extradata,
+        color: None,
     })
 }
 
@@ -831,6 +958,50 @@ pub fn parse_stsz(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
     Ok((0, sizes))
 }
 
+/// stz2 — compact sample sizes (ISO 14496-12 §8.7.3.2).
+///
+/// Same result shape as [`parse_stsz`]: stz2 has no fixed-size field, so the
+/// first element is always 0 and the second holds one size per sample.
+/// `field_size` is 4, 8 or 16 bits; 4-bit sizes are packed two per byte,
+/// high nibble first, with the low nibble of the final byte padded with 0.
+pub fn parse_stz2(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    // 24 bits reserved, then 8-bit field_size.
+    let field_size = io.read_u32be()? & 0xFF;
+    let sample_count = io.read_u32be()? as usize;
+
+    if field_size != 4 && field_size != 8 && field_size != 16 {
+        return Err(Error::InvalidData);
+    }
+
+    let mut sizes = Vec::with_capacity(sample_count);
+    match field_size {
+        4 => {
+            let mut i = 0;
+            while i < sample_count {
+                let byte = io.read_u8()?;
+                sizes.push((byte >> 4) as u32);
+                i += 1;
+                if i < sample_count {
+                    sizes.push((byte & 0x0F) as u32);
+                    i += 1;
+                }
+            }
+        }
+        8 => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u8()? as u32);
+            }
+        }
+        _ => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u16be()? as u32);
+            }
+        }
+    }
+    Ok((0, sizes))
+}
+
 /// stco — chunk offsets (32-bit).
 pub fn parse_stco(io: &mut BufferedIo) -> Result<Vec<u64>> {
     let (_version, _flags) = read_full_box_header(io)?;
@@ -857,11 +1028,30 @@ pub fn parse_co64(io: &mut BufferedIo) -> Result<Vec<u64>> {
 pub fn parse_stss(io: &mut BufferedIo) -> Result<Vec<u32>> {
     let (_version, _flags) = read_full_box_header(io)?;
     let entry_count = io.read_u32be()? as usize;
-    let mut indices = Vec::with_capacity(entry_count);
+    // entry_count is untrusted: preallocating it would let a four-byte count
+    // of 0xFFFFFFFF request a 16 GiB allocation before any entry is read.
+    let mut indices = Vec::new();
     for _ in 0..entry_count {
         indices.push(io.read_u32be()?);
     }
     Ok(indices)
+}
+
+/// Sample dependency values for one `sdtp` entry (`MOV_SAMPLE_DEPENDENCY_*`
+/// in FFmpeg's isom.h).
+pub const SDTP_DEPENDENCY_UNKNOWN: u8 = 0;
+pub const SDTP_DEPENDENCY_YES: u8 = 1;
+pub const SDTP_DEPENDENCY_NO: u8 = 2;
+
+/// sdtp — independent and disposable samples (ISO 14496-12 8.6.4).
+///
+/// One byte per sample with no entry count: the payload after the
+/// version/flags header is the whole table. Each byte packs is_leading(2) |
+/// sample_depends_on(2) | sample_is_depended_on(2) | sample_has_redundancy(2).
+/// `entries` is the payload size minus the 4-byte full-box header.
+pub fn parse_sdtp(io: &mut BufferedIo, entries: usize) -> Result<Vec<u8>> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    io.read_bytes(entries)
 }
 
 /// ctts — composition time offsets: Vec<(sample_count, sample_offset)>.
@@ -886,10 +1076,96 @@ pub fn parse_ctts(io: &mut BufferedIo) -> Result<Vec<(u32, i32)>> {
     Ok(entries)
 }
 
+/// cslg - composition to decode timeline summary (ISO 14496-12 8.6.1.4,
+/// also documented by Apple as the "composition shift least greatest atom").
+///
+/// The box lets a reader derive the decode lead needed for out-of-order
+/// presentation without expanding `ctts`. All fields are signed: real files
+/// store a negative `leastDecodeToDisplayDelta` (e.g. -1001) and the matching
+/// positive `compositionToDTSShift` (1001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cslg {
+    /// Shift added to composition offsets to get the decode baseline; equals
+    /// `-least_decode_to_display_delta` when that is negative, else 0.
+    pub composition_to_dts_shift: i64,
+    /// Smallest composition offset (`pts - dts`) in the track.
+    pub least_decode_to_display_delta: i64,
+    /// Largest composition offset (`pts - dts`) in the track.
+    pub greatest_decode_to_display_delta: i64,
+    /// Earliest composition time of any sample.
+    pub composition_start_time: i64,
+    /// End of the last composition interval (composition time + duration).
+    pub composition_end_time: i64,
+}
+
+impl Cslg {
+    /// Fields in on-disk order.
+    pub fn fields(&self) -> [i64; 5] {
+        [
+            self.composition_to_dts_shift,
+            self.least_decode_to_display_delta,
+            self.greatest_decode_to_display_delta,
+            self.composition_start_time,
+            self.composition_end_time,
+        ]
+    }
+
+    /// Build from fields in on-disk order.
+    pub fn from_fields(fields: [i64; 5]) -> Self {
+        Self {
+            composition_to_dts_shift: fields[0],
+            least_decode_to_display_delta: fields[1],
+            greatest_decode_to_display_delta: fields[2],
+            composition_start_time: fields[3],
+            composition_end_time: fields[4],
+        }
+    }
+}
+
+/// cslg: version 0 stores five signed 32-bit fields, version 1 five signed
+/// 64-bit fields. Unknown versions are skipped (`Ok(None)`) so a future
+/// variant does not make the whole file undemuxable.
+pub fn parse_cslg(io: &mut BufferedIo, payload_size: u64) -> Result<Option<Cslg>> {
+    let (version, _flags) = read_full_box_header(io)?;
+    let mut fields = [0i64; 5];
+    match version {
+        0 => {
+            for field in &mut fields {
+                *field = i64::from(io.read_u32be()? as i32);
+            }
+        }
+        1 => {
+            for field in &mut fields {
+                *field = io.read_u64be()? as i64;
+            }
+        }
+        _ => {
+            // Payload minus the version/flags word is unknown: skip it.
+            let remaining = payload_size.saturating_sub(4);
+            if remaining > 0 {
+                io.skip(remaining)?;
+            }
+            return Ok(None);
+        }
+    }
+    Ok(Some(Cslg::from_fields(fields)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oxmpeg_format::io::FileIo;
+
+    #[test]
+    fn read_box_header_rejects_undersized_box() {
+        let path = std::env::temp_dir().join("oxmpeg_box_undersized.bin");
+        // Size 4 does not even cover the 8-byte box header.
+        std::fs::write(&path, [0u8, 0, 0, 4, b'f', b't', b'y', b'p']).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(matches!(read_box_header(&mut io), Err(Error::InvalidData)));
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn parse_stsd_keeps_every_entry() {
@@ -913,6 +1189,85 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(&entries[0].fourcc, b"s263");
         assert_eq!(&entries[1].fourcc, b"mp4v");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_stss_reads_entries_and_rejects_truncation() {
+        // Full box header, entry_count 2, entries 1 and 4.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&4u32.to_be_bytes());
+
+        let path = std::env::temp_dir().join("oxmpeg_parse_stss.bin");
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_stss(&mut io).unwrap(), vec![1, 4]);
+        }
+
+        // An untrusted entry count must not drive the allocation: only
+        // entries that are actually present are read, and truncation errors.
+        let mut hostile = 0u32.to_be_bytes().to_vec(); // version + flags
+        hostile.extend_from_slice(&u32::MAX.to_be_bytes()); // entry_count
+        hostile.extend_from_slice(&7u32.to_be_bytes()); // one entry
+        std::fs::write(&path, &hostile).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(parse_stss(&mut io).is_err());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_cslg_versions() {
+        let path = std::env::temp_dir().join("oxmpeg_parse_cslg.bin");
+
+        // Version 0: five signed 32-bit fields, as produced by QuickTime
+        // (values taken from a real B-frame file: shift = -least).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version 0 + flags
+        for v in [1001i32, -1001, 1001, 0, 2_798_888] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            let cslg = parse_cslg(&mut io, payload.len() as u64).unwrap().unwrap();
+            assert_eq!(cslg.fields(), [1001, -1001, 1001, 0, 2_798_888]);
+        }
+
+        // Version 1: five signed 64-bit fields for values beyond i32.
+        let wide = [i64::from(i32::MAX) + 1, -5, 7, 0, i64::from(u32::MAX) * 3];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(1u32 << 24).to_be_bytes()); // version 1
+        for v in wide {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            let cslg = parse_cslg(&mut io, payload.len() as u64).unwrap().unwrap();
+            assert_eq!(cslg.fields(), wide);
+            assert_eq!(cslg.composition_to_dts_shift, i64::from(i32::MAX) + 1);
+        }
+
+        // An unknown version is skipped instead of failing the demuxer.
+        let mut payload = vec![0u8; 12];
+        payload[0] = 2;
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_cslg(&mut io, payload.len() as u64).unwrap(), None);
+            assert_eq!(io.tell().unwrap(), payload.len() as u64);
+        }
 
         std::fs::remove_file(&path).ok();
     }

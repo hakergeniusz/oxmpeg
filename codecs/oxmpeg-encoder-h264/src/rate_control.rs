@@ -44,25 +44,51 @@
 //!
 //! # Constant-quality mode (`crf`)
 //!
-//! `crf` (0..=51) is this encoder's own quality target on the QP scale - the
-//! QP an average-complexity picture is coded at - and is *not* x264's rate
-//! factor; no bit-exactness with x264 is claimed. Each picture's
-//! spatial complexity `C` (the mean absolute luma gradient, see
-//! [`luma_complexity`]) shifts the QP against a running average `C_ref`:
+//! `crf` (0..=51) is a quality target, applied along one of two curves
+//! selected by `crf_mode`. Each picture's spatial complexity `C` (the mean
+//! absolute luma gradient, see [`luma_complexity`]) is compared against a
+//! running average `C_ref`: an exponential moving average (alpha 1/4) of
+//! `log2(C)`, seeded by the first picture.
+//!
+//! The default curve (`crf_mode=qp`, [`CrfMode::QpScale`]) is this
+//! encoder's own QP-scale target - the QP an average-complexity picture is
+//! coded at - and is *not* x264's rate factor:
 //!
 //! ```text
 //! qp = clamp(crf - QCOMP * 6 * log2(C / C_ref), crf - 6, crf + 6)
 //! ```
 //!
-//! with `C_ref` an exponential moving average (alpha 1/4) of `log2(C)`,
-//! seeded by the first picture, and QCOMP = 0.6. A picture twice as complex
-//! as the running average is coded 3.6 QP finer, half as complex 3.6 QP
-//! coarser; the final clamp to 0..=51 also applies. Because the reference
-//! tracks the stream, the average QP stays near `crf`, so quality tracks the
-//! target without a bitrate target. The B-picture `b_qp_offset` still
-//! applies on top, and `crf` wins over `bitrate` when both are set. PAFF
-//! field coding bypasses this controller, so the encoder rejects `crf`
-//! together with `interlaced=paff` instead of silently ignoring it.
+//! with QCOMP = 0.6. A picture twice as complex as the running average is
+//! coded 3.6 QP finer, half as complex 3.6 QP coarser; the final clamp to
+//! 0..=51 also applies.
+//!
+//! The opt-in `crf_mode=x264` curve ([`CrfMode::X264RateFactor`]) treats
+//! `crf` as x264's rate factor instead: a quality knob in x264's linearized
+//! quantizer domain, where `qscale = 0.85 * 2^((qp - 12) / 6)`
+//! ([`x264_qp2qscale`]). x264's CRF maps a picture's complexity to a qscale
+//! by
+//!
+//! ```text
+//! qscale = qp2qscale(crf) * (C / C_ref)^(1 - qcompress)
+//! qp     = qscale2qp(qscale)
+//!        = crf + 6 * (1 - qcompress) * log2(C / C_ref)
+//! ```
+//!
+//! with x264's default qcompress = 0.6 ([`X264_QCOMPRESS`]), clamped to
+//! 0..=51. The sign is the opposite of the QP-scale curve: a picture twice
+//! as complex as the average is coded 2.4 QP coarser (and still spends more
+//! bits), half as complex 2.4 QP finer - the constant-ratefactor compromise
+//! between constant quality (qcompress 1) and constant bitrate (0). Our
+//! `C` is a spatial gradient, not x264's blurred SATD complexity, and x264
+//! also runs MB-tree, adaptive quantization and predictor feedback on top,
+//! so the curve shape matches while no bit-exactness with x264 is claimed.
+//!
+//! Because the reference tracks the stream, the average QP stays near
+//! `crf` in both modes, so quality tracks the target without a bitrate
+//! target. The B-picture `b_qp_offset` still applies on top, and `crf` wins
+//! over `bitrate` when both are set. PAFF field coding bypasses this
+//! controller, so the encoder rejects `crf` together with
+//! `interlaced=paff` instead of silently ignoring it.
 //!
 //! # VBV (`maxrate` / `bufsize`)
 //!
@@ -109,6 +135,15 @@ pub const TWO_PASS_MIN_TARGET: f64 = 100.0;
 pub const QCOMP: f64 = 0.6;
 /// Largest QP offset the CRF complexity term may apply in either direction.
 pub const CRF_MAX_QP_OFFSET: f64 = 6.0;
+/// Base of x264's linearized quantizer scale: its `qp2qscale` maps QP 12
+/// (8-bit) to a qscale of 0.85 (`ratecontrol.c`).
+pub const X264_QSCALE_OFFSET: f64 = 0.85;
+/// QP at which x264's qscale equals [`X264_QSCALE_OFFSET`] (8-bit, so the
+/// `QP_BD_OFFSET` term is zero).
+pub const X264_QP_OFFSET: f64 = 12.0;
+/// x264's default `f_qcompress`: 0 is constant bitrate (qscale proportional
+/// to complexity), 1 is constant quality (qscale independent of complexity).
+pub const X264_QCOMPRESS: f64 = 0.6;
 /// Gain of the VBV protective term, in QP per octave of buffer deficit.
 pub const VBV_GAIN: f64 = 3.0;
 /// Largest QP raise the VBV protective term may apply.
@@ -582,11 +617,11 @@ impl RateControl {
     /// allocates the second pass's bits.
     ///
     /// A picture of pass-1 size `c` gets a share of the total budget
-    /// proportional to `c^alpha` (see [`TWO_PASS_ALPHA`]), clamped to
-    /// [`TWO_PASS_MIN_SHARE`]..[`TWO_PASS_MAX_SHARE`] of the average picture
+    /// proportional to `c^alpha` (see `TWO_PASS_ALPHA`), clamped to
+    /// `TWO_PASS_MIN_SHARE`..`TWO_PASS_MAX_SHARE` of the average picture
     /// and renormalized to the exact total. The second pass derives each
     /// picture's QP from the pass-1 rate curve and the remaining budget (see
-    /// [`TwoPassPlan`]), so the total converges on the sequence budget
+    /// `TwoPassPlan`), so the total converges on the sequence budget
     /// without the one-pass controller's per-picture oscillation.
     pub fn two_pass(
         bitrate_bps: u64,
@@ -606,8 +641,8 @@ impl RateControl {
         ))
     }
 
-    /// Two-pass allocation from a full [`TwoPassConfig`]: grouped into
-    /// logical pictures when its `unit` is [`TwoPassUnit::Logical`] and
+    /// Two-pass allocation from a full `TwoPassConfig`: grouped into
+    /// logical pictures when its `unit` is `TwoPassUnit::Logical` and
     /// `kinds` describes every picture in display order, so a reference
     /// picture and the B pictures that follow it form one unit whose total
     /// complexity sets one QP for the group. Falls back to per-picture
@@ -815,37 +850,93 @@ pub fn luma_complexity(luma: &[u8], stride: usize, width: usize, height: usize) 
     sum as f64 / (width * height) as f64
 }
 
+/// x264's QP-to-qscale mapping (`qp2qscale` in ratecontrol.c):
+/// `qscale = 0.85 * 2^((qp - 12) / 6)` for 8-bit video.
+pub fn x264_qp2qscale(qp: f64) -> f64 {
+    X264_QSCALE_OFFSET * 2f64.powf((qp - X264_QP_OFFSET) / 6.0)
+}
+
+/// x264's qscale-to-QP mapping (`qscale2qp`), the inverse of
+/// [`x264_qp2qscale`]: `qp = 12 + 6 * log2(qscale / 0.85)`.
+pub fn x264_qscale2qp(qscale: f64) -> f64 {
+    X264_QP_OFFSET + 6.0 * (qscale / X264_QSCALE_OFFSET).log2()
+}
+
+/// Curve a [`CrfControl`] applies to turn the `crf` target into picture QPs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CrfMode {
+    /// This encoder's own QP-scale target (the default): complex pictures
+    /// get a finer QP, clamped to the target +-6.
+    #[default]
+    QpScale,
+    /// x264's rate-factor semantics: `crf` is a rate factor in x264's
+    /// qscale domain, so complex pictures get a coarser QP (and more bits),
+    /// following `crf + 6 * (1 - qcompress) * log2(C / C_ref)`.
+    X264RateFactor,
+}
+
 /// Constant-quality ("CRF") controller; see the module docs for the model.
 #[derive(Debug, Clone)]
 pub struct CrfControl {
-    /// Quality target on the QP scale the adaptation moves around.
+    /// Quality target the adaptation moves around: a QP or an x264 rate
+    /// factor depending on `mode`.
     base_qp: f64,
     /// Running average of `log2(complexity)`, seeded by the first picture.
     log2_ref: Option<f64>,
     /// QP handed out for the last picture, before the B-picture offset.
     last_qp: u8,
+    /// Curve applied to the target.
+    mode: CrfMode,
 }
 
 impl CrfControl {
-    /// Controller targeting `base_qp` for an average-complexity picture.
+    /// Controller targeting `base_qp` for an average-complexity picture,
+    /// with the default QP-scale curve.
     pub fn new(base_qp: u8) -> Self {
+        Self::with_mode(base_qp, CrfMode::QpScale)
+    }
+
+    /// Controller targeting `base_qp` for an average-complexity picture,
+    /// with x264's rate-factor curve.
+    pub fn new_x264(base_qp: u8) -> Self {
+        Self::with_mode(base_qp, CrfMode::X264RateFactor)
+    }
+
+    /// Controller targeting `base_qp` for an average-complexity picture,
+    /// along an explicit curve.
+    fn with_mode(base_qp: u8, mode: CrfMode) -> Self {
         Self {
             base_qp: f64::from(base_qp),
             log2_ref: None,
             last_qp: base_qp,
+            mode,
         }
     }
 
-    /// QP for a picture of the given spatial complexity: the target shifted
-    /// against the running average complexity, clamped to the target +-6 and
-    /// to 0..=51. Updates the running average with this picture.
+    /// QP for a picture of the given spatial complexity, shifted against the
+    /// running average complexity along [`CrfMode`]: clamped to the target
+    /// +-6 in [`CrfMode::QpScale`], and to 0..=51 in both modes. Updates the
+    /// running average with this picture.
     pub fn qp_for_picture(&mut self, complexity: f64) -> u8 {
         let log2_c = complexity.max(1.0).log2();
         let reference = *self.log2_ref.get_or_insert(log2_c);
-        let offset =
-            (-QCOMP * 6.0 * (log2_c - reference)).clamp(-CRF_MAX_QP_OFFSET, CRF_MAX_QP_OFFSET);
+        let qp = match self.mode {
+            CrfMode::QpScale => {
+                let offset = (-QCOMP * 6.0 * (log2_c - reference))
+                    .clamp(-CRF_MAX_QP_OFFSET, CRF_MAX_QP_OFFSET);
+                self.base_qp + offset
+            }
+            CrfMode::X264RateFactor => {
+                // x264's get_qscale for CRF: qscale = qp2qscale(rate factor)
+                // * (C / C_ref)^(1 - qcompress), with the rate factor's
+                // reference complexity folded into qp2qscale(crf).
+                let qscale = x264_qp2qscale(self.base_qp)
+                    * 2f64.powf((1.0 - X264_QCOMPRESS) * (log2_c - reference));
+                x264_qscale2qp(qscale)
+            }
+        };
         self.log2_ref = Some(EMA_ALPHA * log2_c + (1.0 - EMA_ALPHA) * reference);
-        self.last_qp = (self.base_qp + offset).round().clamp(0.0, 51.0) as u8;
+        self.last_qp = qp.round().clamp(0.0, 51.0) as u8;
         self.last_qp
     }
 
@@ -1336,6 +1427,75 @@ mod tests {
         let mut high = CrfControl::new(50);
         high.qp_for_picture(10.0);
         assert_eq!(high.qp_for_picture(0.0), 51);
+    }
+
+    #[test]
+    fn x264_qscale_mapping_matches_x264() {
+        // x264: qp2qscale(12) = 0.85 and qscale2qp(0.85) = 12 (8-bit).
+        assert!((x264_qp2qscale(12.0) - 0.85).abs() < 1e-12);
+        assert!((x264_qscale2qp(0.85) - 12.0).abs() < 1e-12);
+        // Each six QP doubles the qscale.
+        assert!((x264_qp2qscale(18.0) - 2.0 * x264_qp2qscale(12.0)).abs() < 1e-12);
+        for qp in [0.0, 6.0, 12.0, 23.0, 26.0, 40.0, 51.0] {
+            let round = x264_qscale2qp(x264_qp2qscale(qp));
+            assert!((round - qp).abs() < 1e-9, "qp {qp} -> {round}");
+        }
+    }
+
+    #[test]
+    fn x264_crf_follows_the_rate_factor_curve() {
+        // x264's CRF: qscale = qp2qscale(crf) * (C / C_ref)^(1 - qcompress),
+        // so QP = crf + 6*(1-qcompress)*log2(C / C_ref). A fresh controller
+        // seeds C_ref on the first picture, so 40 vs 10 is exactly 4x.
+        let mut crf = CrfControl::new_x264(26);
+        assert_eq!(crf.qp_for_picture(10.0), 26);
+        let expected = 26.0 + 6.0 * (1.0 - X264_QCOMPRESS) * (40.0f64 / 10.0).log2();
+        assert_eq!(crf.qp_for_picture(40.0), expected.round() as u8);
+        // 2.4 QP per octave: 4x is +4.8, rounds to 31.
+        assert_eq!(expected.round() as u8, 31);
+        // The qscale path and the closed-form QP agree exactly.
+        let qscale = x264_qp2qscale(26.0) * (4.0f64).powf(1.0 - X264_QCOMPRESS);
+        assert!((x264_qscale2qp(qscale) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn x264_crf_tracks_complexity_in_the_opposite_direction() {
+        // Twice the running average complexity: the x264 curve coarsens the
+        // picture (it will still spend more bits), the QP-scale curve refines
+        // it.
+        let mut x264 = CrfControl::new_x264(26);
+        let mut qp_scale = CrfControl::new(26);
+        assert_eq!(x264.qp_for_picture(10.0), 26);
+        assert_eq!(qp_scale.qp_for_picture(10.0), 26);
+        let x264_qp = x264.qp_for_picture(20.0);
+        let qp_scale_qp = qp_scale.qp_for_picture(20.0);
+        assert_eq!(x264_qp, 28); // 26 + 2.4
+        assert_eq!(qp_scale_qp, 22); // 26 - 3.6 rounds to 22
+        assert!(x264_qp > 26 && qp_scale_qp < 26);
+    }
+
+    #[test]
+    fn x264_crf_clamps_to_the_h264_qp_range() {
+        let mut high = CrfControl::new_x264(49);
+        high.qp_for_picture(10.0);
+        assert_eq!(high.qp_for_picture(10_000.0), 51);
+        let mut low = CrfControl::new_x264(2);
+        low.qp_for_picture(10.0);
+        assert_eq!(low.qp_for_picture(0.0), 0);
+    }
+
+    #[test]
+    fn crf_mode_selects_the_curve() {
+        assert_eq!(CrfMode::default(), CrfMode::QpScale);
+        assert_ne!(CrfMode::QpScale, CrfMode::X264RateFactor);
+        // The same complexity step moves the two curves in opposite
+        // directions around the target.
+        let mut qp_scale = CrfControl::new(26);
+        let mut x264 = CrfControl::new_x264(26);
+        qp_scale.qp_for_picture(10.0);
+        x264.qp_for_picture(10.0);
+        assert!(qp_scale.qp_for_picture(40.0) < 26);
+        assert!(x264.qp_for_picture(40.0) > 26);
     }
 
     #[test]

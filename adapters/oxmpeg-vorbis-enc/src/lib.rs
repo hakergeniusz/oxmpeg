@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder as WEncoder, EncoderBuilder};
+use oxmpeg_codec::options::CodecOptions;
 use oxmpeg_codec::registry::EncoderFactory;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -123,6 +124,23 @@ fn to_w_error(e: vorbis_enc::Error) -> Error {
     Error::Other(format!("vorbis-enc: {e}"))
 }
 
+/// VBR quality on libvorbis' -0.2..1.0 scale, from the codec options.
+///
+/// FFmpeg exposes `-q:a` on the oggenc scale of -1..10 and libvorbisenc hands
+/// `global_quality / FF_QP2LAMBDA / 10.0` to `vorbis_encode_setup_vbr`
+/// (libavcodec/libvorbisenc.c), so `-q:a 3` is quality 0.3. `quality` is an
+/// oxmpeg extension that takes libvorbis' own scale directly (useful for the
+/// finer aoTuV steps). Without either option the aoTuV default of 0.5 stays.
+fn vbr_quality(options: &CodecOptions) -> f32 {
+    if let Some(q) = options.get_f64("q:a") {
+        return (q / 10.0) as f32;
+    }
+    if let Some(q) = options.get_f64("quality") {
+        return q as f32;
+    }
+    0.5
+}
+
 struct OxideavVorbisEncoder {
     inner: Option<VEncoder<Sink>>,
     sink: Sink,
@@ -143,18 +161,11 @@ impl OxideavVorbisEncoder {
         let ch = NonZeroU8::new(u8::try_from(channels).map_err(|_| Error::InvalidArgument)?)
             .ok_or(Error::InvalidArgument)?;
         let sink = Sink::default();
-        let mut builder = VorbisEncoderBuilder::new(rate, ch, sink.clone())
+        let builder = VorbisEncoderBuilder::new(rate, ch, sink.clone())
             .stream_serial(0)
             .bitrate_management_strategy(BitrateManagementStrategy::QualityVbr {
-                target_quality: 0.5,
+                target_quality: vbr_quality(&b.options),
             });
-        if let Some(q) = b.options.get("quality")
-            && let Ok(target_quality) = q.parse::<f32>()
-        {
-            builder = builder.bitrate_management_strategy(BitrateManagementStrategy::QualityVbr {
-                target_quality,
-            });
-        }
         let inner = builder.build().map_err(to_w_error)?;
         let mut parser = PageParser::default();
         let initial = sink.0.lock().unwrap().clone();

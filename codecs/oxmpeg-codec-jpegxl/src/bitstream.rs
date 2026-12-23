@@ -87,9 +87,99 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// Peek `n` (at most 32) bits without consuming them, LSB first.
+    /// Fails with Truncated past the end, like every other read here:
+    /// the static VLC tables in the entropy layer look ahead up to 7 bits
+    /// and must not invent padding bits.
+    pub fn peek_bits(&self, n: u32) -> Result<u32> {
+        let mut clone = self.clone();
+        clone.get_bits(n)
+    }
+
     /// Align to the next byte boundary (FFmpeg align_get_bits).
     pub fn align_to_byte(&mut self) {
         self.bit_pos = self.bit_pos.div_ceil(8) * 8;
+    }
+
+    /// Read one IEEE 754 half-precision float (libjxl F16Coder::Read).
+    pub fn get_f16(&mut self) -> Result<f32> {
+        Ok(f16_to_f32(self.get_bits(16)? as u16))
+    }
+}
+
+/// Convert an IEEE 754 half-precision bit pattern to f32. Exact for every
+/// finite half value (all half values are representable in f32); infinities
+/// and NaNs keep their class.
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = u32::from(bits & 0x3ff);
+    let out = match exp {
+        0 => {
+            if frac == 0 {
+                sign
+            } else {
+                // Subnormal half: value = frac * 2^-24. Scaling by a power
+                // of two is exact in f32 for every 10-bit frac.
+                let v = frac as f32 * 2f32.powi(-24);
+                return if sign != 0 { -v } else { v };
+            }
+        }
+        31 => sign | (0xff << 23) | (frac << 13),
+        _ => sign | ((u32::from(exp) + 112) << 23) | (frac << 13),
+    };
+    f32::from_bits(out)
+}
+
+/// LSB-first bit writer for hand-built test streams (tests only).
+#[cfg(test)]
+pub(crate) struct BitWriter {
+    bytes: Vec<u8>,
+    bit_pos: u64,
+}
+
+#[cfg(test)]
+impl BitWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_pos: 0,
+        }
+    }
+
+    /// Write one stream bit.
+    pub(crate) fn write_bit(&mut self, bit: u32) {
+        let byte_index = (self.bit_pos >> 3) as usize;
+        if byte_index == self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if bit & 1 != 0 {
+            self.bytes[byte_index] |= 1u8 << (self.bit_pos & 7);
+        }
+        self.bit_pos += 1;
+    }
+
+    /// Write `n` bits of `value` LSB first (the order BitReader reads them).
+    pub(crate) fn write_bits(&mut self, value: u32, n: u32) {
+        for i in 0..n {
+            self.write_bit((value >> i) & 1);
+        }
+    }
+
+    /// Write a canonical Huffman code: the most significant bit of the
+    /// `len`-bit code goes into the stream first.
+    pub(crate) fn write_code(&mut self, code: u32, len: u32) {
+        for i in (0..len).rev() {
+            self.write_bit((code >> i) & 1);
+        }
+    }
+
+    pub(crate) fn bit_pos(&self) -> u64 {
+        self.bit_pos
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -113,6 +203,28 @@ mod tests {
         assert_eq!(br.get_bits(4).unwrap(), 0b0011);
         assert_eq!(br.get_bits(4).unwrap(), 0b1010);
         assert_eq!(br.get_bits(8).unwrap(), 0b0000_0110);
+    }
+
+    #[test]
+    fn f16_conversion_exact_values() {
+        // 1.0, -2.0, 0.5, smallest subnormal 2^-24, zero, +inf, max finite.
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x8001), -2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        // 0.104699568 (the default gab weight1 seed) round-trips via get_f16.
+        let bytes = 0x3555u16.to_le_bytes();
+        let mut br = BitReader::new(&bytes);
+        let v = f16_to_f32(0x3555);
+        assert!((v - 0.33325).abs() < 0.001, "{v}");
+        assert_eq!(br.get_f16().unwrap(), v);
     }
 
     #[test]

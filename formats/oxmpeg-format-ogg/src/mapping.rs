@@ -66,7 +66,11 @@ impl CodecKind {
     pub fn nb_header(self) -> i32 {
         match self {
             CodecKind::Vorbis | CodecKind::Theora => 3,
-            CodecKind::Flac | CodecKind::OgmVideo | CodecKind::OgmAudio | CodecKind::OgmText => 2,
+            CodecKind::Flac
+            | CodecKind::OgmVideo
+            | CodecKind::OgmAudio
+            | CodecKind::OgmText
+            | CodecKind::Speex => 2,
             CodecKind::Opus | CodecKind::OgmOld => 1,
             _ => 0,
         }
@@ -114,6 +118,7 @@ pub enum CodecPrivate {
     Vorbis(VorbisPrivate),
     Theora(TheoraPrivate),
     Opus(OpusPrivate),
+    Speex(SpeexPrivate),
     Flac,
     Ogm,
     Vp8,
@@ -142,6 +147,32 @@ pub struct TheoraPrivate {
     pub gpmask: u64,
     pub version: u32,
     pub packets: [Option<Vec<u8>>; 3],
+    /// Type of the last packet seen by the Theora mapping: a later link's
+    /// headers are validated against it (`theora_check_packet_order`).
+    pub last_packet: TheoraPacketType,
+}
+
+/// Packet classification of the Theora mapping (`enum TheoraPacketType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TheoraPacketType {
+    #[default]
+    Data,
+    Id,
+    Comment,
+    Setup,
+    Reserved,
+}
+
+impl TheoraPacketType {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Id,
+            2 => Self::Comment,
+            3 => Self::Setup,
+            4 => Self::Reserved,
+            _ => Self::Data,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +180,19 @@ pub struct OpusPrivate {
     pub need_comments: i32,
     pub pre_skip: u32,
     pub cur_dts: i64,
+}
+
+/// Per-stream state of the Ogg Speex mapping
+/// (`libavformat/ogg/mapping/speex.c`, `struct speex_params`).
+#[derive(Clone, Debug)]
+pub struct SpeexPrivate {
+    pub packet_size: i32,
+    pub final_packet_duration: i32,
+    pub seq: i32,
+    /// Whether the first data packet has been seen. FFmpeg's `ogg_reset()`
+    /// starts `lastpts` at 0, while this demuxer starts it at `AV_NOPTS_VALUE`;
+    /// the flag makes the first-packet timestamp seeding match.
+    pub started: bool,
 }
 
 /// An attached picture decoded from a `METADATA_BLOCK_PICTURE` Vorbis comment.
@@ -422,10 +466,8 @@ impl OggStream {
             | Some(CodecKind::OgmText)
             | Some(CodecKind::OgmOld) => self.ogm_header(),
             Some(CodecKind::Vp8) => self.vp8_header(),
-            Some(CodecKind::Skeleton)
-            | Some(CodecKind::Dirac)
-            | Some(CodecKind::Speex)
-            | Some(CodecKind::OldDirac) => {
+            Some(CodecKind::Speex) => self.speex_header(),
+            Some(CodecKind::Skeleton) | Some(CodecKind::Dirac) | Some(CodecKind::OldDirac) => {
                 // Recognized but not fully mapped: treat the first packet as a
                 // header so the demuxer can advance.
                 Ok(0)
@@ -448,6 +490,7 @@ impl OggStream {
             | Some(CodecKind::OgmText)
             | Some(CodecKind::OgmOld) => self.ogm_packet(),
             Some(CodecKind::Vp8) => self.vp8_packet(),
+            Some(CodecKind::Speex) => self.speex_packet(),
             _ => Ok(0),
         }
     }
@@ -922,6 +965,7 @@ impl OggStream {
                 gpmask: 0,
                 version: 0,
                 packets: [None, None, None],
+                last_packet: TheoraPacketType::Data,
             });
         }
 
@@ -1018,13 +1062,20 @@ impl OggStream {
             }
         };
         // 0 = DATA, 1 = ID, 2 = COMMENT, 3 = SETUP, 4 = RESERVED
-        if (1..=3).contains(&type_) {
+        if (1..=3).contains(&type_) && self.private.as_theora().is_some() {
             let slot = (type_ - 1) as usize;
+            // A later link's headers are attached as extradata to the first
+            // data packet that follows, and that packet keeps its timestamp:
+            // ogg_read_packet() would otherwise clear it after a replacement.
+            self.replace = false;
+            if self.theora_check_packet_order(type_).is_err() && type_ != 1 {
+                return Ok(1);
+            }
             let pkt = self.packet().to_vec();
             self.private.as_theora_mut().ok_or(Error::Bug)?.packets[slot] = Some(pkt);
-            if type_ == 2 && self.psize > 7 {
-                // Metadata for the chained stream.
-            }
+            // For a comment header FFmpeg updates the AVStream metadata; the
+            // stream description is already published by read_header(), so
+            // there is no later consumer for it here.
             let complete = self.private.as_theora().is_some_and(|p| {
                 p.packets[0].is_some() && p.packets[1].is_some() && p.packets[2].is_some()
             });
@@ -1035,6 +1086,7 @@ impl OggStream {
             }
             return Ok(1);
         }
+        let _ = self.theora_check_packet_order(type_);
 
         if (self.lastpts == 0 || self.lastpts == NOPTS) && self.flags & 4 == 0 {
             let mut duration = 1i64;
@@ -1058,6 +1110,44 @@ impl OggStream {
         }
         self.pduration = 1;
         Ok(0)
+    }
+
+    /// `theora_check_packet_order()`: validate the header sequence of a later
+    /// link and discard an incomplete or misordered set instead of packing it.
+    fn theora_check_packet_order(&mut self, type_: u8) -> Result<()> {
+        let Some(thp) = self.private.as_theora_mut() else {
+            return Ok(());
+        };
+        let last = thp.last_packet;
+        let error = match type_ {
+            0 if matches!(last, TheoraPacketType::Id | TheoraPacketType::Comment) => {
+                Some("data packet before the setup header")
+            }
+            1 if matches!(last, TheoraPacketType::Id | TheoraPacketType::Comment) => {
+                Some("identification header before the setup header")
+            }
+            2 if last != TheoraPacketType::Id => {
+                Some("comment header without identification header")
+            }
+            3 if last != TheoraPacketType::Comment => Some("setup header without comment header"),
+            _ => None,
+        };
+        if let Some(error) = error {
+            debug!(error, "Invalid chained stream headers, discarding them");
+        }
+        if error.is_some() || type_ == 1 {
+            thp.packets = [None, None, None];
+        }
+        thp.last_packet = if error.is_some() && type_ != 1 {
+            TheoraPacketType::Data
+        } else {
+            TheoraPacketType::from_code(type_)
+        };
+        if error.is_some() {
+            Err(Error::InvalidData)
+        } else {
+            Ok(())
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1328,6 +1418,122 @@ impl OggStream {
     }
 
     // -----------------------------------------------------------------------
+    // Speex
+    // -----------------------------------------------------------------------
+
+    /// `ogg_page_packets()`: count of segments smaller than 255 on the page,
+    /// i.e. the number of packets that end on it.
+    fn page_packets(&self) -> i32 {
+        self.segments[..self.nsegs]
+            .iter()
+            .filter(|&&seg| seg < 255)
+            .count() as i32
+    }
+
+    fn speex_header(&mut self) -> Result<i32> {
+        if !self.matches_private(CodecPrivateTag::Speex) {
+            self.private = CodecPrivate::Speex(SpeexPrivate {
+                packet_size: 0,
+                final_packet_duration: 0,
+                seq: 0,
+                started: false,
+            });
+        }
+        let seq = self.private.as_speex().map(|p| p.seq).unwrap_or(0);
+        if seq > 1 {
+            return Ok(0);
+        }
+        let p = self.packet().to_vec();
+        if seq == 0 {
+            if self.psize < 68 {
+                return Err(Error::InvalidData.with_context("speex packet too small"));
+            }
+            let rd32 =
+                |off: usize| i32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
+            let sample_rate = rd32(36);
+            if sample_rate <= 0 {
+                return Err(
+                    Error::InvalidData.with_context(format!("Invalid sample rate {sample_rate}"))
+                );
+            }
+            let channels = rd32(48);
+            if !(1..=2).contains(&channels) {
+                return Err(Error::InvalidData
+                    .with_context("invalid channel count. Speex must be mono or stereo."));
+            }
+            self.params.channel_layout = ChannelLayout::unspec(channels);
+            let mut packet_size = rd32(56);
+            let frames_per_packet = rd32(64);
+            if packet_size < 0
+                || frames_per_packet < 0
+                || i64::from(packet_size) * i64::from(frames_per_packet) > i64::from(i32::MAX) / 256
+            {
+                if let Some(sp) = self.private.as_speex_mut() {
+                    sp.packet_size = 0;
+                }
+                return Err(Error::InvalidData.with_context(format!(
+                    "invalid packet_size, frames_per_packet {packet_size} {frames_per_packet}"
+                )));
+            }
+            if frames_per_packet != 0 {
+                packet_size *= frames_per_packet;
+            }
+            self.params.codec_id = CodecId::Speex;
+            self.params.media_type = MediaType::Audio;
+            self.params.sample_rate = sample_rate as u32;
+            self.params.extradata = p;
+            self.set_pts_info(1, sample_rate);
+            if let Some(sp) = self.private.as_speex_mut() {
+                sp.packet_size = packet_size;
+            }
+        } else {
+            self.parse_vorbis_comment(&p);
+        }
+        if let Some(sp) = self.private.as_speex_mut() {
+            sp.seq += 1;
+        }
+        Ok(1)
+    }
+
+    fn speex_packet(&mut self) -> Result<i32> {
+        let packet_size = self.private.as_speex().map(|p| p.packet_size).unwrap_or(0);
+        let page_packets = self.page_packets();
+        if self.flags & 4 != 0 && self.lastpts != NOPTS && self.granule > 0 {
+            // First packet of the final page: compute the final packet
+            // duration here, the only place with the next-to-last granule.
+            let dur = self.granule as i64
+                - self.lastpts
+                - i64::from(packet_size) * i64::from(page_packets - 1);
+            if let Some(sp) = self.private.as_speex_mut() {
+                sp.final_packet_duration = dur as i32;
+            }
+        }
+        if (self.lastpts == 0 || self.private.as_speex().is_some_and(|p| !p.started))
+            && self.granule > 0
+        {
+            // First packet: FFmpeg sees lastpts == 0 here.
+            let pts = self.granule as i64 - i64::from(packet_size) * i64::from(page_packets);
+            self.lastpts = pts;
+            self.lastdts = pts;
+            if let Some(sp) = self.private.as_speex_mut() {
+                sp.started = true;
+            }
+        }
+        let final_duration = self
+            .private
+            .as_speex()
+            .map(|p| p.final_packet_duration)
+            .unwrap_or(0);
+        if self.flags & 4 != 0 && self.segp == self.nsegs && final_duration != 0 {
+            // Final packet.
+            self.pduration = i64::from(final_duration);
+        } else {
+            self.pduration = i64::from(packet_size);
+        }
+        Ok(0)
+    }
+
+    // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
 
@@ -1547,6 +1753,7 @@ impl OggStream {
             (CodecPrivateTag::Vorbis, CodecPrivate::Vorbis(_))
                 | (CodecPrivateTag::Theora, CodecPrivate::Theora(_))
                 | (CodecPrivateTag::Opus, CodecPrivate::Opus(_))
+                | (CodecPrivateTag::Speex, CodecPrivate::Speex(_))
                 | (CodecPrivateTag::Flac, CodecPrivate::Flac)
                 | (CodecPrivateTag::Ogm, CodecPrivate::Ogm)
         )
@@ -1565,6 +1772,7 @@ enum CodecPrivateTag {
     Vorbis,
     Theora,
     Opus,
+    Speex,
     Flac,
     Ogm,
 }
@@ -1593,6 +1801,20 @@ impl CodecPrivate {
     }
     fn as_opus_mut(&mut self) -> Option<&mut OpusPrivate> {
         if let CodecPrivate::Opus(p) = self {
+            Some(p)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_speex(&self) -> Option<&SpeexPrivate> {
+        if let CodecPrivate::Speex(p) = self {
+            Some(p)
+        } else {
+            None
+        }
+    }
+    fn as_speex_mut(&mut self) -> Option<&mut SpeexPrivate> {
+        if let CodecPrivate::Speex(p) = self {
             Some(p)
         } else {
             None
@@ -1645,7 +1867,7 @@ pub(crate) fn opus_duration(src: &[u8]) -> Result<i64> {
 /// Extract the block size (hence the duration in samples) from a FLAC frame
 /// header.  Equivalent to `ff_flac_decode_frame_header()`'s blocksize parsing
 /// in `libavcodec/flac.c`.
-fn flac_frame_duration(p: &[u8]) -> i64 {
+pub(crate) fn flac_frame_duration(p: &[u8]) -> i64 {
     const BLOCKSIZE: [i64; 16] = [
         0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
     ];

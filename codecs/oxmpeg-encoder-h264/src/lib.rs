@@ -3,7 +3,8 @@
 //!
 //! Pictures are coded as single-slice IDR I pictures, P pictures, or (with
 //! the `bframes` option) B pictures. The first picture is an IDR; later
-//! pictures are P pictures (unless the `gop` option asks for periodic IDRs)
+//! pictures are P pictures (unless the `gop` option asks for periodic IDRs,
+//! or `intra_refresh` replaces them with a rolling intra band)
 //! that predict from the decoded picture buffer, with B pictures between them
 //! when enabled. The `refs` option keeps several references and lets P
 //! partitions select among them by rate-distortion.
@@ -68,18 +69,26 @@
 //!   two-pass bits per picture, or per logical picture (a reference picture
 //!   plus its following B pictures) so the group shares one QP and
 //!   `b_qp_offset` differentiates the B pictures inside it.
-//! - `crf` (0..=51): constant-quality mode, this encoder's own semantics
-//!   (not x264's rate factor; no bit-exactness with x264 is claimed).
-//!   `crf` is the QP an average-complexity picture is coded at, and each
-//!   picture's spatial complexity (mean absolute luma gradient) shifts its
-//!   QP by `-0.6 * 6 * log2(C / C_ref)` against a running average `C_ref`,
-//!   clamped to `crf +- 6` and 0..=51. Twice the average complexity is
-//!   coded 3.6 QP finer, half 3.6 QP coarser, so bits follow content while
-//!   the average QP stays near `crf`. `crf` wins over `bitrate` when both
-//!   are set, and `qp` is ignored. QP 0 is the finest quantization the
-//!   transform supports but is not lossless; I_PCM (`intra=pcm`) is.
-//!   Rejected with `interlaced=paff` (PAFF field coding bypasses the
-//!   controller) and in stats-file pass 1 (the analysis runs at a fixed QP).
+//! - `crf` (0..=51): constant-quality mode. Each picture's spatial
+//!   complexity (mean absolute luma gradient) shifts its QP against a
+//!   running average `C_ref`. `crf` wins over `bitrate` when both are set,
+//!   and `qp` is ignored. QP 0 is the finest quantization the transform
+//!   supports but is not lossless; I_PCM (`intra=pcm`) is. Rejected with
+//!   `interlaced=paff` (PAFF field coding bypasses the controller) and in
+//!   stats-file pass 1 (the analysis runs at a fixed QP).
+//! - `crf_mode` (`qp` or `x264`, default `qp`, requires `crf`): curve of the
+//!   CRF target. `qp` is this encoder's own QP-scale semantics: `crf` is the
+//!   QP an average-complexity picture is coded at, and complexity shifts it
+//!   by `-0.6 * 6 * log2(C / C_ref)`, clamped to `crf +- 6` and 0..=51
+//!   (twice the average complexity is 3.6 QP finer). `x264` treats `crf` as
+//!   x264's rate factor instead: `qscale = 0.85 * 2^((qp - 12) / 6)`,
+//!   scaled by `(C / C_ref)^(1 - 0.6)` and mapped back to QP, i.e.
+//!   `crf + 2.4 * log2(C / C_ref)` clamped to 0..=51 - complex pictures get
+//!   a coarser QP (and more bits), the constant-ratefactor compromise
+//!   between constant quality and constant bitrate. The curve shape follows
+//!   x264; our complexity measure differs from x264's and MB-tree,
+//!   adaptive quantization and predictor feedback are not modelled, so no
+//!   bit-exactness with x264 is claimed.
 //! - `maxrate` / `vbv_maxrate` (bits/s) and `bufsize` / `vbv_bufsize`
 //!   (bits): optional leaky-bucket VBV constraint on top of any QP mode. The
 //!   bucket starts full, refills at `maxrate` per frame time and drains by
@@ -98,6 +107,11 @@
 //! - `i4x4` (default on): let the intra decision also try I_4x4.
 //! - `i8x8` (default off): let the intra decision also try I_8x8. This signals
 //!   the High profile SPS and the PPS `transform_8x8_mode_flag`.
+//! - `i8x8_rd` (default off): with `i8x8`, also offer the 8x8 transform to
+//!   inter macroblocks whose partitions are all 8x8 or larger, and choose the
+//!   transform size per macroblock by rate-distortion (`bits + ssd / lambda²`
+//!   for both sizes, mirroring the intra decision). CAVLC-coded slices only:
+//!   the CABAC inter 8x8 path is not enabled yet.
 //! - `pcm_fallback` (default on): allow a macroblock to switch to I_PCM when
 //!   it wins the rate-distortion comparison against other intra modes.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
@@ -105,7 +119,20 @@
 //!   enabled an IDR lands on the first reference picture whose display index
 //!   is a multiple of `gop`, and the frames between the previous reference
 //!   and it are coded as a P chain (a B picture cannot reference a picture
-//!   the IDR flushes).
+//!   the IDR flushes). With `intra_refresh` the periodic IDRs are disabled
+//!   and `gop` only supplies the default refresh period.
+//! - `intra_refresh` (default off): rolling intra refresh instead of periodic
+//!   IDR pictures (x264's `--intra-refresh`). Every reference picture codes
+//!   one band of macroblock rows entirely intra and keeps the rest inter, so
+//!   the whole picture is refreshed once per cycle while the bitrate stays
+//!   smooth: no IDR flush, no keyframe spike, and a decoder joining mid-stream
+//!   converges within one cycle. A recovery point SEI marks the first picture
+//!   of every cycle (`exact_match_flag` 0: it is a hint, not a guarantee).
+//!   Progressive frame pictures only.
+//! - `intra_refresh_period` (default: `gop` when set, else 30): number of
+//!   reference pictures one full refresh cycle covers. The band is
+//!   `ceil(mb_height / period)` rows, so a period longer than the picture
+//!   height refreshes one row per picture.
 //! - `refs` (1..=8, default 1): reference frames kept in the DPB and activated
 //!   in P slices. Entries are the default list order (most recent first), so
 //!   no `ref_pic_list_modification` is signalled. B pictures still use one
@@ -123,6 +150,23 @@
 //!   `bframes=0`. x264 at `--qp` also codes B 1-2 QP above P. A larger offset
 //!   keeps improving average PSNR at matched bytes (~0.25 dB at 4) but widens
 //!   the B-picture gap.
+//! - `p_weight` (default off): signal PPS `weighted_pred_flag` and code an
+//!   explicit `pred_weight_table` for every P slice. Per-reference luma and
+//!   chroma weights are fitted from the source and the reference picture;
+//!   each P picture is then coded both with and without them and the lower
+//!   rate-distortion cost is kept, so a bad fit is never trusted. Big wins on
+//!   fades (BD-rate -37% P-only, -16% with B pictures measured on a synthetic
+//!   fade), neutral on ordinary content. Progressive streams only.
+//! - `b_weight` (`0`/`1`, or `implicit`/`explicit`, default off): weighted
+//!   prediction for B pictures. `1`/`implicit` sets PPS
+//!   `weighted_bipred_idc = 2`: bi-predicted blocks derive their weights from
+//!   the POC distances of the two references (H.264 8.4.2.3.2).
+//!   `explicit` sets `weighted_bipred_idc = 1` and codes a
+//!   `pred_weight_table` in every B slice with luma and chroma weights fitted
+//!   from the source and each reference picture; each B picture is then coded
+//!   both with and without them and the lower rate-distortion cost is kept.
+//!   `explicit` is for progressive streams only (field-coded pairs and PAFF
+//!   are rejected).
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two
@@ -131,6 +175,19 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
+//! - `deblock_alpha`, `deblock_beta` (-6..=6, default 0): the
+//!   `slice_alpha_c0_offset_div2` and `slice_beta_offset_div2` filter offsets
+//!   (H.264 7.4.3). Negative values lighten the filter, positive values
+//!   strengthen it. Setting either keeps the offsets fixed for the whole
+//!   stream unless `deblock_auto` is enabled.
+//! - `deblock_auto` (default on when neither offset is set): after each
+//!   coded picture, filter its reconstruction with candidate offset pairs
+//!   and keep the pair with the lowest deblocked squared error; the pair is
+//!   signalled on the next picture (the slice header precedes the
+//!   macroblocks). Boundary strengths come from the coded macroblocks, so
+//!   intra, residual and motion edges all weigh in. Measured on three
+//!   24-frame 352x288 clips at QP 22/27/32/37, this gains 1.0-2.7% BD-rate
+//!   over fixed zero offsets; a manual offset pair disables it.
 //! - `interlaced` (`none`, `mbaff`, `mbaff-field`, `mbaff-mixed`,
 //!   `mbaff-adaptive` or `paff`, default `none`): `paff` codes each field
 //!   of an input frame as its own picture (SPS `frame_mbs_only_flag = 0`,

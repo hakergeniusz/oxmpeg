@@ -21,6 +21,7 @@ use oxmpeg_codec_h264::cabac_tables::{
 use oxmpeg_codec_h264::mb::{compute_mbaff_neighbors, mbaff_skip_neighbors};
 
 use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
+use crate::mb::mb_qp_delta;
 
 /// H.264 block categories (`ctxBlockCat`, Table 9-42) for 4:2:0 8-bit.
 pub const CAT_LUMA_DC: usize = 0;
@@ -126,6 +127,13 @@ pub struct CabacSlice {
     /// Whether the macroblock being coded is field-coded: its residual uses
     /// the field significance-map contexts (FFmpeg h264_cabac.c:1661-1664).
     cur_field: bool,
+    /// The decoder's current `mb_field_decoding_flag`: the last flag read, or
+    /// the inferred value when a pair had none (H.264 7.4.4). The skip-flag
+    /// context reads it before the current pair's flag is decoded, so it lags
+    /// one pair behind like FFmpeg's `MB_FIELD(sl)`.
+    effective_field: bool,
+    /// Whether the current pair's flag has been written yet.
+    pair_flag_written: bool,
     /// Slice table stand-in for neighbour lookups: the encoder codes one
     /// slice per picture, so every macroblock belongs to slice 0.
     slice_table: Vec<u16>,
@@ -160,6 +168,8 @@ impl CabacSlice {
             mbaff: false,
             mb_field: vec![false; total],
             cur_field: false,
+            effective_field: false,
+            pair_flag_written: false,
             slice_table: vec![0u16; total],
         }
     }
@@ -196,6 +206,8 @@ impl CabacSlice {
             self.mb_field[row * self.mb_width + mb_x] = field;
         }
         self.cur_field = field;
+        self.effective_field = field;
+        self.pair_flag_written = true;
     }
 
     /// Frame-domain MB index above `(mb_x, mb_y)` for context derivation.
@@ -234,11 +246,22 @@ impl CabacSlice {
     /// skipped (the decoder pre-reads the bottom skip flag, then the field
     /// flag, FFmpeg h264_cabac.c:1938-1962).
     fn field_flag_after_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool, field: bool) {
-        if !self.mbaff || skip {
+        if !self.mbaff {
             return;
         }
-        if mb_y.is_multiple_of(2) || self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+        if mb_y.is_multiple_of(2) {
+            self.pair_flag_written = false;
+        }
+        if !skip && (mb_y.is_multiple_of(2) || self.mb_skip[(mb_y - 1) * self.mb_width + mb_x]) {
             self.field_flag(mb_x, mb_y, field);
+        }
+        if !mb_y.is_multiple_of(2) && !self.pair_flag_written {
+            // Both macroblocks were skipped: no flag is coded and the decoder
+            // infers the pair mode from the retained value (H.264 7.4.4), so
+            // record it for the following pairs' context derivation.
+            for row in mb_y - 1..=mb_y {
+                self.mb_field[row * self.mb_width + mb_x] = self.effective_field;
+            }
         }
     }
 
@@ -671,8 +694,13 @@ impl CabacSlice {
     }
 
     /// Code `mb_qp_delta` for the given macroblock QP.
+    ///
+    /// QP is constant within a slice today, so the delta is 0. The delta is
+    /// clamped to the H.264 7.4.5 range so a future per-MB QP mode cannot
+    /// write an out-of-range value, and `last_qp` follows the QP the decoder
+    /// reconstructs.
     pub fn qp_delta(&mut self, qp: i32) {
-        let delta = qp - self.last_qp;
+        let delta = mb_qp_delta(self.last_qp, qp);
         let ctx0 = usize::from(self.last_delta != 0);
         if delta == 0 {
             self.writer.encode_bin(&mut self.ctx[60 + ctx0], false);
@@ -691,7 +719,7 @@ impl CabacSlice {
             self.writer.encode_bin(&mut self.ctx[60 + ctx], false);
         }
         self.last_delta = delta;
-        self.last_qp = qp;
+        self.last_qp += delta;
     }
 
     /// Code `mb_skip_flag` of a P macroblock. `field` is the pair's
@@ -709,7 +737,7 @@ impl CabacSlice {
                 mb_y as u32,
                 self.mb_width as u32,
                 true,
-                field,
+                self.effective_field,
                 &self.mb_field,
                 &self.slice_table,
                 0,
@@ -757,7 +785,7 @@ impl CabacSlice {
                 mb_y as u32,
                 self.mb_width as u32,
                 true,
-                field,
+                self.effective_field,
                 &self.mb_field,
                 &self.slice_table,
                 0,
@@ -1399,6 +1427,54 @@ impl CabacSlice {
             // list 1 is unused.
             self.ref_blocks[0][i * 4..(i + 1) * 4].fill(0);
             self.ref_blocks[1][i * 4..(i + 1) * 4].fill(-1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fully skipped pair codes no `mb_field_decoding_flag`; the decoder
+    /// keeps the last one (H.264 7.4.4), so the neighbour record must too.
+    /// Otherwise the next pair derives its field-flag and skip contexts from
+    /// a wrong neighbour and the CABAC stream desynchronizes.
+    #[test]
+    fn skipped_pair_keeps_the_effective_field_flag() {
+        let mut slice = CabacSlice::new(2, 2, 26, false, 0);
+        slice.set_mbaff(true);
+        slice.set_cur_field(true);
+        // First pair: coded, so its field flag is written.
+        slice.p_skip(0, 0, false, true);
+        slice.p_skip(0, 1, false, true);
+        assert!(slice.effective_field);
+        // Second pair: both macroblocks skipped, no flag coded.
+        slice.p_skip(1, 0, true, true);
+        slice.p_skip(1, 1, true, true);
+        // mb_width is 2: index 1 is (x=1, y=0), index 3 is (x=1, y=1).
+        assert!(slice.mb_field[1], "top row of the skipped pair");
+        assert!(slice.mb_field[3], "bottom row of the skipped pair");
+        assert!(slice.effective_field);
+    }
+
+    /// The running QP follows the deltas the CABAC writer emits: for a QP
+    /// sequence that per-MB adaptation could produce, `last_qp` lands exactly
+    /// on the requested QP and every delta stays in the H.264 7.4.5 range.
+    #[test]
+    fn qp_delta_tracks_the_running_qp() {
+        let mut slice = CabacSlice::new(4, 4, 0, true, 0);
+        let mut last = 0;
+        // Every step is within -26..=25.
+        for qp in [25, 0, 25, 50, 24, 49] {
+            slice.qp_delta(qp);
+            let delta = slice.last_qp - last;
+            assert!(
+                (crate::mb::MB_QP_DELTA_MIN..=crate::mb::MB_QP_DELTA_MAX).contains(&delta),
+                "last {last} -> {qp}: delta {delta}"
+            );
+            last += delta;
+            assert_eq!(slice.last_qp, qp);
+            assert!((0..=51).contains(&last), "running QP {last}");
         }
     }
 }

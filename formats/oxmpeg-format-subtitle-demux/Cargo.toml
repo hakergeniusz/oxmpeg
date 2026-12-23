@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Raw text subtitle demuxers: SubRip (FFmpeg srtdec.c)"
+description = "Raw subtitle demuxers: SubRip, WebVTT, ASS/SSA, TTML and EBU STL (FFmpeg srtdec.c, webvttdec.c, assdec.c, W3C TTML, EBU Tech 3264)"
 repository.workspace = true
 publish = false
 
@@ -14,6 +14,9 @@ oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-format-subtitle-mux = { workspace = true }
 
 [lints]
 workspace = true

@@ -1097,6 +1097,102 @@ fn p_slice_static_sequence_is_mostly_skip() {
     }
 }
 
+/// A clip that fades to black: each picture is a scaled copy of the next
+/// reference, which is exactly what weighted prediction models.
+fn fade_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(37) + v.wrapping_mul(91) + (u * v).rem_euclid(53)) as u8;
+    (0..frames)
+        .map(|t| {
+            // 256 at the first picture, down to ~0 at the last one.
+            let scale = (frames - t) as u32 * 256 / frames as u32;
+            let fade = |value: u8, center: u32| -> u8 {
+                let delta = i64::from(value) - i64::from(center);
+                (i64::from(center) + ((delta * i64::from(scale)) >> 8)).clamp(0, 255) as u8
+            };
+            yuv420_frame(
+                width,
+                height,
+                |x, y| fade(texture(x as i32 + 2, y as i32 + 1), 0),
+                |x, y| fade(texture(x as i32, y as i32), 128),
+                |x, y| fade(texture(x as i32 + 1, y as i32), 128),
+            )
+        })
+        .collect()
+}
+
+/// Explicit P weighted prediction (`p_weight`): on a fade the weighted stream
+/// is smaller, and both decoders reconstruct it bit-identically.
+#[test]
+fn p_weighted_prediction_decodes_identically_with_ffmpeg() {
+    let frames = fade_clip(64, 48, 9);
+    let plain = {
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let weighted = {
+        let mut enc =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", "26"), ("p_weight", "1")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_ne!(plain, weighted, "p_weight must change the stream on a fade");
+    assert!(
+        weighted.len() < plain.len(),
+        "weighted prediction must save bits on a fade: {} >= {}",
+        weighted.len(),
+        plain.len()
+    );
+    let decoded = decode(&weighted);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&weighted, 64, 48, frames.len(), "p-weight") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
+/// Explicit B weighted prediction (`b_weight = explicit`): on a fade the
+/// weighted stream is smaller, and both decoders reconstruct it
+/// bit-identically, in CAVLC and CABAC.
+#[test]
+fn b_explicit_weighted_prediction_decodes_identically_with_ffmpeg() {
+    let frames = fade_clip(64, 48, 9);
+    for entropy in ["cavlc", "cabac"] {
+        let base = [("qp", "26"), ("bframes", "2"), ("entropy", entropy)];
+        let plain = encode_b_stream(&frames, 64, 48, &base);
+        let mut options = base.to_vec();
+        options.push(("b_weight", "explicit"));
+        let weighted = encode_b_stream(&frames, 64, 48, &options);
+        assert!(
+            count_b_pictures(&weighted) > 0,
+            "{entropy}: the clip must contain B pictures"
+        );
+        assert_ne!(
+            plain, weighted,
+            "{entropy}: b_weight must change the stream on a fade"
+        );
+        assert!(
+            weighted.len() < plain.len(),
+            "{entropy}: weighted prediction must save bits on a fade: {} >= {}",
+            weighted.len(),
+            plain.len()
+        );
+        let decoded = decode(&weighted);
+        assert_eq!(decoded.len(), frames.len(), "{entropy}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(&weighted, 64, 48, frames.len(), "b-weight") else {
+            return;
+        };
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(oxmpeg, ffmpeg, "{entropy}: decoders disagree");
+    }
+}
+
 /// Oxmpeg's decoder and FFmpeg must reconstruct every picture of a P-slice
 /// stream bit-identically (equal frames imply equal framecrc).
 #[test]
@@ -1694,6 +1790,68 @@ fn paff_framecrc_matches_ffmpeg() {
     }
 }
 
+/// A mostly static clip: a fixed textured background with a moving bright
+/// box. P pictures then contain fully skipped pairs next to coded ones, which
+/// is what exercises the carried `mb_field_decoding_flag`.
+fn static_clip_with_moving_box(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let background = |x: u32, y: u32| (32 + ((x * 3 + y * 5) & 0x3f)) as u8;
+    (0..frames)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                |x, y| {
+                    // The box jumps one macroblock column per frame, so pairs
+                    // alternate between skipped and coded as it passes.
+                    let bx = (x as i32 - 16 * t as i32).rem_euclid(width as i32);
+                    if bx < 16 && y < 16 {
+                        220
+                    } else {
+                        background(x, y)
+                    }
+                },
+                background,
+                |_x, _y| 128u8,
+            )
+        })
+        .collect()
+}
+
+/// MBAFF: FFmpeg and the Oxmpeg decoder must produce identical framecrc for
+/// frame pairs and field pairs, in both entropies. Field pairs are where the
+/// carried `mb_field_decoding_flag` of fully skipped pairs matters: it feeds
+/// the skip-flag context of the following pairs, and a mismatch desynchronizes
+/// the CABAC decoder (FFmpeg reports "Reference N >= M").
+#[test]
+fn mbaff_framecrc_matches_ffmpeg() {
+    let Some(bin) = ffmpeg_bin() else { return };
+    for options in [
+        vec![("qp", "26"), ("interlaced", "mbaff")],
+        vec![("qp", "26"), ("interlaced", "mbaff"), ("entropy", "cabac")],
+        vec![("qp", "26"), ("interlaced", "mbaff-field")],
+        vec![
+            ("qp", "26"),
+            ("interlaced", "mbaff-field"),
+            ("entropy", "cabac"),
+        ],
+        vec![
+            ("qp", "26"),
+            ("interlaced", "mbaff-field"),
+            ("entropy", "cabac"),
+            ("deblock", "0"),
+        ],
+        vec![("qp", "26"), ("interlaced", "mbaff-mixed")],
+    ] {
+        let frames = static_clip_with_moving_box(64, 48, 6);
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &options)).unwrap();
+        let stream = encode_frames(&mut enc, &frames).concat();
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "mbaff");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames.len(), frames.len(), "{options:?}: frame count");
+        assert_eq!(ff_frames, ox_frames, "{options:?}: framecrc differs");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rate control
 // ---------------------------------------------------------------------------
@@ -1883,6 +2041,49 @@ fn b_slice_decodes_identically_with_ffmpeg() {
         }
         assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
     }
+}
+
+/// B pictures run the adaptive deblocking search too: with `bframes=2` and
+/// `deblock_auto` the offsets it picks are signalled in the slice headers,
+/// and FFmpeg must reconstruct the stream bit-identically to oxmpeg's own
+/// decoder. `deblock_auto=0` keeps the fixed offsets, so the two streams
+/// differ exactly when the search is active.
+#[test]
+fn b_slice_deblock_auto_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 9);
+    let mut enc = H264Encoder::new(&builder_with(
+        48,
+        32,
+        &[("qp", "40"), ("bframes", "2"), ("deblock_auto", "1")],
+    ))
+    .unwrap();
+    let stream = encode_frames_reordered(&mut enc, &frames).concat();
+    assert!(count_b_pictures(&stream) > 0);
+    let mut fixed = H264Encoder::new(&builder_with(
+        48,
+        32,
+        &[("qp", "40"), ("bframes", "2"), ("deblock_auto", "0")],
+    ))
+    .unwrap();
+    let fixed_stream = encode_frames_reordered(&mut fixed, &frames).concat();
+    assert_ne!(
+        stream, fixed_stream,
+        "deblock_auto must pick non-zero offsets on this clip"
+    );
+
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "b-deblock-auto") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(
+        ours, ffmpeg,
+        "decoders disagree for B slices with deblock_auto"
+    );
 }
 
 /// B pictures must not lose PSNR against the IP-only chain at equal QP, and
@@ -2367,7 +2568,7 @@ fn yuv420_from_bytes(data: &[u8], width: u32, height: u32) -> Frame {
 /// checking every stream against FFmpeg's framecrc. Run with:
 ///
 /// ```sh
-/// OXMPEG_RD_CLIP_DIR=/var/cache/zstd5/h264-crf/clips \
+/// OXMPEG_RD_CLIP_DIR=<clip-dir> \
 ///   cargo test -p oxmpeg-encoder-h264 --test roundtrip rd_sweep -- --ignored --nocapture
 /// ```
 #[test]
@@ -2463,4 +2664,307 @@ fn sweep_point(
         );
     }
     println!("{name},{mode},{value},{},{psnr_db:.4}", stream.len());
+}
+
+// ---------------------------------------------------------------------------
+// CRF (constant quality)
+// ---------------------------------------------------------------------------
+
+/// `crf_mode` selects the CRF curve: unknown values and a mode without a
+/// `crf` target are rejected, both documented curves are accepted.
+#[test]
+fn crf_mode_option_is_validated() {
+    assert!(
+        H264Encoder::new(&builder_with(
+            16,
+            16,
+            &[("crf", "26"), ("crf_mode", "magic")]
+        ))
+        .is_err()
+    );
+    assert!(H264Encoder::new(&builder_with(16, 16, &[("crf_mode", "x264")])).is_err());
+    for mode in ["qp", "x264"] {
+        assert!(
+            H264Encoder::new(&builder_with(16, 16, &[("crf", "26"), ("crf_mode", mode)])).is_ok(),
+            "{mode}"
+        );
+    }
+}
+
+/// A clip whose spatial detail changes every few frames, so the CRF
+/// complexity reference sees a range of picture complexities.
+fn varying_detail_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let detail_levels = [1i32, 2, 4, 8, 3, 6];
+    (0..frames as u32)
+        .map(|t| {
+            let detail = detail_levels[(t / 3) as usize % detail_levels.len()];
+            let shift = t as i32 * 2;
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    let u = (x as i32 - shift) * detail;
+                    let v = (y as i32 - t as i32) * detail;
+                    (u.wrapping_mul(17) ^ v.wrapping_mul(29) ^ (u * v).rem_euclid(53)) as u8
+                },
+                move |x, y| (128 + (x as i32 - y as i32) / 2 + t as i32).clamp(0, 255) as u8,
+                move |x, y| (200 - x as i32 / 3 - y as i32 / 5).clamp(0, 255) as u8,
+            )
+        })
+        .collect()
+}
+
+/// The opt-in x264 rate-factor curve changes the QP decisions and the stream,
+/// and the stream still decodes cleanly in both decoders.
+#[test]
+fn x264_crf_mode_roundtrips_and_matches_ffmpeg() {
+    let frames = varying_detail_clip(64, 48, 18);
+    let encode = |options: &[(&str, &str)]| {
+        let mut enc = H264Encoder::new(&builder_with(64, 48, options)).unwrap();
+        let mut qps = Vec::new();
+        let mut packets = Vec::new();
+        for frame in &frames {
+            enc.send_frame(Some(frame)).unwrap();
+            let packet = enc.receive_packet().unwrap();
+            qps.push(enc.current_qp());
+            packets.push(packet.data.data().to_vec());
+        }
+        enc.send_frame(None).unwrap();
+        (qps, packets.concat())
+    };
+    let (default_qps, default_stream) = encode(&[("crf", "26")]);
+    let (x264_qps, x264_stream) = encode(&[("crf", "26"), ("crf_mode", "x264")]);
+    assert_ne!(
+        framecrc_hash(&default_stream),
+        framecrc_hash(&x264_stream),
+        "the x264 curve must change the stream"
+    );
+    assert_ne!(
+        default_qps, x264_qps,
+        "the x264 curve must change the QP decisions"
+    );
+
+    let decoded = decode(&x264_stream);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert!(psnr(&frames[i], frame) > 22.0, "frame {i}");
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&x264_stream, 64, 48, frames.len(), "x264-crf") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg, "decoders differ on the x264-CRF stream");
+}
+
+// ---------------------------------------------------------------------------
+// QP range and per-MB QP bounds
+// ---------------------------------------------------------------------------
+
+/// Every slice header of an Annex B stream, parsed with the decoder's own
+/// header parser.
+fn slice_headers(annexb: &[u8]) -> Vec<oxmpeg_codec_h264::slice::SliceHeader> {
+    use oxmpeg_codec_h264::nal::NalUnitType;
+    let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = std::array::from_fn(|_| None);
+    let mut pps_list: [Option<oxmpeg_codec_h264::pps::Pps>; 256] = std::array::from_fn(|_| None);
+    let mut headers = Vec::new();
+    for nalu in oxmpeg_codec_h264::nal::split_annex_b(annexb) {
+        match nalu.nal_type {
+            NalUnitType::Sps => {
+                let sps = oxmpeg_codec_h264::sps::parse_sps(&nalu.data).unwrap();
+                let id = sps.sps_id as usize;
+                sps_list[id] = Some(sps);
+            }
+            NalUnitType::Pps => {
+                let pps = oxmpeg_codec_h264::pps::parse_pps(&nalu.data, &sps_list).unwrap();
+                let id = pps.pps_id as usize;
+                pps_list[id] = Some(pps);
+            }
+            NalUnitType::Slice | NalUnitType::Idr => {
+                let hdr = oxmpeg_codec_h264::slice::parse_slice_header(
+                    &nalu.data,
+                    nalu.nal_type,
+                    nalu.nal_ref_idc,
+                    &sps_list,
+                    &pps_list,
+                )
+                .unwrap();
+                headers.push(hdr);
+            }
+            _ => {}
+        }
+    }
+    headers
+}
+
+/// `slice_qp_delta` (H.264 7.4.3) is bounded to `-(26 + QpBdOffsetY/2)..=25`;
+/// 8-bit video gives -26..=25. Every QP the encoder accepts must map into
+/// that range, with `slice_qp` recovering the requested QP exactly.
+#[test]
+fn slice_qp_delta_is_in_spec_range_for_every_qp() {
+    let frame = yuv420_frame(
+        16,
+        16,
+        |x, y| ((x * 9 + y * 5) % 256) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |_, _| 128,
+    );
+    for entropy in ["cavlc", "cabac"] {
+        for qp in 0..=51u8 {
+            let qp_s = qp.to_string();
+            let mut enc = H264Encoder::new(&builder_with(
+                16,
+                16,
+                &[("qp", qp_s.as_str()), ("entropy", entropy)],
+            ))
+            .unwrap();
+            let data = encode(&mut enc, &frame);
+            let headers = slice_headers(&data);
+            assert_eq!(headers.len(), 1, "{entropy} QP {qp}");
+            let h = &headers[0];
+            assert!(
+                (-26..=25).contains(&h.slice_qp_delta),
+                "{entropy} QP {qp}: slice_qp_delta {}",
+                h.slice_qp_delta
+            );
+            assert_eq!(h.slice_qp_delta, i32::from(qp) - 26, "{entropy} QP {qp}");
+            assert_eq!(h.slice_qp, i32::from(qp), "{entropy} QP {qp}");
+        }
+    }
+}
+
+/// `b_qp_offset` is applied on top of the picture QP and the result is
+/// clamped to 0..=51. At the ends of the range no slice may leave the range
+/// or write an out-of-range `slice_qp_delta`, and the B picture must carry
+/// the clamped QP.
+#[test]
+fn b_qp_offset_clamps_picture_qp_at_the_ends() {
+    let frames = moving_clip(32, 24, 5);
+    // (base QP, offset, expected clamped B QP)
+    for (qp, offset, want_b) in [(5u8, -12i32, 0i32), (45, 12, 51)] {
+        let qp_s = qp.to_string();
+        let off_s = offset.to_string();
+        let mut enc = H264Encoder::new(&builder_with(
+            32,
+            24,
+            &[
+                ("qp", qp_s.as_str()),
+                ("bframes", "1"),
+                ("b_qp_offset", off_s.as_str()),
+            ],
+        ))
+        .unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        assert!(count_b_pictures(&stream) > 0, "QP {qp} offset {offset}");
+        let headers = slice_headers(&stream);
+        assert_eq!(headers.len(), frames.len());
+        for h in &headers {
+            assert!((0..=51).contains(&h.slice_qp), "slice_qp {}", h.slice_qp);
+            assert!((-26..=25).contains(&h.slice_qp_delta));
+        }
+        assert!(
+            headers.iter().any(|h| h.slice_qp == want_b),
+            "QP {qp} offset {offset}: no B slice at clamped QP {want_b}"
+        );
+        assert_eq!(decode(&stream).len(), frames.len());
+    }
+}
+
+/// QP 0 and 51 are the ends of the H.264 QP range: an intra picture at each
+/// end must decode in oxmpeg's decoder and in FFmpeg to identical samples.
+#[test]
+fn qp_extremes_decode_identically_with_ffmpeg() {
+    let frame = yuv420_frame(
+        48,
+        32,
+        |x, y| ((x * 7 + y * 5) % 251) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |x, y| ((x + y * 3) % 256) as u8,
+    );
+    for entropy in ["cavlc", "cabac"] {
+        for qp in ["0", "51"] {
+            let mut enc =
+                H264Encoder::new(&builder_with(48, 32, &[("qp", qp), ("entropy", entropy)]))
+                    .unwrap();
+            let data = encode(&mut enc, &frame);
+            let frames = decode(&data);
+            assert_eq!(frames.len(), 1, "{entropy} QP {qp}");
+            if let Some(raw) = ffmpeg_decode(&data, 48, 32, "qp-extremes") {
+                assert_eq!(
+                    raw,
+                    frame_to_yuv(&frames[0]),
+                    "{entropy} QP {qp}: decoders differ"
+                );
+            }
+        }
+    }
+}
+
+/// The same extreme QPs on an inter sequence (P and B pictures), where the
+/// per-MB paths (skip, residual, QP delta syntax) are exercised.
+#[test]
+fn inter_qp_extremes_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 4);
+    for qp in ["0", "51"] {
+        let mut enc =
+            H264Encoder::new(&builder_with(48, 32, &[("qp", qp), ("bframes", "1")])).unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "QP {qp}");
+        let Some(raw) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "inter-qp-extremes")
+        else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(raw, ours, "QP {qp}: decoders differ");
+    }
+}
+
+/// Rolling intra refresh (`intra_refresh`): every P picture forces one band
+/// of macroblock rows to intra instead of coding a periodic IDR. 176x144 is
+/// 11x9 macroblocks, so a period of 3 refreshes three rows per picture. Both
+/// decoders must reconstruct the banded stream bit-identically.
+#[test]
+fn intra_refresh_decodes_identically_with_ffmpeg() {
+    let (width, height) = (176, 144);
+    let frames_in: Vec<Frame> = (0..6u32)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    let sx = x.saturating_sub(2 * t);
+                    let sy = y.saturating_sub(t);
+                    (((sx * 5 + sy * 3) % 200 + 20) & 255) as u8
+                },
+                move |x, y| (((x + t) * 3 + y * 5) & 255) as u8,
+                move |x, y| ((x * 7 + (y + t) * 2) & 255) as u8,
+            )
+        })
+        .collect();
+    let mut enc = H264Encoder::new(&builder_with(
+        width,
+        height,
+        &[("intra_refresh", "1"), ("intra_refresh_period", "3")],
+    ))
+    .unwrap();
+    let packets = encode_frames(&mut enc, &frames_in);
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames_in.len());
+    let Some(ffmpeg) =
+        ffmpeg_decode_frames(&stream, width, height, frames_in.len(), "intra-refresh")
+    else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg, "decoders differ on an intra-refresh sequence");
 }

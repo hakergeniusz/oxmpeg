@@ -13,7 +13,9 @@ use oxmpeg_format_matroska_mux as _;
 // Link the Matroska/WebM demuxer for the round-trip tests.
 use oxmpeg_format_webm as _;
 
+use std::io::SeekFrom;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
@@ -25,7 +27,10 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::Stream;
-use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_format::io::{BufferedIo, IoContext};
+use oxmpeg_format::registry::{
+    find_demuxer_by_name, find_muxer_by_name, guess_muxer_by_extension, muxers,
+};
 
 /// `ffmpeg -bitexact -i tone.wav -map_metadata -1 -c:a copy -bitexact
 ///    -f matroska -y ref.mkv`
@@ -338,14 +343,9 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
     .unwrap();
     out.write_packet(&packet(1, 1000, 1000, b"Second cue"))
         .unwrap();
-    // WebVTT is forced into a BlockGroup even without a duration.
-    out.write_packet(&packet(
-        3,
-        2000,
-        0,
-        b"00:00:02.000 --> 00:00:03.000\nThird cue",
-    ))
-    .unwrap();
+    // WebVTT is forced into a BlockGroup even without a duration. The
+    // codec payload is cue text; the muxer adds the id/settings lines.
+    out.write_packet(&packet(3, 2000, 0, b"Third cue")).unwrap();
     out.finish().unwrap();
 
     let mut input = InputContext::open(&path).unwrap();
@@ -389,10 +389,10 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
 
     let vtt: Vec<_> = packets.iter().filter(|p| p.stream_index == 3).collect();
     assert_eq!(vtt.len(), 1);
-    assert_eq!(
-        vtt[0].data.data(),
-        b"00:00:02.000 --> 00:00:03.000\nThird cue"
-    );
+    // The demuxer splits the D_WEBVTT block into id/settings side data
+    // (empty here) plus a text-only payload (matroska_parse_webvtt).
+    assert_eq!(vtt[0].data.data(), b"Third cue");
+    assert!(vtt[0].side_data.is_empty());
     assert_eq!((vtt[0].pts, vtt[0].duration), (2000, 0));
 }
 
@@ -477,4 +477,374 @@ fn subtitle_mux_validated_by_ffprobe_and_ffmpeg() {
         srt.contains("00:00:01,000 --> 00:00:02,000"),
         "missing second cue timing: {srt}"
     );
+}
+
+#[test]
+fn attachment_mux_roundtrips_and_validated_by_ffprobe_and_ffmpeg() {
+    let data: &[u8] = b"OTTO\x00 fake font bytes \x01\x02\x03";
+    let tmp = TempDir::new("matroska_mux_attachment");
+    let path = tmp.path("oxmpeg_fate_mkv_attachment.mkv");
+
+    let attachment = {
+        let mut params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+        params.extradata = data.to_vec();
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 1000);
+        stream.metadata.set("filename", "myfont.ttf");
+        stream.metadata.set("mimetype", "font/ttf");
+        stream.metadata.set("title", "My Font");
+        stream
+    };
+
+    let streams = [pcm_stream(), attachment];
+    let mut out = OutputContext::create(&path, "matroska", &streams).unwrap();
+    let mut packet = Packet::from_slice(&[0u8; 400]);
+    packet.pts = 0;
+    packet.dts = 0;
+    packet.duration = 25;
+    packet.flags = PacketFlags::KEY;
+    out.write_packet(&packet).unwrap();
+    out.finish().unwrap();
+
+    // Our demuxer reads the attachment back: an Attachment stream with the
+    // file bytes in extradata and the original metadata.
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 2);
+    let read_back = &input.streams[1];
+    assert_eq!(read_back.codec_params.media_type, MediaType::Attachment);
+    assert_eq!(read_back.codec_params.extradata, data);
+    assert_eq!(read_back.metadata.get("filename"), Some("myfont.ttf"));
+    assert_eq!(read_back.metadata.get("mimetype"), Some("font/ttf"));
+    assert_eq!(read_back.metadata.get("title"), Some("My Font"));
+    // Drop the input before ffprobe opens the same file.
+    drop(input);
+
+    let have_ffprobe = Command::new("ffprobe")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_ffprobe {
+        eprintln!("SKIP: ffprobe not available");
+        return;
+    }
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type:stream_tags=filename,mimetype",
+            "-of",
+            "csv=p=0",
+            &path,
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probed = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        probed
+            .lines()
+            .any(|l| l == "attachment,myfont.ttf,font/ttf"),
+        "ffprobe should list the attachment with its tags: {probed}"
+    );
+
+    // ffmpeg extracts the attachment byte-identically.
+    let have_ffmpeg = Command::new("ffmpeg")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_ffmpeg {
+        eprintln!("SKIP: ffmpeg not available");
+        return;
+    }
+    let extracted = tmp.path("extracted.ttf");
+    let dump = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-dump_attachment:t",
+            &extracted,
+            "-i",
+            &path,
+            "-map",
+            "0:a",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        dump.status.success(),
+        "ffmpeg attachment dump failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    assert_eq!(std::fs::read(&extracted).unwrap(), data);
+}
+
+// ---------------------------------------------------------------------------
+// Live / streaming WebM output
+// ---------------------------------------------------------------------------
+
+/// Non-seekable sink whose bytes can be read back while the muxer keeps
+/// writing - a pipe that never blocks.
+struct SharedPipe {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl IoContext for SharedPipe {
+    fn read(&mut self, _buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+        Ok(0)
+    }
+    fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+        self.data.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn seek(&mut self, _pos: SeekFrom) -> oxmpeg_core::error::Result<u64> {
+        Err(Error::Other("not seekable".into()))
+    }
+    fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.data.lock().unwrap().len() as u64)
+    }
+    fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.data.lock().unwrap().len() as u64)
+    }
+    fn is_seekable(&self) -> bool {
+        false
+    }
+}
+
+/// Seekable in-memory reader used to demux snapshots of the growing stream.
+struct MemoryReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl IoContext for MemoryReader {
+    fn read(&mut self, buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+        let n = buf.len().min(self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn write(&mut self, _buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+        Err(Error::Other("read-only".into()))
+    }
+    fn seek(&mut self, pos: SeekFrom) -> oxmpeg_core::error::Result<u64> {
+        self.pos = match pos {
+            SeekFrom::Start(p) => p as usize,
+            SeekFrom::End(off) => (self.data.len() as i64 + off).max(0) as usize,
+            SeekFrom::Current(off) => (self.pos as i64 + off).max(0) as usize,
+        };
+        Ok(self.pos as u64)
+    }
+    fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.pos as u64)
+    }
+    fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.data.len() as u64)
+    }
+    fn is_seekable(&self) -> bool {
+        true
+    }
+}
+
+/// Demux a WebM snapshot with the Oxmpeg demuxer, returning every packet.
+fn demux_webm(data: &[u8]) -> Vec<Packet> {
+    let factory = find_demuxer_by_name("webm").expect("webm demuxer registered");
+    let mut demuxer = factory.create().unwrap();
+    let mut io = BufferedIo::new(Box::new(MemoryReader {
+        data: data.to_vec(),
+        pos: 0,
+    }));
+    demuxer.read_header(&mut io).expect("read_header");
+    let mut packets = Vec::new();
+    loop {
+        match demuxer.read_packet(&mut io) {
+            Ok(p) => packets.push(p),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e:?}"),
+        }
+    }
+    packets
+}
+
+/// Number of packets ffprobe reports for `path`.
+fn ffprobe_packet_count(path: &str) -> usize {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+/// WebM live output: the Segment and every Cluster keep an unknown size, no
+/// Cues/Duration are written, and both the Oxmpeg demuxer and ffprobe can
+/// read every packet from the file while it is still growing.
+#[test]
+fn webm_live_output_is_readable_while_growing() {
+    let factory = find_muxer_by_name("webm").expect("webm muxer registered");
+    let mut muxer = factory.create().unwrap();
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let mut io = BufferedIo::new(Box::new(SharedPipe {
+        data: Arc::clone(&sink),
+    }));
+
+    let stream = media_stream(CodecId::Vp9, MediaType::Video, &[]);
+    muxer.write_header(&mut io, &[stream]).unwrap();
+
+    let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0x30 + i as u8; 200 + i * 37]).collect();
+    // Two packets per Cluster, then a 1.5 s jump rolls the Cluster over, so
+    // the growing stream is read across unknown-size Cluster boundaries.
+    let timestamps = [0i64, 40, 1500, 1540, 3040];
+    for (i, payload) in payloads.iter().enumerate() {
+        muxer
+            .write_packet(&mut io, &packet(0, timestamps[i], 40, payload))
+            .unwrap();
+        // No trailer, no extra flush: write_packet already pushed the block
+        // through, so the snapshot is exactly what a live reader sees.
+        let snapshot = sink.lock().unwrap().clone();
+        let demuxed = demux_webm(&snapshot);
+        assert_eq!(
+            demuxed.len(),
+            i + 1,
+            "packet {i} is not readable from the growing stream"
+        );
+        assert_eq!(demuxed[i].data.data(), payload.as_slice());
+        assert_eq!(demuxed[i].pts, timestamps[i]);
+    }
+
+    // ffprobe on the partial file (all packets written, no trailer yet).
+    let tmp = TempDir::new("webm_live_growing");
+    let path = tmp.path("oxmpeg_fate_webm_live_partial.webm");
+    std::fs::write(&path, &*sink.lock().unwrap()).unwrap();
+    if common::require_interop_ffmpeg("ffprobe") {
+        assert_eq!(
+            ffprobe_packet_count(&path),
+            5,
+            "ffprobe on the partial file"
+        );
+    }
+
+    muxer.write_trailer(&mut io).unwrap();
+    let full = sink.lock().unwrap().clone();
+
+    // Structural live invariants: unknown Segment and Cluster sizes, and no
+    // SeekHead / Cues / Duration that a live writer could not have patched.
+    let segment_id = [0x18, 0x53, 0x80, 0x67];
+    let pos = full
+        .windows(4)
+        .position(|w| w == segment_id)
+        .expect("Segment ID");
+    assert_eq!(
+        &full[pos + 4..pos + 12],
+        &[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        "live Segment must keep an unknown size"
+    );
+    let cluster_id = [0x1f, 0x43, 0xb6, 0x75];
+    let mut clusters = 0;
+    for window in full.windows(12) {
+        if window[..4] == cluster_id {
+            assert_eq!(
+                &window[4..12],
+                &[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                "live Cluster must keep an unknown size"
+            );
+            clusters += 1;
+        }
+    }
+    assert_eq!(clusters, 3, "1.5 s jumps roll the live Cluster over");
+    assert!(
+        !full.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]),
+        "no Cues"
+    );
+    assert!(
+        !full.windows(4).any(|w| w == [0x11, 0x4d, 0x9b, 0x74]),
+        "no SeekHead"
+    );
+    assert!(
+        !full.windows(2).any(|w| w == [0x44, 0x89]),
+        "no Duration in live output"
+    );
+
+    // The finished live file still demuxes completely.
+    let demuxed = demux_webm(&full);
+    assert_eq!(demuxed.len(), payloads.len());
+    for (i, p) in demuxed.iter().enumerate() {
+        assert_eq!(p.data.data(), payloads[i].as_slice());
+    }
+
+    let final_path = tmp.path("oxmpeg_fate_webm_live_final.webm");
+    std::fs::write(&final_path, &full).unwrap();
+    if common::require_interop_ffmpeg("ffprobe") {
+        assert_eq!(
+            ffprobe_packet_count(&final_path),
+            5,
+            "ffprobe on the final file"
+        );
+    }
+}
+
+/// `live=1` forces the streaming layout on a seekable file output, and the
+/// result is still a valid WebM that the demuxer reads back.
+#[test]
+fn webm_live_option_forces_streaming_on_file_output() {
+    let tmp = TempDir::new("webm_live_option");
+    let path = tmp.path("oxmpeg_fate_webm_live_option.webm");
+    let mut out = OutputContext::create_with_options(
+        &path,
+        "webm",
+        &[media_stream(CodecId::Vp9, MediaType::Video, &[])],
+        &[("live".to_string(), "1".to_string())],
+        &[],
+    )
+    .unwrap();
+    for i in 0..3 {
+        out.write_packet(&packet(0, i * 40, 40, &[0x77; 64]))
+            .unwrap();
+    }
+    out.finish().unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    let segment_id = [0x18, 0x53, 0x80, 0x67];
+    let pos = bytes
+        .windows(4)
+        .position(|w| w == segment_id)
+        .expect("Segment ID");
+    assert_eq!(
+        &bytes[pos + 4..pos + 12],
+        &[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    );
+    assert!(!bytes.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]));
+
+    let demuxed = demux_webm(&bytes);
+    assert_eq!(demuxed.len(), 3);
+    if common::require_interop_ffmpeg("ffprobe") {
+        assert_eq!(ffprobe_packet_count(&path), 3);
+    }
 }

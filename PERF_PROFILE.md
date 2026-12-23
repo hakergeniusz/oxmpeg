@@ -24,8 +24,7 @@ Wall time is the hyperfine median; RSS is the peak from the same runs.
 | `src19td.IBP.264` | 720x480 High, 257 frames | 257 | 3.068 s | 160.0 MiB | 39.18 G | 12.32 G |
 
 The 1080p Hi422 vector is synthetic (system ffmpeg, `testsrc2`, 25 frames),
-generated because no 1920x1088 10-bit 4:2:2 conformance sample exists locally.
-It lives at `/var/cache/zstd5/perf/vectors/hi422_10bit_1080p.264`.
+generated because no 1920x1088 10-bit 4:2:2 conformance sample exists.
 `src19td.IBP.264` is the same vector as the 2026-11-27 profile.
 
 ## Top self-time symbols
@@ -145,7 +144,8 @@ flat samples at 999 Hz. Top self time: `hevc_dsp::transform::idct` 25.70%,
 8.35%, `hevc_cabac::decode_bin` 7.04%, `hevc::picture::Picture::cropped_planes`
 5.25%, `hevc::coefficients::decode_coefficients` 4.78%, libc `memmove` 3.99%,
 `hevc_dsp::intra::pred_planar` 2.95%, `adler32::Adler32::write_slice` 2.53%.
-The transform is the clear HEVC hotspot.
+The transform is the clear HEVC hotspot on this intra-only sample; on inter
+content SAO leads - see the 2026-12-19 HEVC instruction profile below.
 
 ## Tried and rejected (2026-12-12)
 
@@ -185,3 +185,53 @@ but cycles did not fall correspondingly and branch mispredictions rose about
 variant without `Option` and with the original branch structure behaved the
 same. Do not retry this hoist, and do not count the 4% instruction reduction
 as a win.
+
+# HEVC decoder instruction profile (2026-12-19)
+
+Measured on main at commit `6f419c64`, release `oxmpeg-framecrc`
+(md5 `c36a5cdcb672f629415bd43c8c3830cc`), native HEVC decoder
+(`OXMPEG_DECODER=hevc`), flat `perf record -e instructions:u -F 999`.
+`perf record -g` is still refused here (`perf_event_paranoid=2`, no
+`CAP_PERFMON`). Percentages are instruction-event sample shares (retired
+instructions), not wall time.
+
+Two FATE samples cover the two HEVC workload shapes:
+
+| Vector | Content | Instructions |
+|---|---|---:|
+| `food.hevc` | 3840x2160 10-bit 4:2:2, one intra frame | 2.42 G |
+| `pir.hevc` | 1920x1080 8-bit 4:2:0, 10 frames, inter | 2.68 G |
+
+Top self symbols, `food.hevc` (intra): `transform::idct` 29.4%,
+`cabac::decode_bin` 16.8%, `residual::decode_residual` 13.2%,
+`coefficients::decode_coefficients` 6.1%, `intra::intra_predict_tu` 3.5%.
+
+Top self symbols, `pir.hevc` (inter): `sao::sao_edge_filter` 22.7%,
+`inter::put_chroma` 8.8%, `inter::uni_luma` 7.6%, `transform::idct` 6.1%,
+`inter::uni_chroma` 5.8%, `inter::put_luma` 5.7%, `filter::sao_ctb` 5.7%,
+`deblock::loop_filter_luma_weak` 4.2%.
+
+## SAO edge filter (kept, 2026-12-19)
+
+`dsp::sao::sao_edge_filter` ran a per-sample loop with index arithmetic,
+bounds checks and a bit-depth clamp recomputed for every sample. It is now
+specialized per EO class (const generic), walks the padded block with row
+slices, selects the offset with a branchless chain over the precomputed
+`EDGE_IDX` table and hoists the bit-depth maximum. `sao_offset_val[0]` is
+always 0, so the zero-difference case adds nothing.
+
+`perf stat -e instructions:u`, single-threaded, `pir.hevc`:
+
+| Binary | Instructions |
+|---|---:|
+| before | 2,677,495,880 |
+| after | 2,321,669,470 |
+
+-13.29% total. `sao_edge_filter`'s own share fell 22.71% -> 9.02%, about
+-65.6% of the function's instructions. `food.hevc` is unchanged (2.424 G):
+that stream barely uses SAO.
+
+Framecrc is byte-identical before/after on `pir.hevc` and `food.hevc`, and
+`pir.hevc` equals the pinned reference FFmpeg. All 227 HEVC FATE vectors
+(39 in `hevc/`, 188 in `hevc-conformance/`) decode byte-identically
+before/after, so the reference PASS set cannot change.

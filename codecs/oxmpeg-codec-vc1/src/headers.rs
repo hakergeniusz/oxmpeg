@@ -16,6 +16,7 @@ use oxmpeg_core::rational::Rational;
 use oxmpeg_core::{Error, Result};
 
 use crate::bitreader::BitReader;
+use crate::intertables::{MV_PMODE_TABLE, MV_PMODE_TABLE2, TTFRM_TO_TT};
 use crate::tables::{BFRACTION_LUT, FPS_DR, FPS_NR, PIXEL_ASPECT, PQUANT_TABLE};
 
 fn invalid() -> Error {
@@ -115,6 +116,8 @@ pub struct SequenceHeader {
     pub res_x8: bool,
     pub multires: bool,
     pub res_fasttx: bool,
+    /// Simple/Main reserved bit (FFmpeg `res_rtm_flag`); always 1 for Advanced.
+    pub res_rtm_flag: bool,
     pub fastuvmc: Option<bool>,
     pub extended_mv: Option<bool>,
     pub dquant: Option<u32>,
@@ -164,6 +167,7 @@ impl Default for SequenceHeader {
             res_x8: false,
             multires: false,
             res_fasttx: false,
+            res_rtm_flag: true,
             fastuvmc: None,
             extended_mv: None,
             dquant: None,
@@ -246,6 +250,9 @@ pub fn parse_sequence_header(br: &mut BitReader<'_>) -> Result<SequenceHeader> {
             return Err(invalid());
         }
         br.skip_bits(3); // slice code
+        s.res_rtm_flag = false;
+    } else {
+        s.res_rtm_flag = br.read_flag()?; // reserved
     }
     if !s.res_fasttx {
         br.skip_bits(16);
@@ -506,8 +513,49 @@ pub struct FrameHeader {
     pub rnd: Option<bool>,
     pub uvsamp: Option<bool>,
     pub refdist: Option<u32>,
-    /// Bit position where M1 parsing stopped (start of the bitplane /
-    /// MB layer in FFmpeg terms).
+    // M2 intra syntax (I/BI pictures; `None` for other picture types
+    // whose header parsing stops at the M1 boundary and whose MB layer
+    // is rejected as unsupported by the decoder):
+    pub c_ac_table_index: Option<u32>,
+    pub y_ac_table_index: Option<u32>,
+    pub dc_table_index: Option<u32>,
+    /// Advanced I/BI: ACPRED bitplane (raw flag inside).
+    pub acpred_plane: Option<crate::bitplane::Bitplane>,
+    /// Advanced I/BI with CONDOVER_SELECT: overlap-flags bitplane.
+    pub over_flags_plane: Option<crate::bitplane::Bitplane>,
+    /// Advanced CONDOVER: 0=NONE, 1=ALL, 2=SELECT.
+    pub condover: u32,
+    /// True for BI pictures (C converts BI to B with bi_type=1; M2 keeps
+    /// the Bi picture type and decodes them with the intra MB layer).
+    pub bi_type: bool,
+    pub p_frame_skipped: bool,
+    // VOP DQuant (Advanced I/BI when sequence/entry dquant != 0):
+    pub dquantfrm: bool,
+    pub dqprofile: u32,
+    pub dqsbedge: u32,
+    pub dqbilevel: bool,
+    pub altpq: u8,
+    // Inter (P/B) syntax (`vc1.c` picture-type switch):
+    pub mv_mode: Option<u8>,
+    pub mv_mode2: Option<u8>,
+    pub mv_table_index: Option<u32>,
+    pub cbptab: Option<u32>,
+    /// `tt_index` = (pq > 4) + (pq > 12): VLC table selector.
+    pub tt_index: Option<usize>,
+    pub ttmbf: bool,
+    pub ttfrm: u8,
+    pub mv_type_mb_plane: Option<crate::bitplane::Bitplane>,
+    pub mv_type_is_raw: bool,
+    pub mbskip_plane: Option<crate::bitplane::Bitplane>,
+    pub skip_is_raw: bool,
+    pub lumscale: u8,
+    pub lumshift: u8,
+    pub lumscale2: u8,
+    pub lumshift2: u8,
+    pub intcompfield: u32,
+    pub quarter_sample: bool,
+    pub mspel: bool,
+    /// Bit position where parsing stopped (MB layer start for I/BI).
     pub bits_consumed: usize,
 }
 
@@ -548,6 +596,37 @@ impl FrameHeader {
             rnd: None,
             uvsamp: None,
             refdist: None,
+            c_ac_table_index: None,
+            y_ac_table_index: None,
+            dc_table_index: None,
+            acpred_plane: None,
+            over_flags_plane: None,
+            condover: 0,
+            bi_type: false,
+            p_frame_skipped: false,
+            dquantfrm: false,
+            dqprofile: 0,
+            dqsbedge: 0,
+            dqbilevel: false,
+            altpq: 0,
+            mv_mode: None,
+            mv_mode2: None,
+            mv_table_index: None,
+            cbptab: None,
+            tt_index: None,
+            ttmbf: false,
+            ttfrm: 0,
+            mv_type_mb_plane: None,
+            mv_type_is_raw: false,
+            mbskip_plane: None,
+            skip_is_raw: false,
+            lumscale: 0,
+            lumshift: 0,
+            lumscale2: 0,
+            lumshift2: 0,
+            intcompfield: 0,
+            quarter_sample: false,
+            mspel: false,
             bits_consumed: 0,
         }
     }
@@ -563,6 +642,8 @@ pub struct FrameContext {
     pub multires: bool,
     pub res_x8: bool,
     pub extended_mv: bool,
+    pub extended_dmv: bool,
+    pub fastuvmc: bool,
     pub quantizer_mode: QuantMode,
     pub max_b_frames: u32,
     // Advanced:
@@ -573,6 +654,16 @@ pub struct FrameContext {
     pub postprocflag: bool,
     pub panscanflag: bool,
     pub refdist_flag: bool,
+    // Effective (entry-point overridden for Advanced) MB-layer flags:
+    pub profile: Profile,
+    pub overlap: bool,
+    pub loop_filter: bool,
+    pub dquant: u32,
+    pub vstransform: bool,
+    /// Coded MB dimensions for bitplane decoding; set by the decoder
+    /// once the coded size is resolved (0 = unknown -> I-header error).
+    pub mb_width: u32,
+    pub mb_height: u32,
 }
 
 impl FrameContext {
@@ -595,6 +686,12 @@ impl FrameContext {
             } else {
                 seq.extended_mv.unwrap_or(false)
             },
+            extended_dmv: entry.and_then(|e| e.extended_dmv).unwrap_or(false),
+            fastuvmc: if adv {
+                entry.map(|e| e.fastuvmc).unwrap_or(false)
+            } else {
+                seq.fastuvmc.unwrap_or(false)
+            },
             quantizer_mode: qmode,
             max_b_frames: seq.max_b_frames,
             interlace: seq.interlace,
@@ -604,8 +701,138 @@ impl FrameContext {
             postprocflag: seq.postprocflag,
             panscanflag: entry.map(|e| e.panscanflag).unwrap_or(false),
             refdist_flag: entry.map(|e| e.refdist_flag).unwrap_or(false),
+            profile: seq.profile,
+            overlap: if adv {
+                entry.map(|e| e.overlap).unwrap_or(false)
+            } else {
+                seq.overlap.unwrap_or(false)
+            },
+            loop_filter: if adv {
+                entry.map(|e| e.loop_filter).unwrap_or(false)
+            } else {
+                seq.loop_filter.unwrap_or(false)
+            },
+            dquant: if adv {
+                entry.map(|e| e.dquant).unwrap_or(0)
+            } else {
+                seq.dquant.unwrap_or(0)
+            },
+            vstransform: if adv {
+                entry.map(|e| e.vstransform).unwrap_or(false)
+            } else {
+                seq.vstransform.unwrap_or(false)
+            },
+            mb_width: 0,
+            mb_height: 0,
         }
     }
+}
+
+/// MV prediction modes (`enum MvMode` in `vc1.h`, declaration order).
+pub const MV_PMODE_1MV_HPEL_BILIN: u8 = 0;
+pub const MV_PMODE_1MV: u8 = 1;
+pub const MV_PMODE_1MV_HPEL: u8 = 2;
+pub const MV_PMODE_MIXED_MV: u8 = 3;
+pub const MV_PMODE_INTENSITY_COMP: u8 = 4;
+
+/// Transform types (`enum TransformTypes` in `vc1.h`).
+pub const TT_8X8: u8 = 0;
+pub const TT_8X4_BOTTOM: u8 = 1;
+pub const TT_8X4_TOP: u8 = 2;
+pub const TT_8X4: u8 = 3;
+pub const TT_4X8_RIGHT: u8 = 4;
+pub const TT_4X8_LEFT: u8 = 5;
+pub const TT_4X8: u8 = 6;
+pub const TT_4X4: u8 = 7;
+
+/// `vc1.c` P-picture tail shared by all profiles: MV mode selection
+/// (with intensity-compensation fields), `tt_index`, and the MC
+/// precision flags `quarter_sample`/`mspel`.
+fn parse_p_mv_mode(br: &mut BitReader<'_>, f: &mut FrameHeader) -> Result<()> {
+    let pq = f.pq as u32;
+    f.tt_index = Some(((pq > 4) as usize) + ((pq > 12) as usize));
+    let lowquant = usize::from(pq <= 12);
+    let mvmode = br.read_unary(true, 4)? as usize; // get_unary(gb, 1, 4)
+    let mv_mode = MV_PMODE_TABLE[lowquant][mvmode];
+    f.mv_mode = Some(mv_mode);
+    if mv_mode == MV_PMODE_INTENSITY_COMP {
+        let mvmode2 = br.read_unary(true, 3)? as usize; // get_unary(gb, 1, 3)
+        let mv_mode2 = MV_PMODE_TABLE2[lowquant][mvmode2];
+        f.mv_mode2 = Some(mv_mode2);
+        // Progressive pictures use intcompfield = 3 (both luma/chroma
+        // LUT sets are filled from one scale/shift pair).
+        f.intcompfield = 3;
+        f.lumscale = br.read_bits(6)? as u8;
+        f.lumshift = br.read_bits(6)? as u8;
+        f.lumscale2 = f.lumscale;
+        f.lumshift2 = f.lumshift;
+    }
+    let mode = if mv_mode == MV_PMODE_INTENSITY_COMP {
+        f.mv_mode2.unwrap_or(MV_PMODE_1MV)
+    } else {
+        mv_mode
+    };
+    f.quarter_sample = mode != MV_PMODE_1MV_HPEL && mode != MV_PMODE_1MV_HPEL_BILIN;
+    f.mspel = mode != MV_PMODE_1MV_HPEL_BILIN;
+    Ok(())
+}
+
+/// P-picture bitplanes (`mv_type_mb_plane` when MIXED_MV, then the
+/// mandatory MB-skip plane) and the MB-layer VLC indices.
+fn parse_p_planes(br: &mut BitReader<'_>, ctx: &FrameContext, f: &mut FrameHeader) -> Result<()> {
+    let w = ctx.mb_width as usize;
+    let h = ctx.mb_height as usize;
+    if w == 0 || h == 0 {
+        return Err(invalid());
+    }
+    let mixed = f.mv_mode == Some(MV_PMODE_MIXED_MV)
+        || (f.mv_mode == Some(MV_PMODE_INTENSITY_COMP) && f.mv_mode2 == Some(MV_PMODE_MIXED_MV));
+    if mixed {
+        let plane = crate::bitplane::decode_bitplane(br, w, h)?;
+        f.mv_type_is_raw = plane.raw;
+        f.mv_type_mb_plane = Some(plane);
+    } else {
+        f.mv_type_is_raw = false;
+        f.mv_type_mb_plane = None; // C memsets the plane to zero
+    }
+    let plane = crate::bitplane::decode_bitplane(br, w, h)?;
+    f.skip_is_raw = plane.raw;
+    f.mbskip_plane = Some(plane);
+    f.mv_table_index = Some(br.read_bits(2)?);
+    f.cbptab = Some(br.read_bits(2)?);
+    Ok(())
+}
+
+/// P-picture VOP DQuant and transform-type flags (`vc1.c`).
+fn parse_p_transform(
+    br: &mut BitReader<'_>,
+    ctx: &FrameContext,
+    f: &mut FrameHeader,
+) -> Result<()> {
+    if ctx.dquant != 0 {
+        parse_vop_dquant(br, f, ctx.dquant)?;
+    }
+    if ctx.vstransform {
+        f.ttmbf = br.read_flag()?;
+        if f.ttmbf {
+            f.ttfrm = TTFRM_TO_TT[br.read_bits(2)? as usize];
+        } else {
+            f.ttfrm = 0; // C: TT_8X8 fallback for the first block
+        }
+    } else {
+        f.ttmbf = true;
+        f.ttfrm = TT_8X8;
+    }
+    Ok(())
+}
+
+/// AC/DC table indices after a P-picture header (`vc1.c` tail).
+fn parse_p_acdc(br: &mut BitReader<'_>, f: &mut FrameHeader) -> Result<()> {
+    if !f.x8_type {
+        f.c_ac_table_index = Some(br.decode012()?);
+        f.dc_table_index = Some(u32::from(br.read_flag()?));
+    }
+    Ok(())
 }
 
 /// FFmpeg `ff_vc1_parse_frame_header()` common part (Simple/Main/Complex).
@@ -669,6 +896,25 @@ pub fn parse_frame_header_simple_main(
     } else {
         false
     };
+    f.altpq = f.pq;
+    if f.picture_type == PictureType::P {
+        parse_p_mv_mode(br, &mut f)?;
+        parse_p_planes(br, ctx, &mut f)?;
+        parse_p_transform(br, ctx, &mut f)?;
+    } else if f.picture_type == PictureType::Bi {
+        f.bi_type = true;
+    }
+    // AC/DC syntax (vc1.c end of ff_vc1_parse_frame_header). B pictures
+    // are not decoded yet and stop after the common part.
+    match f.picture_type {
+        PictureType::P => parse_p_acdc(br, &mut f)?,
+        PictureType::I | PictureType::Bi if !f.x8_type => {
+            f.c_ac_table_index = Some(br.decode012()?);
+            f.y_ac_table_index = Some(br.decode012()?);
+            f.dc_table_index = Some(u32::from(br.read_flag()?));
+        }
+        _ => {}
+    }
     f.bits_consumed = br.bit_position();
     Ok(f)
 }
@@ -729,14 +975,15 @@ pub fn parse_frame_header_adv(
             PictureType::I
         };
     } else {
-        f.picture_type = match br.read_unary(false, 4)? {
-            // get_unary(gb, 0, 4)
+        let unary = br.read_unary(false, 4)?; // get_unary(gb, 0, 4)
+        f.picture_type = match unary {
             0 => PictureType::P,
             1 => PictureType::B,
             2 => PictureType::I,
             3 => PictureType::Bi,
-            _ => PictureType::P, // skipped picture (p_frame_skipped in C)
+            _ => PictureType::P, // skipped picture
         };
+        f.p_frame_skipped = unary == 4;
     }
     if ctx.tfcntrflag {
         f.tfcntr = Some(br.read_bits(8)?);
@@ -750,6 +997,10 @@ pub fn parse_frame_header_adv(
         }
     } else {
         f.tff = true;
+    }
+    if f.p_frame_skipped {
+        f.bits_consumed = br.bit_position();
+        return Ok(std::mem::take(&mut f));
     }
     // Pan-scan windows: FFmpeg reports missing feature and does not parse
     // them here (entry point only stores the flag). Mirrored: flag is in
@@ -792,7 +1043,120 @@ pub fn parse_frame_header_adv(
             }
         }
     }
-    parse_common_info_adv(br, ctx, &mut f)
+    let mut f = parse_common_info_adv(br, ctx, &mut f)?;
+    match f.picture_type {
+        // Progressive I/BI: ACPRED/CONDOVER bitplanes and AC/DC syntax
+        // (vc1.c ff_vc1_parse_frame_header_adv).
+        PictureType::I | PictureType::Bi
+            if f.fcm == FrameCodingMode::Progressive && !f.field_mode =>
+        {
+            parse_intra_adv(br, ctx, &mut f)?;
+            f.bits_consumed = br.bit_position();
+        }
+        PictureType::P => {
+            // Field P: consume the field-reference syntax; the decoder
+            // rejects field pictures, so the rest of the header is not
+            // parsed (same clean-unsupported policy as B).
+            if f.field_mode {
+                let numref = br.read_flag()?;
+                if !numref {
+                    br.read_flag()?; // reffield
+                }
+            }
+            let mvrange = if ctx.extended_mv {
+                br.read_unary(false, 3)? // get_unary(gb, 0, 3)
+            } else {
+                0
+            };
+            f.mvrange = Some(mvrange);
+            f.k_x = Some(mvrange + 9 + (mvrange >> 1));
+            f.k_y = Some(mvrange + 8);
+            f.range_x = Some(1u32 << (f.k_x.unwrap() - 1));
+            f.range_y = Some(1u32 << (f.k_y.unwrap() - 1));
+            if ctx.interlace && ctx.extended_dmv {
+                br.read_unary(false, 3)?; // dmvrange
+            }
+            if f.fcm == FrameCodingMode::Progressive {
+                parse_p_mv_mode(br, &mut f)?;
+                parse_p_planes(br, ctx, &mut f)?;
+                parse_p_transform(br, ctx, &mut f)?;
+                parse_p_acdc(br, &mut f)?;
+                f.bits_consumed = br.bit_position();
+            }
+        }
+        _ => {}
+    }
+    Ok(f)
+}
+
+/// `vop_dquant_decoding()` (`vc1.c`) for Advanced I/BI frames.
+fn parse_vop_dquant(br: &mut BitReader<'_>, f: &mut FrameHeader, dquant: u32) -> Result<()> {
+    f.altpq = f.pq;
+    if dquant != 2 {
+        f.dquantfrm = br.read_flag()?;
+        if !f.dquantfrm {
+            return Ok(());
+        }
+        f.dqprofile = br.read_bits(2)?;
+        match f.dqprofile {
+            1 | 2 => {
+                // DQPROFILE_DOUBLE_EDGES / DQPROFILE_SINGLE_EDGE
+                f.dqsbedge = br.read_bits(2)?;
+            }
+            3 => {
+                // DQPROFILE_ALL_MBS
+                f.dqbilevel = br.read_flag()?;
+                if !f.dqbilevel {
+                    f.halfpq = false;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    let pqdiff = br.read_bits(3)?;
+    f.altpq = if pqdiff == 7 {
+        br.read_bits(5)? as u8
+    } else {
+        f.pq + pqdiff as u8 + 1
+    };
+    Ok(())
+}
+
+/// Advanced progressive I/BI tail of the frame header (`vc1.c`):
+/// ACPRED bitplane, CONDOVER, AC/DC syntax, optional VOP DQuant.
+fn parse_intra_adv(br: &mut BitReader<'_>, ctx: &FrameContext, f: &mut FrameHeader) -> Result<()> {
+    f.altpq = f.pq;
+    if ctx.mb_width == 0 || ctx.mb_height == 0 {
+        return Err(invalid());
+    }
+    f.acpred_plane = Some(crate::bitplane::decode_bitplane(
+        br,
+        ctx.mb_width as usize,
+        ctx.mb_height as usize,
+    )?);
+    f.condover = 0;
+    if ctx.overlap && f.pq <= 8 {
+        f.condover = br.decode012()?;
+        if f.condover == 2 {
+            // CONDOVER_SELECT
+            f.over_flags_plane = Some(crate::bitplane::decode_bitplane(
+                br,
+                ctx.mb_width as usize,
+                ctx.mb_height as usize,
+            )?);
+        }
+    }
+    f.c_ac_table_index = Some(br.decode012()?);
+    f.y_ac_table_index = Some(br.decode012()?);
+    f.dc_table_index = Some(u32::from(br.read_flag()?));
+    if ctx.dquant != 0 {
+        parse_vop_dquant(br, f, ctx.dquant)?;
+    }
+    if f.picture_type == PictureType::Bi {
+        f.bi_type = true;
+    }
+    Ok(())
 }
 
 fn parse_common_info_adv(

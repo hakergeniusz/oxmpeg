@@ -45,8 +45,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_CLIP = os.environ.get("BENCH_CLIP", "/var/cache/zstd5/bench/bbb_like_1080p.mp4")
-DEFAULT_FFMPEG_G = os.environ.get("FFMPEG_G", "/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g")
+DEFAULT_CLIP = os.environ.get("BENCH_CLIP", "bbb_like_1080p.mp4")
+DEFAULT_FFMPEG_G = os.environ.get("FFMPEG_G", "ffmpeg_g")
 DEFAULT_FFMPEG_SYS = os.environ.get("FFMPEG_SYS", "/usr/bin/ffmpeg")
 DEFAULT_LOAD_MAX = 1.0
 DEFAULT_STEAL_MAX = 1.0

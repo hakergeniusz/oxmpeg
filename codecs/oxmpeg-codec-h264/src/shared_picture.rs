@@ -426,7 +426,7 @@ impl PicHandle {
         }
     }
 
-    /// Extract the inner Arc<SharedPicture> (consumes the handle).
+    /// Extract the inner `Arc<SharedPicture>` (consumes the handle).
     /// Used when storing in the DPB after decode + deblock.
     pub fn into_shared(self) -> Arc<SharedPicture> {
         self.shared

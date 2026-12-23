@@ -1,7 +1,7 @@
 # `oxmpeg-format-ogg`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/ogg/demuxer.c` plus the codec
+- FFmpeg reference: `FFmpeg/libavformat/ogg/demuxer.c` plus the codec
   mappings in `libavformat/ogg/mapping/{vorbis,opus,theora,flac,ogm,vp8}.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented
@@ -15,6 +15,7 @@ Implements the Ogg demuxer in pure Rust:
 - granule-to-timestamp conversion and per-packet duration parsing
   (including the Vorbis and FLAC frame parsers),
 - Vorbis comment metadata extraction,
-- chained-stream replacement and `inventory` registration as `ogg`.
+- chained-link replacement (single- and multi-stream links) and `inventory`
+  registration as `ogg`.
 
 Conformance tests live in `tests/fate/tests/fate_format_ogg.rs`.

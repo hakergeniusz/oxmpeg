@@ -129,10 +129,12 @@ pub fn mov_tag_to_codec_id(tag: u32) -> CodecId {
 /// Pixel format implied by a video fourcc whose profile is encoded in the tag.
 ///
 /// ProRes sample entries name their chroma family: 4444/4444 XQ are 4:4:4,
-/// every 422 profile is 4:2:2. The frame header remains authoritative.
+/// every 422 profile is 4:2:2. FFmpeg decodes the 4444 profiles at 12-bit
+/// precision and the 422 family at 10-bit. The frame header remains
+/// authoritative for the actual chroma layout.
 pub fn tag_pixel_format(tag: u32) -> PixelFormat {
     match &tag.to_le_bytes() {
-        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p10le,
+        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p12le,
         b"apch" | b"apcn" | b"apcs" | b"apco" => PixelFormat::Yuv422p10le,
         _ => PixelFormat::None,
     }
@@ -204,7 +206,7 @@ mod tests {
     #[test]
     fn maps_prores_pixel_format_from_fourcc() {
         assert_eq!(tag_pixel_format(tag(b"apch")), PixelFormat::Yuv422p10le);
-        assert_eq!(tag_pixel_format(tag(b"ap4h")), PixelFormat::Yuv444p10le);
+        assert_eq!(tag_pixel_format(tag(b"ap4h")), PixelFormat::Yuv444p12le);
         assert_eq!(tag_pixel_format(tag(b"H264")), PixelFormat::None);
     }
 

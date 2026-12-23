@@ -1,4 +1,4 @@
-//! FATE-style integration tests for the native VP8 decoder.
+//! FATE-style integration tests for the native VP8 decoder and encoder.
 //!
 //! Verifies:
 //! 1. Decoder registration at priority 100 for `CodecId::Vp8`.
@@ -7,6 +7,8 @@
 //!    the suite is unavailable), checking frame count, dimensions and the
 //!    presence of three YUV420p planes with a keyframe flag on the first
 //!    decoded frame.
+//! 4. Encoder -> decoder cross-check: a deterministic gradient encodes to a
+//!    single keyframe packet whose decoded luma stays above a PSNR floor.
 
 use std::path::PathBuf;
 
@@ -14,13 +16,17 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_codec::registry;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::FrameFlags;
+use oxmpeg_core::frame::{Frame, FrameData, FrameFlags};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 
-// Ensure the decoder registration is linked into this test binary.
+// Ensure the decoder and encoder registrations are linked into this test
+// binary.
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_format_ivf as _;
+// Package `oxmpeg-encoder-vp8`; its library is named `vp8_native`.
+use vp8_native as _;
 
 fn suite_dir() -> Option<PathBuf> {
     std::env::var("FATE_SUITE").ok().map(PathBuf::from)
@@ -164,9 +170,8 @@ fn vp8_fate_sintel_framecrc_parity() {
 
 /// Encode -> decode cross-check for the VP8 encoder.
 ///
-/// The VP8 encoder is milestone work that is not present in every build:
-/// when no VP8 encoder is registered this test skips cleanly instead of
-/// failing. Once one is linked (the same crate as the decoder), a
+/// The native VP8 encoder is part of the tree (`oxmpeg-encoder-vp8`), so a
+/// missing encoder registration is a hard failure instead of a skip. A
 /// deterministic 64x64 gradient is encoded, the bitstream is decoded with
 /// the native VP8 decoder, and the luma PSNR against the source must stay
 /// above a conservative floor.
@@ -177,10 +182,9 @@ fn vp8_encode_decode_crosscheck() {
     use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
     use oxmpeg_core::rational::Rational;
 
-    if registry::find_encoder(CodecId::Vp8).is_none() {
-        eprintln!("SKIP: no VP8 encoder registered in this build");
-        return;
-    }
+    let factory = registry::find_encoder(CodecId::Vp8).expect("VP8 encoder not registered");
+    assert_eq!(factory.descriptor().codec_id, CodecId::Vp8);
+    assert_eq!(factory.descriptor().media_type, MediaType::Video);
 
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 64;
@@ -239,7 +243,18 @@ fn vp8_encode_decode_crosscheck() {
             Err(e) => panic!("receive_packet: {e:?}"),
         }
     }
-    assert!(!packets.is_empty(), "VP8 encoder produced no packets");
+    assert_eq!(
+        packets.len(),
+        1,
+        "keyframe-only VP8 encoder should emit one packet for one frame"
+    );
+    let tagged = packets[0].data.data();
+    assert!(!tagged.is_empty(), "VP8 encoder produced an empty packet");
+    assert_eq!(
+        tagged[0] & 1,
+        0,
+        "first VP8 packet is not a keyframe (frame tag bit 0 set)"
+    );
 
     let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
     let mut decoder = registry::find_decoder(CodecId::Vp8)
@@ -282,8 +297,118 @@ fn vp8_encode_decode_crosscheck() {
         "decoded luma is byte-identical to a lossy source"
     );
     let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
+    eprintln!("VP8 encode/decode: luma PSNR={psnr:.2} dB (floor 25 dB)");
     assert!(
         psnr >= 25.0,
         "VP8 encode/decode luma PSNR {psnr:.1} dB below the 25 dB floor"
     );
+}
+
+/// Split an IVF file into its per-frame VP8 payloads.
+fn ivf_payloads(data: &[u8]) -> Vec<Vec<u8>> {
+    assert_eq!(&data[..4], b"DKIF", "not an IVF file");
+    let mut payloads = Vec::new();
+    let mut pos = 32;
+    while pos + 12 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        payloads.push(data[pos + 12..pos + 12 + size].to_vec());
+        pos += 12 + size;
+    }
+    payloads
+}
+
+fn decode_vp8(payloads: &[Vec<u8>]) -> Vec<Frame> {
+    let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+    let mut decoder = registry::find_decoder(CodecId::Vp8)
+        .expect("VP8 decoder not registered")
+        .create(params)
+        .unwrap();
+    let mut frames = Vec::new();
+    for payload in payloads {
+        let pkt = Packet::from_slice(payload);
+        decoder.send_packet(Some(&pkt)).unwrap();
+        while let Ok(frame) = decoder.receive_frame() {
+            frames.push(frame);
+        }
+    }
+    decoder.send_packet(None).unwrap();
+    while let Ok(frame) = decoder.receive_frame() {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Tightly packed Y, U, V samples in framecrc order.
+fn packed_yuv(frame: &Frame) -> Vec<u8> {
+    let FrameData::Video(v) = &frame.data else {
+        panic!("expected a video frame");
+    };
+    let mut raw = Vec::new();
+    for plane in &v.planes {
+        raw.extend_from_slice(&plane.buffer.data()[plane.offset..]);
+    }
+    raw
+}
+
+/// Adler-32 checksum matching FFmpeg's av_adler32_update(0, ...).
+fn adler32(data: &[u8]) -> u32 {
+    let mut hasher = adler2::Adler32::from_checksum(0);
+    hasher.write_slice(data);
+    hasher.checksum()
+}
+
+/// The keyframe dimension field carries two 2-bit upscale hints (RFC 6386
+/// 9.1). They are advisory - FFmpeg only logs `avpriv_request_sample` and
+/// decodes at the coded size - so the reconstructed frames must be
+/// bit-identical with and without them. Before this was handled, the
+/// decoder rejected the whole frame with
+/// `Error::PatchwelcomeNotImplemented` and `send_packet` silently dropped
+/// it, producing no output at all.
+#[test]
+fn vp8_upscale_hints_do_not_change_decoded_frames() {
+    let payloads = ivf_payloads(include_bytes!("../data/vp8_testsrc_64x48.ivf"));
+    let base = decode_vp8(&payloads);
+    assert_eq!(base.len(), 3, "expected 3 decoded frames");
+
+    // Ground truth: `ffmpeg -bitexact -i vp8_testsrc_64x48.ivf -f framecrc -`.
+    let expected = [
+        (0xd709c963u32, 4608usize),
+        (0x7ae3c9b4, 4608),
+        (0x8455c939, 4608),
+    ];
+    for (frame, (crc, size)) in base.iter().zip(expected) {
+        let raw = packed_yuv(frame);
+        assert_eq!(raw.len(), size);
+        assert_eq!(adler32(&raw), crc, "framecrc mismatch against FFmpeg");
+    }
+
+    for (hs, vs) in [(1u8, 0u8), (0, 1), (1, 1), (2, 2), (3, 3), (3, 1), (1, 3)] {
+        let mut patched = payloads.clone();
+        // Keyframe payload layout: 3-byte frame tag, 3-byte start code,
+        // then 16-bit width and 16-bit height. The scale hint is the top
+        // 2 bits of each 16-bit dimension.
+        patched[0][7] = (patched[0][7] & 0x3f) | (hs << 6);
+        patched[0][9] = (patched[0][9] & 0x3f) | (vs << 6);
+
+        let frames = decode_vp8(&patched);
+        assert_eq!(
+            frames.len(),
+            base.len(),
+            "hscale={hs} vscale={vs}: frame count"
+        );
+        for (a, b) in frames.iter().zip(base.iter()) {
+            let va = a.video().unwrap();
+            let vb = b.video().unwrap();
+            assert_eq!(
+                (va.width, va.height),
+                (vb.width, vb.height),
+                "hscale={hs} vscale={vs}: dimensions must stay at the coded size"
+            );
+            assert_eq!(
+                packed_yuv(a),
+                packed_yuv(b),
+                "hscale={hs} vscale={vs}: pixels differ"
+            );
+        }
+    }
 }

@@ -39,7 +39,7 @@ pub(crate) struct SliceWorkUnit {
     pub cur_l1_ref_dpb: Vec<usize>,
     pub col: crate::mb::ColPic,
     pub dct: crate::mb::DirectCtx,
-    pub implicit_weight: Vec<Vec<i32>>,
+    pub implicit_weight: Vec<Vec<[i32; 2]>>,
     pub cur_poc: i32,
     /// Field POCs of the current picture (FFmpeg H264Picture.field_poc).
     pub cur_field_poc: [i32; 2],
@@ -85,6 +85,9 @@ pub(crate) struct FrameWork {
     /// True when this picture is the second field of a PAFF pair (the pair's
     /// first field is already marked as a reference).
     pub second_field: bool,
+    /// Fill undecoded macroblocks at the end of the frame decode
+    /// (FFmpeg `error_concealment` non-zero).
+    pub error_concealment: bool,
 }
 
 /// Result of a completed frame decode.
@@ -225,6 +228,29 @@ fn decode_frame(fw: FrameWork) -> Box<InFlightDecode> {
 fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
     let mut fdc = fw.fdc;
 
+    // Error-concealment reference: the first L0 reference of the picture
+    // (FFmpeg's `ref_list[0][0]`), or L1 for a B picture without L0. Its
+    // encoded deblock identity travels with it so concealed MBs compare equal
+    // to their decoded neighbors in the loop filter.
+    let (er_ref, er_ref_identity) = fw
+        .slices
+        .iter()
+        .find_map(|s| {
+            s.ref_pics_l0
+                .first()
+                .cloned()
+                .map(|r| (r, s.cur_l0_ref_dpb.first().map(|&v| v as i32)))
+        })
+        .or_else(|| {
+            fw.slices.iter().find_map(|s| {
+                s.ref_pics_l1
+                    .first()
+                    .cloned()
+                    .map(|r| (r, s.cur_l1_ref_dpb.first().map(|&v| v as i32)))
+            })
+        })
+        .map_or((None, None), |(r, id)| (Some(r), id));
+
     // Decode the single slice (or all slices sequentially for safety)
     for slice in fw.slices.into_iter() {
         // Sequential path: move data instead of cloning (original behavior)
@@ -255,6 +281,17 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
             &mut fdc,
             &slice.ref_pics_l0,
             &slice.ref_pics_l1,
+        );
+    }
+
+    if fw.error_concealment {
+        // Fill MBs no slice covered, matching FFmpeg's ff_er_frame_end() pass
+        // in h264dec.c decode_nal_units.
+        crate::conceal::conceal_missing_mbs(
+            &mut fdc,
+            er_ref.as_ref(),
+            er_ref_identity,
+            &fw.last_hdr,
         );
     }
 

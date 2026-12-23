@@ -73,6 +73,14 @@ impl BitWriter {
         self.put_ue(k as u32);
     }
 
+    /// Append every bit of `other` (used to splice a prebuilt slice header
+    /// tail onto each slice segment's prefix).
+    pub fn append(&mut self, other: &BitWriter) {
+        for i in 0..other.bits_written() {
+            self.put_bit(other.data[i >> 3] >> (7 - (i & 7)) & 1 != 0);
+        }
+    }
+
     pub fn is_byte_aligned(&self) -> bool {
         self.used == 0
     }
@@ -172,6 +180,18 @@ mod tests {
         bw.put_bits(0b101, 3);
         bw.byte_alignment();
         assert_eq!(bw.into_bytes(), vec![0b1011_0000]);
+    }
+
+    #[test]
+    fn append_splices_bit_sequences() {
+        let mut a = BitWriter::default();
+        a.put_bits(0b101, 3);
+        let mut b = BitWriter::default();
+        b.put_bits(0b1101, 4);
+        b.put_bit(true);
+        a.append(&b);
+        a.rbsp_trailing_bits();
+        assert_eq!(a.into_bytes(), vec![0b1011_1011, 0b1000_0000]);
     }
 
     #[test]

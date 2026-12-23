@@ -3,7 +3,9 @@
 //
 // WebM is a subset of the Matroska container format. Video, audio and
 // subtitle tracks (SubRip, ASS/SSA, WebVTT, VobSub, DVB) are exposed as
-// streams; other track kinds are skipped.
+// streams; other track kinds are skipped. Matroska attachments (fonts,
+// cover art) become attachment streams whose file bytes live in
+// CodecPrivate/extradata.
 //
 // Format reference: https://www.matroska.org/technical/elements.html
 // EBML spec: https://matroska-org.github.io/libebml/specs.html
@@ -20,7 +22,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -55,12 +57,16 @@ const SEGMENT: u32 = 0x1853_8067;
 const INFO: u32 = 0x1549_A966;
 const TIMECODE_SCALE: u32 = 0x2AD7B1;
 const DURATION: u32 = 0x4489;
+const TITLE: u32 = 0x7BA9;
 
 // Tracks
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
+const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
+const TRACK_NAME: u32 = 0x536E;
+const TRACK_LANGUAGE: u32 = 0x22B59C;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const DEFAULT_DURATION: u32 = 0x0023_E383;
@@ -83,6 +89,7 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
+const REFERENCE_BLOCK: u32 = 0xFB;
 const DISCARD_PADDING: u32 = 0x75A2;
 
 // EBML global elements (can appear anywhere)
@@ -113,10 +120,36 @@ const CHAP_COUNTRY: u32 = 0x437E;
 const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
 const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
 
+// Tags (matroska.h MATROSKA_ID_*)
+const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
+const TAG_LANGUAGE: u32 = 0x447A;
+const TAG_DEFAULT: u32 = 0x4484;
+const TAG_DEFAULT_BUG: u32 = 0x44B4;
+const TARGETS: u32 = 0x63C0;
+const TARGET_TYPE: u32 = 0x63CA;
+const TARGET_TYPE_VALUE: u32 = 0x68CA;
+const TAG_TRACK_UID: u32 = 0x63C5;
+const TAG_CHAPTER_UID: u32 = 0x63C4;
+const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+
 // Other top-level elements to skip
 const CUES: u32 = 0x1C53_BB6B;
-const TAGS: u32 = 0x1254_C367;
+
+// Attachments (fonts, cover art): matroska.h MATROSKA_ID_*
 const ATTACHMENTS: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_DESCRIPTION: u32 = 0x467E;
+const FILE_NAME: u32 = 0x466E;
+const FILE_MIME_TYPE: u32 = 0x4660;
+const FILE_DATA: u32 = 0x465C;
+
+/// Upper bound for one attachment's FileData. Fonts and cover art are a few
+/// hundred kilobytes; the cap keeps a corrupt size from allocating up front.
+const MAX_ATTACHMENT_SIZE: u64 = 64 * 1024 * 1024;
 
 // Cues (the seek index written by most muxers)
 const CUE_POINT: u32 = 0xBB;
@@ -213,9 +246,9 @@ fn read_vint_size(io: &mut BufferedIo) -> Result<u64> {
     Ok(value)
 }
 
-/// Read a VINT used for track number in SimpleBlock (uses size encoding,
-/// i.e. leading bits are masked off).
-fn read_vint_track_number(data: &[u8]) -> Result<(u64, usize)> {
+/// Read an EBML VINT with the marker bit stripped (used for track numbers
+/// in SimpleBlock and for lace sizes).
+fn read_ebml_num(data: &[u8]) -> Result<(u64, usize)> {
     if data.is_empty() {
         return Err(Error::InvalidData);
     }
@@ -236,6 +269,107 @@ fn read_vint_track_number(data: &[u8]) -> Result<(u64, usize)> {
     }
 
     Ok((value, width))
+}
+
+/// Maximum laces in one block: the lace count is stored as one byte holding
+/// `laces - 1`.
+const MAX_LACES: usize = 256;
+
+/// Split a block body into lace (frame) slices.
+///
+/// `data` starts at the lace count byte for laced blocks (i.e. after the
+/// track number, timecode delta and flags byte), or at the frame itself for
+/// unlaced ones. `lacing` is the two-bit lacing type from the flags byte:
+/// 0 none, 1 Xiph, 2 fixed-size, 3 EBML. Mirrors FFmpeg's
+/// `matroska_parse_laces()`.
+fn split_laces(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
+    if lacing == 0 {
+        return Ok(vec![data]);
+    }
+
+    let Some((&count, mut rest)) = data.split_first() else {
+        return Err(Error::InvalidData);
+    };
+    let laces = count as usize + 1;
+    let mut sizes = [0usize; MAX_LACES];
+
+    match lacing {
+        1 => {
+            // Xiph lacing: each of the first laces-1 sizes is a run of 255
+            // bytes terminated by a byte below 255; the last lace takes the
+            // remainder.
+            let mut total = 0usize;
+            for size in &mut sizes[..laces - 1] {
+                loop {
+                    // The size bytes themselves count against the remaining
+                    // payload, matching FFmpeg's `size <= total` guard.
+                    if rest.len() <= total {
+                        return Err(Error::InvalidData);
+                    }
+                    let (&byte, tail) = rest.split_first().ok_or(Error::InvalidData)?;
+                    rest = tail;
+                    total += byte as usize;
+                    *size += byte as usize;
+                    if byte != 0xff {
+                        break;
+                    }
+                }
+            }
+            if rest.len() < total {
+                return Err(Error::InvalidData);
+            }
+            sizes[laces - 1] = rest.len() - total;
+        }
+        2 => {
+            // Fixed-size lacing: every lace has the same size.
+            if rest.len() % laces != 0 {
+                return Err(Error::InvalidData);
+            }
+            sizes[..laces].fill(rest.len() / laces);
+        }
+        3 => {
+            // EBML lacing: the first size is an unsigned VINT, the next ones
+            // are signed VINT deltas from the previous size, and the last
+            // lace takes the remainder.
+            let (first, len) = read_ebml_num(rest)?;
+            rest = &rest[len..];
+            if first > i32::MAX as u64 {
+                return Err(Error::InvalidData);
+            }
+            sizes[0] = first as usize;
+            let mut total = first;
+            for n in 1..laces - 1 {
+                let (raw, len) = read_ebml_num(rest)?;
+                rest = &rest[len..];
+                // Signed VINT: the value is biased by half its range.
+                let delta = raw as i64 - ((1i64 << (7 * len - 1)) - 1);
+                let next = sizes[n - 1] as i64 + delta;
+                // A negative or oversized size can never fit the block;
+                // FFmpeg rejects it through the final `size < total` check.
+                if !(0..=i64::from(i32::MAX)).contains(&next) {
+                    return Err(Error::InvalidData);
+                }
+                sizes[n] = next as usize;
+                total += sizes[n] as u64;
+            }
+            if (rest.len() as u64) < total {
+                return Err(Error::InvalidData);
+            }
+            sizes[laces - 1] = rest.len() - total as usize;
+        }
+        _ => return Err(Error::InvalidData),
+    }
+
+    let mut frames = Vec::with_capacity(laces);
+    for &size in &sizes[..laces] {
+        if rest.len() < size {
+            return Err(Error::InvalidData);
+        }
+        let (frame, tail) = rest.split_at(size);
+        frames.push(frame);
+        rest = tail;
+    }
+    Ok(frames)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +545,8 @@ fn refine_pcm_by_bitdepth(codec_id: CodecId, bit_depth: u32) -> CodecId {
 struct TrackInfo {
     /// Matroska track number (used in SimpleBlock headers).
     number: u64,
+    /// Track UID, the target of per-track Tags.
+    uid: u64,
     /// Track type (1 = video, 2 = audio, 0x11 = subtitle).
     track_type: u8,
     /// Mapped codec ID.
@@ -431,6 +567,8 @@ struct TrackInfo {
     av1_config_sent: bool,
     /// Index into the output streams vector.
     stream_index: usize,
+    /// Track metadata from TrackEntry (title, language) and Tags.
+    metadata: Metadata,
 }
 
 // ---------------------------------------------------------------------------
@@ -462,10 +600,106 @@ impl MatroskaChapter {
 }
 
 // ---------------------------------------------------------------------------
+// Tag info parsed from the Tags element
+// ---------------------------------------------------------------------------
+
+/// One `SimpleTag` entry, mirroring FFmpeg's `MatroskaTag`.
+#[derive(Debug, Clone)]
+struct MatroskaTag {
+    /// TagName (None when the element is absent).
+    name: Option<String>,
+    /// TagString (None when the element is absent).
+    string: Option<String>,
+    /// TagLanguage; Matroska's default is "und".
+    lang: String,
+    /// TagDefault (or the historical TagDefaultBogus ID).
+    default: bool,
+    /// Nested SimpleTag children.
+    sub: Vec<MatroskaTag>,
+}
+
+impl MatroskaTag {
+    fn new() -> Self {
+        Self {
+            name: None,
+            string: None,
+            lang: "und".to_string(),
+            default: false,
+            sub: Vec::new(),
+        }
+    }
+}
+
+/// The `Targets` element of a Tag, mirroring FFmpeg's `MatroskaTagTarget`.
+#[derive(Debug, Clone)]
+struct MatroskaTagTarget {
+    /// TargetType string, used as the metadata key prefix.
+    target_type: Option<String>,
+    /// TargetTypeValue (parsed but not used for metadata, as in FFmpeg).
+    type_value: u64,
+    /// TagTrackUID: apply the tags to this track's stream metadata.
+    track_uid: u64,
+    /// TagChapterUID: apply the tags to this chapter's metadata.
+    chapter_uid: u64,
+    /// TagAttachmentUID: apply the tags to this attachment's metadata.
+    attachment_uid: u64,
+}
+
+impl MatroskaTagTarget {
+    fn new() -> Self {
+        Self {
+            target_type: None,
+            // FFmpeg's matroska_tagtargets syntax defaults this to 50.
+            type_value: 50,
+            track_uid: 0,
+            chapter_uid: 0,
+            attachment_uid: 0,
+        }
+    }
+}
+
+/// One `Tag` element, mirroring FFmpeg's `MatroskaTags`.
+#[derive(Debug, Clone)]
+struct MatroskaTags {
+    target: MatroskaTagTarget,
+    tag: Vec<MatroskaTag>,
+}
+
+impl MatroskaTags {
+    fn new() -> Self {
+        Self {
+            target: MatroskaTagTarget::new(),
+            tag: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attachment info parsed from the Attachments element
+// ---------------------------------------------------------------------------
+
+/// One `AttachedFile`, mirroring FFmpeg's `MatroskaAttachment`
+/// (libavformat/matroskadec.h). Exposed as an attachment stream: the file
+/// bytes become CodecPrivate/extradata, the name, mime type and description
+/// become stream metadata.
+#[derive(Debug, Clone, Default)]
+struct MatroskaAttachment {
+    /// FileName: original name, exposed as stream metadata.
+    filename: String,
+    /// FileMimeType: exposed as stream metadata.
+    mime: String,
+    /// FileDescription: exposed as the stream title.
+    description: String,
+    /// FileData: the raw attached bytes.
+    data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
-struct WebmDemuxer {
+/// WebM/Matroska (EBML) container demuxer.
+pub struct WebmDemuxer {
     /// Parsed video tracks.
     tracks: Vec<TrackInfo>,
     /// TimecodeScale from the Info element (nanoseconds per timestamp unit).
@@ -486,10 +720,19 @@ struct WebmDemuxer {
     /// timestamps arrive in these units.
     stream_time_base: Rational,
     /// (element ID, position relative to segment data start) pairs from the
-    /// SeekHead, used to find Chapters written after the clusters.
+    /// SeekHead, used to find Chapters and Tags written after the clusters.
     seek_entries: Vec<(u32, u64)>,
     /// Chapters parsed from the Chapters element.
     chapters: Vec<Chapter>,
+    /// Container metadata from Info (Title) and global Tags.
+    metadata: Metadata,
+    /// Whether the Tags element was already parsed, so the SeekHead
+    /// fallback does not parse it twice.
+    tags_seen: bool,
+    /// Tag groups parsed from the Tags element.
+    tags: Vec<MatroskaTags>,
+    /// Attachments parsed from the Attachments element.
+    attachments: Vec<MatroskaAttachment>,
     /// Cluster seek index, built lazily on the first seek: (timestamp in
     /// timecode units, absolute byte position of the Cluster element),
     /// sorted by timestamp. Comes from the Cues element when present,
@@ -504,6 +747,10 @@ struct WebmDemuxer {
     /// Packets held back after a seek until the alignment keyframe (see
     /// `seek_keyframe_stream`) has been seen, then flushed in file order.
     pending_packets: VecDeque<Packet>,
+    /// Packets from a laced block that are ready to be returned, in block
+    /// order. One block yields several packets but `read_packet` returns
+    /// one at a time, so the rest wait here.
+    ready_packets: VecDeque<Packet>,
     /// While aligning after a seek: the stream index of the reference
     /// video track. Non-keyframe packets of this stream at/after the seek
     /// target are dropped and packets of other streams are held in
@@ -527,8 +774,74 @@ struct ClusterIndexEntry {
     pos: u64,
 }
 
+impl Default for WebmDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Split a D_WEBVTT block payload into its text and the optional cue
+/// identifier and settings, mirroring FFmpeg's `matroska_parse_webvtt()`
+/// (libavformat/matroskadec.c).
+///
+/// WebM stores a WebVTT cue as `<id>\n<settings>\n<text>`, where the
+/// identifier and settings lines may be empty (`webm_reformat_vtt()` in
+/// matroskaenc.c writes exactly that). CRLF line endings are accepted and
+/// trailing CR/LF bytes are trimmed from the text.
+///
+/// Returns `(text, id, settings)` with empty slices for absent fields, or
+/// `None` when the payload does not contain two line breaks.
+fn split_webvtt_block(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut p = 0;
+
+    let id_start = p;
+    while p < data.len() && data[p] != b'\r' && data[p] != b'\n' {
+        p += 1;
+    }
+    if p >= data.len() {
+        return None;
+    }
+    let id = &data[id_start..p];
+    if data[p] == b'\r' {
+        p += 1;
+    }
+    if p >= data.len() || data[p] != b'\n' {
+        return None;
+    }
+    p += 1;
+
+    let settings_start = p;
+    while p < data.len() && data[p] != b'\r' && data[p] != b'\n' {
+        p += 1;
+    }
+    if p >= data.len() {
+        return None;
+    }
+    let settings = &data[settings_start..p];
+    if data[p] == b'\r' {
+        p += 1;
+    }
+    if p >= data.len() || data[p] != b'\n' {
+        return None;
+    }
+    p += 1;
+
+    let mut text_len = data.len() - p;
+    while text_len > 0 {
+        let len = text_len - 1;
+        let c = data[p + len];
+        if c != b'\r' && c != b'\n' {
+            break;
+        }
+        text_len = len;
+    }
+    let text = &data[p..p + text_len];
+    Some((text, id, settings))
+}
+
 impl WebmDemuxer {
-    fn new() -> Self {
+    /// Create an empty demuxer; call `read_header` before reading packets.
+    pub fn new() -> Self {
         Self {
             tracks: Vec::new(),
             timecode_scale_ns: 1_000_000,
@@ -540,31 +853,40 @@ impl WebmDemuxer {
             stream_time_base: Rational::new(1, 1000),
             seek_entries: Vec::new(),
             chapters: Vec::new(),
+            metadata: Metadata::new(),
+            tags_seen: false,
+            tags: Vec::new(),
+            attachments: Vec::new(),
             cluster_index: Vec::new(),
             index_built: false,
             skip_before: None,
             pending_packets: VecDeque::new(),
+            ready_packets: VecDeque::new(),
             seek_keyframe_stream: None,
         }
     }
 
-    /// Build a packet from a Matroska Block/SimpleBlock payload.
+    /// Build packets from a Matroska Block/SimpleBlock payload.
     ///
     /// Params: raw block `data` (track VINT, 16-bit timecode delta, flags
-    /// byte, frame), byte `pos`, optional `block_duration` in timestamp
-    /// units, and `discard_padding_ns` (positive trims the end, negative
+    /// byte, laces), byte `pos`, optional `block_duration` in timestamp
+    /// units, `is_keyframe` (None for a SimpleBlock, whose keyframe bit is
+    /// authoritative; Some for a BlockGroup, whose ReferenceBlock presence
+    /// decides), and `discard_padding_ns` (positive trims the end, negative
     /// trims the start).
-    /// Returns: `Ok(Some(packet))` for a wanted track, `Ok(None)` when the
-    /// block belongs to a track that is not exposed.
+    /// Returns: one packet per lace for a wanted track (a single packet when
+    /// the block is not laced), or an empty vector when the block belongs to
+    /// a track that is not exposed.
     fn emit_block(
         &mut self,
         data: &[u8],
         pos: u64,
         block_duration: Option<u64>,
+        is_keyframe: Option<bool>,
         discard_padding_ns: i64,
-    ) -> Result<Option<Packet>> {
+    ) -> Result<Vec<Packet>> {
         // Parse track number (VINT with size encoding).
-        let (track_number, vint_len) = read_vint_track_number(data)?;
+        let (track_number, vint_len) = read_ebml_num(data)?;
 
         if data.len() < vint_len + 3 {
             return Err(Error::InvalidData);
@@ -573,97 +895,152 @@ impl WebmDemuxer {
         // Timecode delta: signed 16-bit big-endian.
         let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
 
-        // Flags byte.
+        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 3 invisible, bit 0
+        // discardable. FFmpeg's matroska_parse_block only reads the keyframe
+        // bit, and only for SimpleBlocks: invisible and discardable blocks
+        // keep their normal packet flags. For a BlockGroup the caller passes
+        // the keyframe decision instead (ReferenceBlock presence).
         let flags_byte = data[vint_len + 2];
-        let keyframe = flags_byte & 0x80 != 0;
+        let keyframe = is_keyframe.unwrap_or(flags_byte & 0x80 != 0);
         let lacing = (flags_byte >> 1) & 0x03;
 
-        if lacing != 0 {
-            // We don't implement lacing — VP9 video should never use it.
-            return Err(Error::InvalidData);
-        }
+        // Split the block body into laces; a plain block is one lace.
+        let frames = split_laces(&data[vint_len + 3..], lacing)?;
 
-        // Frame data starts after track_number + 2 bytes timecode + 1 byte flags.
-        let header_len = vint_len + 3;
-        let mut frame_data = data[header_len..].to_vec();
-        // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
-        // Prepend them to the first frame so rav1d can decode it.
-        if let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
-            && track.codec_id == CodecId::Av1
-            && !track.codec_private.is_empty()
-            && !track.av1_config_sent
-        {
-            let mut with_config = if track.codec_private.first() == Some(&0x81) {
-                // AV1CodecConfigurationRecord: 4-byte header
-                // followed by concatenated config OBUs.
-                track.codec_private[4..].to_vec()
-            } else {
-                track.codec_private.clone()
-            };
-            with_config.extend_from_slice(&frame_data);
-            frame_data = with_config;
-            track.av1_config_sent = true;
-        }
-
-        // Look up the track — skip tracks that are not exposed as streams.
-        let stream_index = match self.find_stream_index(track_number) {
-            Some(idx) => idx,
-            None => {
-                trace!(track_number, "skipping block for unexposed track");
-                return Ok(None);
-            }
+        // Look up the track - skip tracks that are not exposed as streams.
+        let Some(stream_index) = self.find_stream_index(track_number) else {
+            trace!(track_number, "skipping block for unexposed track");
+            return Ok(Vec::new());
         };
 
-        // Compute PTS.
+        // Every lace shares the block timestamp: Matroska timestamps the
+        // block, not its individual frames.
         let pts = self.cluster_timecode + timecode_delta as i64;
 
-        let mut pkt = Packet::new();
-        pkt.data = Buffer::from_slice(&frame_data);
-        pkt.pts = pts;
-        pkt.dts = pts;
-        pkt.stream_index = stream_index;
-        pkt.pos = pos as i64;
+        let laces = frames.len();
 
-        if keyframe {
-            pkt.flags = PacketFlags::KEY;
-        }
-
-        // Duration: an explicit BlockDuration wins over DefaultDuration.
-        if let Some(duration) = block_duration {
-            pkt.duration = duration as i64;
+        // Block duration in timestamp units: an explicit BlockDuration is the
+        // duration of the whole block, while DefaultDuration is per frame and
+        // therefore counts once per lace (FFmpeg: `default_duration * laces`).
+        // It is split across the laces below.
+        let duration = if let Some(duration) = block_duration {
+            // FFmpeg clamps BlockDuration to INT64_MAX before using it.
+            duration.min(i64::MAX as u64) as i64
         } else if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
             && track.default_duration_ns > 0
             && self.timecode_scale_ns > 0
         {
             // Convert nanoseconds to timestamp units.
-            pkt.duration = (track.default_duration_ns / self.timecode_scale_ns) as i64;
-        }
-
-        // Matroska DiscardPadding is in nanoseconds and trims decoded
-        // samples at the end (or the start when negative), matching
-        // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping.
-        if discard_padding_ns != 0
-            && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
-            && track.sample_rate > 0
-        {
-            let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
-            if samples >= 0 {
-                pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+            (track.default_duration_ns / self.timecode_scale_ns) as i64 * laces as i64
+        } else {
+            0
+        };
+        let mut packets = Vec::with_capacity(laces);
+        for (n, frame) in frames.iter().enumerate() {
+            // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
+            // Prepend them to the first frame so rav1d can decode it.
+            let frame_data: Vec<u8>;
+            let frame: &[u8] = if n == 0
+                && let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
+                && track.codec_id == CodecId::Av1
+                && !track.codec_private.is_empty()
+                && !track.av1_config_sent
+            {
+                let mut with_config = if track.codec_private.first() == Some(&0x81) {
+                    // AV1CodecConfigurationRecord: 4-byte header
+                    // followed by concatenated config OBUs. A truncated record
+                    // has no config OBUs to prepend.
+                    track.codec_private.get(4..).unwrap_or_default().to_vec()
+                } else {
+                    track.codec_private.clone()
+                };
+                with_config.extend_from_slice(frame);
+                track.av1_config_sent = true;
+                frame_data = with_config;
+                &frame_data
             } else {
-                pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                frame
+            };
+
+            let mut pkt = Packet::new();
+            let mut pkt_data = frame;
+            // D_WEBVTT blocks are `<id>\n<settings>\n<text>`; FFmpeg's
+            // matroska_parse_webvtt() splits them back into packet side data
+            // and a text-only payload (matroskadec.c).
+            if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+                && track.codec_id == CodecId::SubWebvtt
+            {
+                let (text, id, settings) = split_webvtt_block(frame).ok_or(Error::InvalidData)?;
+                if !id.is_empty() {
+                    pkt.side_data.push(PacketSideData {
+                        data_type: PacketSideDataType::WebvttIdentifier,
+                        data: id.to_vec(),
+                    });
+                }
+                if !settings.is_empty() {
+                    pkt.side_data.push(PacketSideData {
+                        data_type: PacketSideDataType::WebvttSettings,
+                        data: settings.to_vec(),
+                    });
+                }
+                pkt_data = text;
             }
+            pkt.data = Buffer::from_slice(pkt_data);
+            pkt.pts = pts;
+            pkt.dts = pts;
+            pkt.stream_index = stream_index;
+            pkt.pos = pos as i64;
+
+            if keyframe {
+                pkt.flags = PacketFlags::KEY;
+            }
+
+            // Split the block duration evenly across the laces, using
+            // FFmpeg's `d*(n+1)/laces - d*n/laces` so the parts sum exactly.
+            let total = i128::from(duration);
+            let laces_i = laces as i128;
+            let n_i = n as i128;
+            pkt.duration = ((total * (n_i + 1) / laces_i) - (total * n_i / laces_i)) as i64;
+
+            // Matroska DiscardPadding is in nanoseconds and trims decoded
+            // samples at the end (or the start when negative). FFmpeg maps it
+            // to AV_PKT_DATA_SKIP_SAMPLES side data; we fill the convenience
+            // trim fields and attach the same side data. FFmpeg attaches it
+            // to every lace of the block, so do the same.
+            if discard_padding_ns != 0
+                && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+                && track.sample_rate > 0
+            {
+                let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
+                let mut side = [0u8; 10];
+                if samples >= 0 {
+                    pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+                    side[4..8].copy_from_slice(&pkt.trim_end.to_le_bytes());
+                } else {
+                    pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                    side[0..4].copy_from_slice(&pkt.trim_start.to_le_bytes());
+                }
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::SkipSamples,
+                    data: side.to_vec(),
+                });
+            }
+
+            trace!(
+                stream_index,
+                track_number,
+                pts,
+                keyframe,
+                lace = n,
+                laces,
+                size = frame.len(),
+                "block"
+            );
+
+            packets.push(pkt);
         }
 
-        trace!(
-            stream_index,
-            track_number,
-            pts,
-            keyframe,
-            size = frame_data.len(),
-            "block"
-        );
-
-        Ok(Some(pkt))
+        Ok(packets)
     }
 
     /// Find the output stream index for a given Matroska track number.
@@ -729,6 +1106,23 @@ impl WebmDemuxer {
         Ok(())
     }
 
+    /// Time base shared by every output stream: TimecodeScale is in
+    /// nanoseconds per timestamp unit, so `time_base = scale / 1e9`,
+    /// reduced. With the default 1_000_000 ns/unit this is 1/1000.
+    fn stream_time_base(&self) -> Result<Rational> {
+        let tb_num = self.timecode_scale_ns as i64;
+        let tb_den = 1_000_000_000i64;
+        let g = gcd(tb_num, tb_den);
+        let reduced_num = tb_num / g;
+        let reduced_den = tb_den / g;
+        // Guard against values that don't fit in i32 (would require a
+        // TimecodeScale > ~2.1 billion which is extremely unusual).
+        if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
+            return Err(Error::InvalidData);
+        }
+        Ok(Rational::new(reduced_num as i32, reduced_den as i32))
+    }
+
     /// Parse the Info element to extract TimecodeScale.
     fn parse_info(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
         let end = io.tell()? + size;
@@ -745,6 +1139,9 @@ impl WebmDemuxer {
                 DURATION => {
                     let dur = read_float(io, child_size)?;
                     debug!(duration_ms = dur, "Segment duration");
+                }
+                TITLE => {
+                    self.metadata.set("title", read_string(io, child_size)?);
                 }
                 _ => {
                     skip_element(io, child_size)?;
@@ -819,7 +1216,10 @@ impl WebmDemuxer {
         let end = io.tell()? + size;
 
         let mut track_number: u64 = 0;
+        let mut track_uid: u64 = 0;
         let mut track_type: u8 = 0;
+        let mut track_name: Option<String> = None;
+        let mut track_language: Option<String> = None;
         let mut codec_string = String::new();
         let mut codec_private: Vec<u8> = Vec::new();
         let mut width: u32 = 0;
@@ -837,8 +1237,17 @@ impl WebmDemuxer {
                 TRACK_NUMBER => {
                     track_number = read_uint(io, child_size)?;
                 }
+                TRACK_UID => {
+                    track_uid = read_uint(io, child_size)?;
+                }
                 TRACK_TYPE => {
                     track_type = read_uint(io, child_size)? as u8;
+                }
+                TRACK_NAME => {
+                    track_name = Some(read_string(io, child_size)?);
+                }
+                TRACK_LANGUAGE => {
+                    track_language = Some(read_string(io, child_size)?);
                 }
                 CODEC_ID => {
                     codec_string = read_string(io, child_size)?;
@@ -900,8 +1309,17 @@ impl WebmDemuxer {
             "track"
         );
 
+        let mut metadata = Metadata::new();
+        if let Some(name) = track_name {
+            metadata.set("title", name);
+        }
+        if let Some(language) = track_language {
+            metadata.set("language", language);
+        }
+
         self.tracks.push(TrackInfo {
             number: track_number,
+            uid: track_uid,
             track_type,
             codec_id,
             width,
@@ -912,6 +1330,7 @@ impl WebmDemuxer {
             codec_private,
             av1_config_sent: false,
             stream_index,
+            metadata,
         });
 
         Ok(())
@@ -1096,6 +1515,209 @@ impl WebmDemuxer {
         Ok(())
     }
 
+    /// Parse the Tags master element and collect its Tag groups.
+    fn parse_tags(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TAG => {
+                    let tag = self.parse_tag(io, child_size)?;
+                    self.tags.push(tag);
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+        self.tags_seen = true;
+
+        Ok(())
+    }
+
+    /// Parse one Tag element: its Targets and its SimpleTag list.
+    fn parse_tag(&mut self, io: &mut BufferedIo, size: u64) -> Result<MatroskaTags> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+        let mut tags = MatroskaTags::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                SIMPLE_TAG => tags.tag.push(self.parse_simple_tag(io, child_size)?),
+                TARGETS => self.parse_tag_targets(io, child_size, &mut tags.target)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(tags)
+    }
+
+    /// Parse the Targets element of a Tag.
+    fn parse_tag_targets(
+        &mut self,
+        io: &mut BufferedIo,
+        size: u64,
+        target: &mut MatroskaTagTarget,
+    ) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TARGET_TYPE => target.target_type = Some(read_string(io, child_size)?),
+                TARGET_TYPE_VALUE => target.type_value = read_uint(io, child_size)?,
+                TAG_TRACK_UID => target.track_uid = read_uint(io, child_size)?,
+                TAG_CHAPTER_UID => target.chapter_uid = read_uint(io, child_size)?,
+                TAG_ATTACHMENT_UID => target.attachment_uid = read_uint(io, child_size)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one SimpleTag, including its nested SimpleTag children.
+    fn parse_simple_tag(&mut self, io: &mut BufferedIo, size: u64) -> Result<MatroskaTag> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+        let mut tag = MatroskaTag::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TAG_NAME => tag.name = Some(read_string(io, child_size)?),
+                TAG_STRING => tag.string = Some(read_string(io, child_size)?),
+                TAG_LANGUAGE => tag.lang = read_string(io, child_size)?,
+                TAG_DEFAULT | TAG_DEFAULT_BUG => tag.default = read_uint(io, child_size)? != 0,
+                SIMPLE_TAG => tag.sub.push(self.parse_simple_tag(io, child_size)?),
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(tag)
+    }
+
+    /// Apply the parsed Tag groups to container, stream and chapter metadata,
+    /// mirroring FFmpeg's `matroska_convert_tags()`.
+    fn convert_tags(
+        &mut self,
+        metadata: &mut Metadata,
+        streams: &mut [Stream],
+        chapters: &mut [Chapter],
+    ) {
+        for tags in &self.tags {
+            let target = &tags.target;
+            if target.attachment_uid != 0 {
+                // Attachments are not exposed as streams by this demuxer.
+                warn!(
+                    uid = target.attachment_uid,
+                    "tags refer to an attachment; ignoring"
+                );
+            } else if target.chapter_uid != 0 {
+                let uid = target.chapter_uid as i64;
+                match chapters.iter_mut().find(|chapter| chapter.id == uid) {
+                    Some(chapter) => convert_tag_list(&tags.tag, &mut chapter.metadata, None),
+                    None => warn!(uid, "tags refer to a non-existent chapter"),
+                }
+            } else if target.track_uid != 0 {
+                let uid = target.track_uid;
+                let stream_index = self
+                    .tracks
+                    .iter()
+                    .find(|track| track.uid == uid)
+                    .map(|track| track.stream_index);
+                match stream_index.and_then(|index| streams.get_mut(index)) {
+                    Some(stream) => convert_tag_list(&tags.tag, &mut stream.metadata, None),
+                    None => warn!(uid, "tags refer to a non-existent track"),
+                }
+            } else {
+                convert_tag_list(&tags.tag, metadata, target.target_type.as_deref());
+            }
+        }
+
+        mkv_metadata_conv(metadata);
+        for stream in streams {
+            mkv_metadata_conv(&mut stream.metadata);
+        }
+        for chapter in chapters {
+            mkv_metadata_conv(&mut chapter.metadata);
+        }
+    }
+
+    /// Parse the Attachments master element and append each AttachedFile.
+    /// Reference: matroska_read_header() -> matroska_parse_attachments().
+    fn parse_attachments(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            if child_id == ATTACHED_FILE {
+                if child_size == SIZE_UNKNOWN {
+                    return Err(Error::InvalidData);
+                }
+                self.parse_attached_file(io, child_size)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one AttachedFile into `self.attachments`.
+    fn parse_attached_file(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut attachment = MatroskaAttachment::default();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                FILE_NAME => attachment.filename = read_string(io, child_size)?,
+                FILE_MIME_TYPE => attachment.mime = read_string(io, child_size)?,
+                FILE_DESCRIPTION => attachment.description = read_string(io, child_size)?,
+                FILE_DATA => {
+                    if child_size == SIZE_UNKNOWN || child_size > MAX_ATTACHMENT_SIZE {
+                        return Err(Error::InvalidData);
+                    }
+                    let expected = child_size as usize;
+                    attachment.data = io.read_up_to(expected)?;
+                    if attachment.data.len() != expected {
+                        return Err(Error::Eof);
+                    }
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        trace!(
+            filename = %attachment.filename,
+            mime = %attachment.mime,
+            size = attachment.data.len(),
+            "Matroska attachment"
+        );
+        self.attachments.push(attachment);
+        Ok(())
+    }
+
     /// `avpriv_new_chapter()`: reject a chapter whose end precedes its start,
     /// replace a chapter with the same ID, otherwise append.
     fn add_chapter(&mut self, entry: MatroskaChapter) {
@@ -1225,6 +1847,17 @@ impl WebmDemuxer {
         }
         self.pending_packets.push_back(pkt);
         self.pending_packets.pop_front()
+    }
+
+    /// Run every packet of one block through seek alignment and queue the
+    /// ones ready for delivery, in block order. Returns the first one.
+    fn deliver_block(&mut self, packets: Vec<Packet>) -> Option<Packet> {
+        for pkt in packets {
+            if let Some(pkt) = self.handle_seek_packet(pkt) {
+                self.ready_packets.push_back(pkt);
+            }
+        }
+        self.ready_packets.pop_front()
     }
 
     /// Pop a held packet at EOF, abandoning keyframe alignment: the
@@ -1526,6 +2159,77 @@ impl WebmDemuxer {
     }
 }
 
+/// Convert a SimpleTag list into metadata entries, mirroring FFmpeg's
+/// `matroska_convert_tag()`.
+///
+/// `prefix` is the TargetType (global tags) or the parent key (nested tags),
+/// joined to the tag name with `/`. A tag whose language is set and not
+/// "und" also produces a `<key>-<lang>` entry, and the plain key is written
+/// when the tag is marked default. A SimpleTag without TagString removes the
+/// key, exactly like `av_dict_set(dict, key, NULL, 0)`.
+fn convert_tag_list(tags: &[MatroskaTag], metadata: &mut Metadata, prefix: Option<&str>) {
+    for tag in tags {
+        let lang = if tag.lang.is_empty() || tag.lang == "und" {
+            None
+        } else {
+            Some(tag.lang.as_str())
+        };
+        let Some(name) = tag.name.as_deref() else {
+            warn!("skipping invalid tag with no TagName");
+            continue;
+        };
+        let key = match prefix {
+            Some(prefix) => format!("{prefix}/{name}"),
+            None => name.to_string(),
+        };
+        if tag.default || lang.is_none() {
+            set_or_remove(metadata, &key, tag.string.as_deref());
+            if !tag.sub.is_empty() {
+                convert_tag_list(&tag.sub, metadata, Some(&key));
+            }
+        }
+        if let Some(lang) = lang {
+            let key = format!("{key}-{lang}");
+            set_or_remove(metadata, &key, tag.string.as_deref());
+            if !tag.sub.is_empty() {
+                convert_tag_list(&tag.sub, metadata, Some(&key));
+            }
+        }
+    }
+}
+
+/// `av_dict_set(metadata, key, value, 0)`: a present value replaces the
+/// entry, a missing value removes it.
+fn set_or_remove(metadata: &mut Metadata, key: &str, value: Option<&str>) {
+    match value {
+        Some(value) => metadata.set(key, value),
+        None => {
+            metadata.remove(key);
+        }
+    }
+}
+
+/// Apply `ff_mkv_metadata_conv`: Matroska-native tag names to FFmpeg's
+/// generic metadata names. Only these two entries exist in FFmpeg.
+fn mkv_metadata_conv(metadata: &mut Metadata) {
+    let entries: Vec<(String, String)> = metadata
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let mut converted = Metadata::new();
+    for (key, value) in entries {
+        let key = if key.eq_ignore_ascii_case("LEAD_PERFORMER") {
+            "performer".to_string()
+        } else if key.eq_ignore_ascii_case("PART_NUMBER") {
+            "track".to_string()
+        } else {
+            key
+        };
+        converted.set(key, value);
+    }
+    *metadata = converted;
+}
+
 /// Whether `id` is a segment-level (level-1) element, i.e. a direct child
 /// of the Segment. Encountering one ends an unknown-size Cluster.
 fn is_segment_level_element(id: u32) -> bool {
@@ -1558,6 +2262,8 @@ impl Demuxer for WebmDemuxer {
         self.index_built = false;
         self.skip_before = None;
         self.pending_packets.clear();
+        self.ready_packets.clear();
+        self.attachments.clear();
         self.seek_keyframe_stream = None;
         if seg_size != SIZE_UNKNOWN {
             self.segment_end = Some(seg_data_start + seg_size);
@@ -1608,7 +2314,19 @@ impl Demuxer for WebmDemuxer {
                     }
                     self.parse_chapters(io, child_size)?;
                 }
-                CUES | TAGS | ATTACHMENTS => {
+                TAGS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_tags(io, child_size)?;
+                }
+                ATTACHMENTS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_attachments(io, child_size)?;
+                }
+                CUES => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -1633,7 +2351,7 @@ impl Demuxer for WebmDemuxer {
             }
         }
 
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.attachments.is_empty() {
             warn!("no supported tracks found");
             return Err(Error::InvalidData);
         }
@@ -1643,19 +2361,49 @@ impl Demuxer for WebmDemuxer {
             return Err(Error::InvalidData);
         }
 
-        // Chapters are commonly written after the clusters. Follow the
-        // SeekHead entry for them (FFmpeg's matroska_execute_seekhead()) and
-        // then resume after the cluster header we just parsed.
-        if self.chapters.is_empty()
+        // Chapters and Tags are commonly written after the clusters.
+        // Follow their SeekHead entries (FFmpeg's matroska_execute_seekhead())
+        // and then resume after the cluster header we just parsed.
+        if io.is_seekable() {
+            let resume = io.tell()?;
+            let entries = self.seek_entries.clone();
+            for (seek_id, position) in entries {
+                let wanted = match seek_id {
+                    CHAPTERS => self.chapters.is_empty(),
+                    TAGS => !self.tags_seen,
+                    _ => false,
+                };
+                if !wanted {
+                    continue;
+                }
+                io.seek(seg_data_start + position)?;
+                let id = read_element_id(io)?;
+                let size = read_vint_size(io)?;
+                if id == seek_id && size != SIZE_UNKNOWN {
+                    match id {
+                        CHAPTERS => self.parse_chapters(io, size)?,
+                        TAGS => self.parse_tags(io, size)?,
+                        _ => {}
+                    }
+                }
+            }
+            io.seek(resume)?;
+        }
+
+        // Attachments sit after the clusters in files written by some muxers
+        // (including Oxmpeg, which writes them in the trailer). Follow the
+        // SeekHead entry for them like the Chapters lookup above.
+        if self.attachments.is_empty()
             && io.is_seekable()
-            && let Some(&(_, position)) = self.seek_entries.iter().find(|(id, _)| *id == CHAPTERS)
+            && let Some(&(_, position)) =
+                self.seek_entries.iter().find(|(id, _)| *id == ATTACHMENTS)
         {
             let resume = io.tell()?;
             io.seek(seg_data_start + position)?;
             let id = read_element_id(io)?;
             let size = read_vint_size(io)?;
-            if id == CHAPTERS && size != SIZE_UNKNOWN {
-                self.parse_chapters(io, size)?;
+            if id == ATTACHMENTS && size != SIZE_UNKNOWN {
+                self.parse_attachments(io, size)?;
             }
             io.seek(resume)?;
         }
@@ -1714,26 +2462,28 @@ impl Demuxer for WebmDemuxer {
             }
 
             let mut stream = Stream::new(track.stream_index, params);
+            stream.time_base = self.stream_time_base()?;
+            stream.metadata = track.metadata.clone();
+            streams.push(stream);
+        }
 
-            // Time base: TimecodeScale is in nanoseconds per timestamp unit.
-            // With default 1_000_000 ns/unit, timestamps are in milliseconds,
-            // so time_base = 1/1000.
-            //
-            // General formula: time_base = timecode_scale_ns / 1_000_000_000
-            // We reduce to avoid overflow. For the common case (1_000_000):
-            //   time_base = Rational(1, 1000)
-            let tb_num = self.timecode_scale_ns as i64;
-            let tb_den = 1_000_000_000i64;
-            let g = gcd(tb_num, tb_den);
-            let reduced_num = tb_num / g;
-            let reduced_den = tb_den / g;
-            // Guard against values that don't fit in i32 (would require a
-            // TimecodeScale > ~2.1 billion which is extremely unusual).
-            if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
-                return Err(Error::InvalidData);
+        // Attachments become streams after every track, like FFmpeg's
+        // matroska_read_header(): the file bytes live in CodecPrivate, which
+        // becomes extradata (no packets are emitted for them).
+        for attachment in &self.attachments {
+            let mut params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+            params.extradata = attachment.data.clone();
+            let mut stream = Stream::new(streams.len(), params);
+            stream.time_base = self.stream_time_base()?;
+            if !attachment.filename.is_empty() {
+                stream.metadata.set("filename", attachment.filename.clone());
             }
-            stream.time_base = Rational::new(reduced_num as i32, reduced_den as i32);
-
+            if !attachment.mime.is_empty() {
+                stream.metadata.set("mimetype", attachment.mime.clone());
+            }
+            if !attachment.description.is_empty() {
+                stream.metadata.set("title", attachment.description.clone());
+            }
             streams.push(stream);
         }
 
@@ -1743,6 +2493,12 @@ impl Demuxer for WebmDemuxer {
             self.stream_time_base = first.time_base;
         }
 
+        // Apply the Tags to the container, stream and chapter metadata, then
+        // hand the chapters over to the caller.
+        let mut metadata = std::mem::take(&mut self.metadata);
+        let mut chapters = std::mem::take(&mut self.chapters);
+        self.convert_tags(&mut metadata, &mut streams, &mut chapters);
+
         debug!(
             num_tracks = streams.len(),
             timecode_scale_ns = self.timecode_scale_ns,
@@ -1751,10 +2507,10 @@ impl Demuxer for WebmDemuxer {
 
         Ok(DemuxerHeader {
             streams,
-            metadata: Metadata::new(),
+            metadata,
             duration: 0,
             start_time: 0,
-            chapters: std::mem::take(&mut self.chapters),
+            chapters,
             programs: Vec::new(),
         })
     }
@@ -1765,6 +2521,10 @@ impl Demuxer for WebmDemuxer {
             if self.seek_keyframe_stream.is_none()
                 && let Some(pkt) = self.pending_packets.pop_front()
             {
+                return Ok(pkt);
+            }
+            // Then the remaining packets of a laced block already parsed.
+            if let Some(pkt) = self.ready_packets.pop_front() {
                 return Ok(pkt);
             }
             let pos = io.tell()?;
@@ -1823,9 +2583,8 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    if let Some(pkt) = self.emit_block(&data, pos, None, 0)?
-                        && let Some(pkt) = self.handle_seek_packet(pkt)
-                    {
+                    let packets = self.emit_block(&data, pos, None, None, 0)?;
+                    if let Some(pkt) = self.deliver_block(packets) {
                         return Ok(pkt);
                     }
                     continue;
@@ -1842,6 +2601,7 @@ impl Demuxer for WebmDemuxer {
                     let mut block: Option<Vec<u8>> = None;
                     let mut block_duration: Option<u64> = None;
                     let mut discard_padding_ns: i64 = 0;
+                    let mut has_reference = false;
                     while io.tell()? < group_end {
                         let child_id = read_element_id(io)?;
                         let child_size = read_vint_size(io)?;
@@ -1860,6 +2620,12 @@ impl Demuxer for WebmDemuxer {
                             BLOCK_DURATION => {
                                 block_duration = Some(read_uint(io, child_size)?);
                             }
+                            REFERENCE_BLOCK => {
+                                // FFmpeg: a non-simple block is a keyframe
+                                // only when it has no ReferenceBlock.
+                                has_reference = true;
+                                skip_element(io, child_size)?;
+                            }
                             DISCARD_PADDING => {
                                 if child_size == 0 || child_size > 8 {
                                     return Err(Error::InvalidData);
@@ -1877,12 +2643,17 @@ impl Demuxer for WebmDemuxer {
                             _ => skip_element(io, child_size)?,
                         }
                     }
-                    if let Some(block) = block
-                        && let Some(pkt) =
-                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?
-                        && let Some(pkt) = self.handle_seek_packet(pkt)
-                    {
-                        return Ok(pkt);
+                    if let Some(block) = block {
+                        let packets = self.emit_block(
+                            &block,
+                            pos,
+                            block_duration,
+                            Some(!has_reference),
+                            discard_padding_ns,
+                        )?;
+                        if let Some(pkt) = self.deliver_block(packets) {
+                            return Ok(pkt);
+                        }
                     }
                     continue;
                 }
@@ -1981,6 +2752,7 @@ impl Demuxer for WebmDemuxer {
         }
         self.skip_before = Some(target);
         self.pending_packets.clear();
+        self.ready_packets.clear();
         self.seek_keyframe_stream = self
             .tracks
             .iter()
@@ -2187,13 +2959,21 @@ mod tests {
         for entry in entries {
             tracks.extend_from_slice(entry);
         }
+        matroska_segment(&[element(&[0x16, 0x54, 0xAE, 0x6B], &tracks)])
+    }
+
+    /// Full Matroska file (EBML header, unknown-size Segment) around the
+    /// given segment-level children.
+    fn matroska_segment(children: &[Vec<u8>]) -> Vec<u8> {
         let mut out = element(
             &[0x1A, 0x45, 0xDF, 0xA3],
             &element(&[0x42, 0x82], b"matroska"),
         );
         // Segment with unknown size (0xFF VINT), as live muxers write.
         out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
-        out.extend_from_slice(&element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+        for child in children {
+            out.extend_from_slice(child);
+        }
         out
     }
 
@@ -2201,6 +2981,186 @@ mod tests {
         let mut demuxer = WebmDemuxer::new();
         let mut io = BufferedIo::new(Box::new(CursorIo(Cursor::new(bytes))));
         demuxer.read_header(&mut io).expect("parse header")
+    }
+
+    // -----------------------------------------------------------------------
+    // Tags helpers
+    // -----------------------------------------------------------------------
+
+    fn simple_tag(name: &str, value: Option<&str>) -> Vec<u8> {
+        let mut body = element(&[0x45, 0xA3], name.as_bytes());
+        if let Some(value) = value {
+            body.extend_from_slice(&element(&[0x44, 0x87], value.as_bytes()));
+        }
+        element(&[0x67, 0xC8], &body)
+    }
+
+    fn simple_tag_lang(name: &str, value: &str, lang: &str, default: u64) -> Vec<u8> {
+        let mut body = element(&[0x45, 0xA3], name.as_bytes());
+        body.extend_from_slice(&element(&[0x44, 0x87], value.as_bytes()));
+        body.extend_from_slice(&element(&[0x44, 0x7A], lang.as_bytes()));
+        body.extend_from_slice(&uint_element(&[0x44, 0x84], default));
+        element(&[0x67, 0xC8], &body)
+    }
+
+    /// Targets element; `uid_id` is the raw EBML ID bytes of the UID field
+    /// (TagTrackUID, TagChapterUID, ...), or None for a container tag.
+    fn tag_targets(target_type: Option<&str>, uid_id: Option<&[u8]>, uid: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        if let Some(target_type) = target_type {
+            body.extend_from_slice(&element(&[0x63, 0xCA], target_type.as_bytes()));
+        }
+        if let Some(uid_id) = uid_id {
+            body.extend_from_slice(&uint_element(uid_id, uid));
+        }
+        element(&[0x63, 0xC0], &body)
+    }
+
+    fn tag(targets: &[u8], simple_tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = targets.to_vec();
+        for simple in simple_tags {
+            body.extend_from_slice(simple);
+        }
+        element(&[0x73, 0x73], &body)
+    }
+
+    fn tags_element(tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for tag in tags {
+            body.extend_from_slice(tag);
+        }
+        element(&[0x12, 0x54, 0xC3, 0x67], &body)
+    }
+
+    fn video_entry_with_uid(number: u64, uid: u64) -> Vec<u8> {
+        let mut entry = uint_element(&[0xD7], number);
+        entry.extend_from_slice(&uint_element(&[0x73, 0xC5], uid));
+        entry.extend_from_slice(&uint_element(&[0x83], 1));
+        entry.extend_from_slice(&element(&[0x86], b"V_VP9"));
+        let mut video = uint_element(&[0xB0], 64);
+        video.extend_from_slice(&uint_element(&[0xBA], 64));
+        entry.extend_from_slice(&element(&[0xE0], &video));
+        element(&[0xAE], &entry)
+    }
+
+    fn chapter_atom(uid: u64, start: u64, end: u64, title: &str) -> Vec<u8> {
+        let mut atom = uint_element(&[0x73, 0xC4], uid);
+        atom.extend_from_slice(&uint_element(&[0x91], start));
+        atom.extend_from_slice(&uint_element(&[0x92], end));
+        atom.extend_from_slice(&element(&[0x80], &element(&[0x85], title.as_bytes())));
+        element(&[0xB6], &atom)
+    }
+
+    fn chapters_element(atoms: &[Vec<u8>]) -> Vec<u8> {
+        let mut edition = Vec::new();
+        for atom in atoms {
+            edition.extend_from_slice(atom);
+        }
+        element(&[0x10, 0x43, 0xA7, 0x70], &element(&[0x45, 0xB9], &edition))
+    }
+
+    #[test]
+    fn tags_fill_container_track_and_chapter_metadata() {
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &video_entry_with_uid(1, 42));
+        let tags = tags_element(&[
+            // Container-level tag.
+            tag(
+                &tag_targets(None, None, 0),
+                &[simple_tag("TITLE", Some("Global Title"))],
+            ),
+            // Track-targeted tag, matched through TrackUID.
+            tag(
+                &tag_targets(None, Some(&[0x63, 0xC5]), 42),
+                &[simple_tag("ARTIST", Some("Track Artist"))],
+            ),
+            // Native name mapped by ff_mkv_metadata_conv, with a nested
+            // SimpleTag that inherits the parent key as its prefix.
+            tag(
+                &tag_targets(None, None, 0),
+                &[{
+                    let mut parent = element(&[0x45, 0xA3], b"LEAD_PERFORMER");
+                    parent.extend_from_slice(&element(&[0x44, 0x87], b"Someone"));
+                    parent.extend_from_slice(&simple_tag("NOTE", Some("nested")));
+                    element(&[0x67, 0xC8], &parent)
+                }],
+            ),
+            // Non-default language: only the suffixed key is written.
+            tag(
+                &tag_targets(None, None, 0),
+                &[simple_tag_lang("COMMENT", "English note", "eng", 0)],
+            ),
+        ]);
+        let chapters = chapters_element(&[chapter_atom(7, 0, 1_000_000_000, "Intro")]);
+        // A second Tags element targeting the chapter.
+        let chapter_tags = tags_element(&[tag(
+            &tag_targets(None, Some(&[0x63, 0xC4]), 7),
+            &[simple_tag("DESCRIPTION", Some("Chapter description"))],
+        )]);
+
+        let header = read_header(matroska_segment(&[tracks, chapters, tags, chapter_tags]));
+
+        assert_eq!(header.metadata.get("TITLE"), Some("Global Title"));
+        assert_eq!(header.metadata.get("performer"), Some("Someone"));
+        assert_eq!(header.metadata.get("LEAD_PERFORMER"), None);
+        assert_eq!(header.metadata.get("LEAD_PERFORMER/NOTE"), Some("nested"));
+        assert_eq!(header.metadata.get("COMMENT"), None);
+        assert_eq!(header.metadata.get("COMMENT-eng"), Some("English note"));
+        assert_eq!(
+            header.streams[0].metadata.get("ARTIST"),
+            Some("Track Artist")
+        );
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].title(), Some("Intro"));
+        assert_eq!(
+            header.chapters[0].metadata.get("DESCRIPTION"),
+            Some("Chapter description")
+        );
+    }
+
+    #[test]
+    fn tags_after_the_cluster_are_found_through_the_seek_head() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        let cluster = cluster(0, &[]);
+        let tags = tags_element(&[tag(
+            &tag_targets(None, None, 0),
+            &[simple_tag("TITLE", Some("Late"))],
+        )]);
+        // Fixed-width SeekPosition keeps the SeekHead length stable, so the
+        // real position can be patched in after sizing the other children.
+        let seek_head = |position: u64| {
+            let mut seek = element(&[0x53, 0xAB], &[0x12, 0x54, 0xC3, 0x67]);
+            seek.extend_from_slice(&element(&[0x53, 0xAC], &position.to_be_bytes()));
+            element(&[0x11, 0x4D, 0x9B, 0x74], &element(&[0x4D, 0xBB], &seek))
+        };
+        let position = seek_head(0).len() as u64 + tracks.len() as u64 + cluster.len() as u64;
+        let header = read_header(matroska_segment(&[
+            seek_head(position),
+            tracks,
+            cluster,
+            tags,
+        ]));
+        assert_eq!(header.metadata.get("TITLE"), Some("Late"));
+    }
+
+    #[test]
+    fn tag_without_string_removes_the_key() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        let tags = tags_element(&[tag(
+            &tag_targets(None, None, 0),
+            &[
+                simple_tag("TITLE", Some("first")),
+                // av_dict_set(dict, key, NULL, 0) deletes the entry.
+                simple_tag("TITLE", None),
+            ],
+        )]);
+        let header = read_header(matroska_segment(&[tracks, tags]));
+        assert_eq!(header.metadata.get("TITLE"), None);
     }
 
     #[test]
@@ -2335,6 +3295,45 @@ mod tests {
     }
 
     #[test]
+    fn attachments_are_exposed_as_attachment_streams() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&element(&[0x46, 0x7E], b"My Font"));
+        file.extend_from_slice(&element(&[0x46, 0x6E], b"font.ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x60], b"font/ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x5C], b"OTTO font bytes"));
+        // FileUID is not exposed: it is skipped.
+        file.extend_from_slice(&element(&[0x46, 0xAE], &[0u8; 8]));
+        let attachments = element(&[0x61, 0xA7], &file);
+
+        let mut out = element(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &element(&[0x42, 0x82], b"matroska"),
+        );
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+        out.extend_from_slice(&element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 320, 240),
+        ));
+        // Attachments are written after the clusters by Oxmpeg; here they sit
+        // between Tracks and the end of the segment.
+        out.extend_from_slice(&element(&[0x19, 0x41, 0xA4, 0x69], &attachments));
+
+        let header = read_header(out);
+        assert_eq!(header.streams.len(), 2);
+        let attachment = &header.streams[1];
+        assert_eq!(attachment.codec_params.media_type, MediaType::Attachment);
+        assert_eq!(attachment.codec_params.codec_id, CodecId::None);
+        assert_eq!(
+            attachment.codec_params.extradata,
+            b"OTTO font bytes".to_vec()
+        );
+        assert_eq!(attachment.metadata.get("filename"), Some("font.ttf"));
+        assert_eq!(attachment.metadata.get("mimetype"), Some("font/ttf"));
+        assert_eq!(attachment.metadata.get("title"), Some("My Font"));
+        assert_eq!(attachment.time_base, header.streams[0].time_base);
+    }
+
+    #[test]
     fn pcm_track_bitdepth_selects_codec() {
         let header = read_header(matroska_file(&[audio_entry(
             1,
@@ -2351,6 +3350,18 @@ mod tests {
     }
 
     #[test]
+    fn short_av1_config_record_is_not_sliced() {
+        // AV1 CodecPrivate starting with 0x81 is an AV1CodecConfigurationRecord,
+        // which is at least 4 bytes long. A truncated one must not make the
+        // block path slice past the end of the buffer.
+        let mut bytes = matroska_file(&[video_entry(1, "V_AV1", &[0x81], 320, 240)]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(1, 0, true, b"frame")]));
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        // Ok or Err are both fine; a panic is the bug.
+        let _ = demuxer.read_packet(&mut io);
+    }
+
+    #[test]
     fn discard_padding_nanoseconds_round_to_samples() {
         // 570 samples at 48 kHz is exactly 11.875 ms.
         assert_eq!(ns_to_samples(11_875_000, 48_000), 570);
@@ -2360,6 +3371,382 @@ mod tests {
         // Negative padding trims the start.
         assert_eq!(ns_to_samples(-11_875_000, 48_000), -570);
         assert_eq!(ns_to_samples(0, 48_000), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // WebVTT block splitting
+    // -----------------------------------------------------------------------
+
+    /// Matroska file with one D_WEBVTT/SUBTITLES track and one Block
+    /// carrying `payload`.
+    fn webvtt_file(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = matroska_file(&[subtitle_entry(1, "D_WEBVTT/SUBTITLES")]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(1, 0, true, payload)]));
+        bytes
+    }
+
+    fn read_webvtt_packet(payload: &[u8]) -> Packet {
+        let (mut demuxer, mut io) = open_seek_demuxer(webvtt_file(payload));
+        demuxer.read_packet(&mut io).expect("read webvtt packet")
+    }
+
+    #[test]
+    fn webvtt_block_splits_id_and_settings_into_side_data() {
+        // What webm_reformat_vtt() writes: id line, settings line, text.
+        let pkt = read_webvtt_packet(b"cue-1\nalign:start position:10%\nHello\nworld\n");
+        assert_eq!(pkt.data.data(), b"Hello\nworld");
+        assert_eq!(pkt.side_data.len(), 2);
+        assert_eq!(
+            pkt.side_data[0].data_type,
+            PacketSideDataType::WebvttIdentifier
+        );
+        assert_eq!(pkt.side_data[0].data, b"cue-1");
+        assert_eq!(
+            pkt.side_data[1].data_type,
+            PacketSideDataType::WebvttSettings
+        );
+        assert_eq!(pkt.side_data[1].data, b"align:start position:10%");
+    }
+
+    #[test]
+    fn webvtt_block_with_empty_id_and_settings_has_no_side_data() {
+        let pkt = read_webvtt_packet(b"\n\nHello");
+        assert_eq!(pkt.data.data(), b"Hello");
+        assert!(pkt.side_data.is_empty());
+    }
+
+    #[test]
+    fn webvtt_block_crlf_and_trailing_newlines() {
+        let pkt = read_webvtt_packet(b"id\r\nsettings\r\nHello\r\n");
+        assert_eq!(pkt.data.data(), b"Hello");
+        assert_eq!(pkt.side_data[0].data, b"id");
+        assert_eq!(pkt.side_data[1].data, b"settings");
+    }
+
+    #[test]
+    fn webvtt_block_without_two_line_breaks_is_invalid() {
+        // FFmpeg's matroska_parse_webvtt() rejects payloads that do not
+        // contain both an id and a settings line.
+        for payload in [b"".as_slice(), b"bare text", b"id\nonly text"] {
+            let (mut demuxer, mut io) = open_seek_demuxer(webvtt_file(payload));
+            assert!(
+                matches!(demuxer.read_packet(&mut io), Err(Error::InvalidData)),
+                "payload {payload:?} should be rejected"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Lacing tests
+    // -----------------------------------------------------------------------
+
+    /// Block body with a lacing type set in the flags byte.
+    fn laced_block_payload(
+        track: u64,
+        delta: i16,
+        keyframe: bool,
+        lacing: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push((if keyframe { 0x80 } else { 0x00 }) | (lacing << 1));
+        data.extend_from_slice(body);
+        data
+    }
+
+    fn laced_simple_block(track: u64, delta: i16, lacing: u8, body: &[u8]) -> Vec<u8> {
+        element(
+            &[0xA3],
+            &laced_block_payload(track, delta, false, lacing, body),
+        )
+    }
+
+    /// Xiph-laced body: lace count byte, 255-terminated sizes, frames.
+    fn xiph_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        for frame in &frames[..frames.len() - 1] {
+            let mut left = frame.len();
+            while left >= 255 {
+                body.push(255);
+                left -= 255;
+            }
+            body.push(left as u8);
+        }
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// Fixed-size-laced body: lace count byte then equal-size frames.
+    fn fixed_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// Signed EBML VINT (value biased by half the range), as used for the
+    /// size deltas of EBML lacing.
+    fn sint_vint(value: i64) -> Vec<u8> {
+        for n in 1..=8u32 {
+            let bias = (1i64 << (7 * n - 1)) - 1;
+            let raw = value + bias;
+            if (0..(1i64 << (7 * n))).contains(&raw) {
+                let encoded = (1u64 << (7 * n)) | raw as u64;
+                return encoded.to_be_bytes()[(8 - n as usize)..].to_vec();
+            }
+        }
+        unreachable!("value fits in an 8-byte signed VINT")
+    }
+
+    /// EBML-laced body: lace count byte, first size, signed size deltas,
+    /// frames.
+    fn ebml_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        body.extend_from_slice(&vint_size(frames[0].len() as u64));
+        for i in 1..frames.len() - 1 {
+            body.extend_from_slice(&sint_vint(
+                frames[i].len() as i64 - frames[i - 1].len() as i64,
+            ));
+        }
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// A one-track Matroska file with a single block in a cluster at t=0.
+    fn audio_file_with_block(block: Vec<u8>) -> Vec<u8> {
+        let mut bytes = matroska_file(&[audio_entry(2, "A_OPUS", &[], 48_000.0, 2, 0)]);
+        bytes.extend_from_slice(&cluster(0, &[block]));
+        bytes
+    }
+
+    fn demux_packets(bytes: Vec<u8>) -> Vec<Packet> {
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        let mut packets = Vec::new();
+        loop {
+            match demuxer.read_packet(&mut io) {
+                Ok(pkt) => packets.push(pkt),
+                Err(Error::Eof) => break,
+                Err(e) => panic!("read_packet failed: {e}"),
+            }
+        }
+        packets
+    }
+
+    #[test]
+    fn xiph_laced_block_yields_one_packet_per_frame() {
+        // 260 bytes exercise the 255-run encoding of a Xiph lace size.
+        let frames: [&[u8]; 3] = [&[1, 2, 3], &[4; 260], &[5, 6, 7]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 1, &xiph_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 3);
+        for pkt in &packets {
+            assert_eq!(pkt.stream_index, 0);
+            // Every lace keeps the block timestamp.
+            assert_eq!(pkt.pts, 0);
+            assert_eq!(pkt.dts, 0);
+        }
+        let sizes: Vec<usize> = packets.iter().map(|p| p.data.data().len()).collect();
+        assert_eq!(sizes, [3, 260, 3]);
+        assert_eq!(packets[0].data.data(), frames[0]);
+        assert_eq!(packets[1].data.data(), frames[1]);
+        assert_eq!(packets[2].data.data(), frames[2]);
+    }
+
+    #[test]
+    fn fixed_size_laced_block_yields_equal_frames() {
+        let frames: [&[u8]; 3] = [&[1, 2, 3], &[4, 5, 6], &[7, 8, 9]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 2, &fixed_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 3);
+        for (pkt, frame) in packets.iter().zip(frames) {
+            assert_eq!(pkt.data.data(), frame);
+            assert_eq!(pkt.pts, 0);
+        }
+    }
+
+    #[test]
+    fn split_webvtt_block_matches_ffmpeg_rules() {
+        assert_eq!(
+            split_webvtt_block(b"id\nsettings\ntext"),
+            Some((&b"text"[..], &b"id"[..], &b"settings"[..]))
+        );
+        // Empty id/settings lines are kept as empty slices.
+        assert_eq!(
+            split_webvtt_block(b"\n\ntext"),
+            Some((&b"text"[..], &b""[..], &b""[..]))
+        );
+        // CRLF is accepted; trailing CR/LF is trimmed from the text only.
+        assert_eq!(
+            split_webvtt_block(b"id\r\nsettings\r\ntext\r\n"),
+            Some((&b"text"[..], &b"id"[..], &b"settings"[..]))
+        );
+        // A lone CR must be followed by LF.
+        assert_eq!(split_webvtt_block(b"id\rx\nsettings\ntext"), None);
+        assert_eq!(split_webvtt_block(b"id\nsettings"), None);
+        assert_eq!(split_webvtt_block(b""), None);
+    }
+
+    #[test]
+    fn ebml_laced_block_yields_one_packet_per_frame() {
+        // Size deltas +300 (2-byte signed VINT) and -5 (1-byte).
+        let big = [7u8; 305];
+        let frames: [&[u8]; 4] = [&[1, 2, 3, 4, 5], &big, &[9; 300], &[8; 10]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 3, &ebml_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 4);
+        let sizes: Vec<usize> = packets.iter().map(|p| p.data.data().len()).collect();
+        assert_eq!(sizes, [5, 305, 300, 10]);
+        for (pkt, frame) in packets.iter().zip(frames) {
+            assert_eq!(pkt.data.data(), frame);
+        }
+    }
+
+    #[test]
+    fn laced_block_duration_is_split_across_frames() {
+        let frames: [&[u8]; 3] = [b"a", b"bb", b"ccc"];
+        let block = laced_block_payload(2, 0, false, 1, &xiph_body(&frames));
+        let mut group = element(&[0xA1], &block);
+        group.extend_from_slice(&uint_element(&[0x9B], 100));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let durations: Vec<i64> = demux_packets(bytes).iter().map(|p| p.duration).collect();
+        // 100 = 33 + 33 + 34, like FFmpeg's d*(n+1)/laces - d*n/laces.
+        assert_eq!(durations, [33, 33, 34]);
+    }
+
+    #[test]
+    fn invalid_lacing_is_rejected() {
+        // (lacing type, lace body): each one is malformed in its own way.
+        let cases: [(u8, Vec<u8>); 4] = [
+            // Xiph: the size bytes claim more data than the block holds.
+            (1, vec![1, 5, 0, 0, 0]),
+            // Fixed-size: payload is not divisible by the lace count.
+            (2, vec![2, 0, 0, 0, 0]),
+            // EBML: first lace size exceeds the remaining payload.
+            (3, vec![0, 0x8A, 0, 0, 0, 0]),
+            // EBML: delta pushes the size past the payload.
+            (3, vec![2, 0x8A, 0xC2]),
+        ];
+        for (lacing, body) in cases {
+            let bytes = audio_file_with_block(laced_simple_block(2, 0, lacing, &body));
+            let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+            match demuxer.read_packet(&mut io) {
+                Err(Error::InvalidData) => {}
+                Err(e) => panic!("lacing {lacing} body {body:02x?}: expected InvalidData, got {e}"),
+                Ok(pkt) => panic!(
+                    "lacing {lacing} body {body:02x?}: expected InvalidData, got a {} byte packet",
+                    pkt.data.data().len()
+                ),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Block flag tests
+    // -----------------------------------------------------------------------
+
+    /// A raw Block/SimpleBlock payload with an explicit flags byte.
+    fn plain_block(track: u64, delta: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push(flags);
+        data.extend_from_slice(payload);
+        data
+    }
+
+    fn skip_samples_side_data(pkt: &Packet) -> Option<&[u8]> {
+        pkt.side_data
+            .iter()
+            .find(|side| side.data_type == PacketSideDataType::SkipSamples)
+            .map(|side| side.data.as_slice())
+    }
+
+    #[test]
+    fn simple_block_key_bit_sets_key_flag() {
+        // 0x80 set means key, and the mapping is not inverted.
+        let key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x80, b"k")));
+        let packets = demux_packets(key);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+
+        let non_key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x00, b"n")));
+        let packets = demux_packets(non_key);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn simple_block_invisible_and_discardable_bits_keep_flags() {
+        // FFmpeg's matroska demuxer only reads the keyframe bit out of the
+        // SimpleBlock flags byte: invisible (0x08) and discardable (0x01)
+        // do not set AV_PKT_FLAG_DISCARD or drop the packet.
+        let bytes = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x09, b"x")));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+        assert!(!packets[0].flags.contains(PacketFlags::DISCARD));
+        assert_eq!(packets[0].data.data(), b"x");
+    }
+
+    #[test]
+    fn block_group_without_reference_block_is_key() {
+        // The Block flags byte is 0 (it is undefined for a Block), yet a
+        // BlockGroup with no ReferenceBlock is a keyframe in FFmpeg.
+        let group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_with_reference_block_is_not_key() {
+        // A ReferenceBlock wins even when the Block flags byte has 0x80 set:
+        // FFmpeg ignores the flags byte for non-simple blocks.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x80, b"g"));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_discard_padding_becomes_skip_samples_side_data() {
+        // 1 ms at 48 kHz is 48 samples of end trim.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&uint_element(&[0x9B], 100));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &1_000_000i64.to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.duration, 100);
+        assert_eq!(pkt.trim_end, 48);
+        assert_eq!(pkt.trim_start, 0);
+        let mut expected = [0u8; 10];
+        expected[4..8].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
+    }
+
+    #[test]
+    fn block_group_negative_discard_padding_trims_the_start() {
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &(-1_000_000i64).to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.trim_start, 48);
+        assert_eq!(pkt.trim_end, 0);
+        let mut expected = [0u8; 10];
+        expected[0..4].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
     }
 
     // -----------------------------------------------------------------------
@@ -2378,9 +3765,13 @@ mod tests {
         element(&[0xA3], &block_payload(track, delta, keyframe, payload))
     }
 
+    /// BlockGroup holding a non-key video block: the ReferenceBlock makes it
+    /// non-key regardless of the (ignored) Block flags byte, matching
+    /// FFmpeg's matroska_parse_block.
     fn block_group(track: u64, delta: i16, payload: &[u8]) -> Vec<u8> {
         let mut group = element(&[0xA1], &block_payload(track, delta, false, payload));
         group.extend_from_slice(&uint_element(&[0x9B], 33));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
         element(&[0xA0], &group)
     }
 

@@ -91,6 +91,14 @@ pub struct EncoderBuilder {
     pub height: u32,
     pub pixel_format: PixelFormat,
 
+    /// Codec extradata supplied by the caller (FFmpeg's
+    /// `AVCodecContext.extradata`). For subtitles this is the header the
+    /// decoder produced (for ASS, the `[Script Info]` / `[V4+ Styles]`
+    /// lead-in), which the encoder re-exposes through
+    /// [`Encoder::extradata`] so a container muxer can write it out of band
+    /// (Matroska `CodecPrivate`).
+    pub extradata: Vec<u8>,
+
     /// Codec-private options (string key-value pairs).
     pub options: CodecOptions,
 }
@@ -110,6 +118,7 @@ impl EncoderBuilder {
             width: 0,
             height: 0,
             pixel_format: PixelFormat::None,
+            extradata: Vec::new(),
             options: CodecOptions::new(),
         }
     }

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod clock;
 pub mod context;
 pub mod demuxer;
 pub mod http;

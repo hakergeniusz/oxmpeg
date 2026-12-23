@@ -37,6 +37,7 @@ are marked "re-measure pending".
 | WebP encoder (native) | Lossless still-image encoder with VP8L transforms and colour cache, plus WebP muxer | `bfb84bd`, `59c5a13`, `60f6dc0` in main (PR #16, `dde4aba`); `codecs/oxmpeg-codec-webp`, `formats/oxmpeg-format-webp` |
 | Raw video format (native) | Registered `rawvideo` demuxer and muxer | `a0bed26` in main (PR #18); `formats/oxmpeg-format-rawvideo` |
 | PNG codec/format (native) | Decoder for every colour type, spec bit depth and Adam7; encoder with per-row filter heuristic | 17/17 decode and 17/17 CLI roundtrip bit-exact vs ffmpeg framemd5 (PR #27, `eadcaa3`); `codecs/oxmpeg-codec-png`, `formats/oxmpeg-format-png` |
+| TIFF codec/format (native) | Baseline TIFF decoder (both byte orders, strip images, none/LZW/Deflate/PackBits, white-is-zero / black-is-zero / RGB / palette photometrics, 8/16-bit samples, sub-byte palette depths, Predictor 2, both fill orders) and TIFF demuxer | 40/40 ffmpeg-encoded combinations (10 pixel layouts x 4 compressions) bit-exact vs ffmpeg rawvideo, palette plane included; CLI TIFF -> PNG roundtrip md5-identical to ffmpeg; `codecs/oxmpeg-codec-tiff`, `formats/oxmpeg-format-tiff` |
 | MP4 mov_text subtitles | `mov_text`/`tx3g` subtitle mux and demux | Library-level (PR #11, `e3cf461`): SRT roundtrip byte-identical, FFmpeg mov_text demux exact text/timestamps; ASS positioning and karaoke styling are not represented |
 | AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` (main/v0.3.0); the 30-clip decode corpus pass is branch-only, see below |
 | Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV quantization floor) | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
@@ -149,14 +150,14 @@ noted, `git cherry main <branch>` (`+` = no patch-equivalent in main).
   of bytes differ, CAMACI3_Sony_C 70.43%, HCAFF1_HHI_B 96.03%). Do not change
   `suite_runner.py`, `framecrc.rs` packing or the JSON `result` hashes.
   All JVT vectors now pass (135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT).
-  Evidence: `/var/cache/zstd5/jvt-yuv-audit/`.
+  Evidence: `<local-scratch>/jvt-yuv-audit/`.
 - H.264 output-geometry audit at `01d6e14`: across all 283 vectors, width,
   height, frame size and pixel format always match; pts/timebase differences
   do not affect the suite's CRC/YUV-MD5 comparison. `cama1_vtc_c` is the only
   real frame-count bug (bottom-first PAFF split into two frames), but even a
   perfect simulated pairing cannot reproduce the ITU MD5, so a patch cannot
   flip it. `FM1_FT_E` and the SP1/sp2 vectors are ITU-reference divergences,
-  not Wedeo output bugs. Evidence: `/var/cache/zstd5/w37_*`.
+  not Wedeo output bugs. Evidence: `<local-scratch>/w37_*`.
 - PAFF top/bottom field pairing and field-view motion compensation are
   implemented as a bounded step (commit `e61b4af`), with documented trade-offs:
   the top-field first row was double-deblocked (fixed at 056ffec),

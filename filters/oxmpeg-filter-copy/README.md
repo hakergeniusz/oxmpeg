@@ -1,7 +1,7 @@
 # `oxmpeg-filter-copy`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_copy.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_copy.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

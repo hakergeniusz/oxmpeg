@@ -1,4 +1,4 @@
-use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::error::Result;
 
 use crate::io::{FileIo, IoContext};
 
@@ -48,24 +48,24 @@ fn find_protocol(url: &str) -> Option<&'static dyn Protocol> {
         .find(|proto| proto.name() == scheme)
 }
 
+/// Name of the registered protocol for a URL's scheme, if any.
+///
+/// Mirrors FFmpeg's `avio_find_protocol_name()`: `"tcp://host"` has the
+/// protocol `"tcp"`, while a plain path like `"in.wav"` has none.
+pub fn find_protocol_name(url: &str) -> Option<&'static str> {
+    find_protocol(url).map(|proto| proto.name())
+}
+
 /// Open a URL using the registered protocol handlers.
 ///
 /// `-` is the conventional stdin/stdout name and is normalized to `pipe:` like
 /// FFmpeg's command line tools do before opening, so the pipe protocol picks
 /// the descriptor from the access flags (stdin for reading, stdout for
-/// writing). Plain paths keep going through the file protocol. `https://` is
-/// rejected explicitly because no TLS backend is linked into the workspace.
+/// writing). Plain paths keep going through the file protocol. `http://` and
+/// `https://` go through the HTTP protocol; HTTPS verifies the server
+/// certificate and hostname by default.
 pub fn open_url(url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
     let url = if url == "-" { "pipe:" } else { url };
-
-    if url
-        .find("://")
-        .is_some_and(|i| url[..i].eq_ignore_ascii_case("https"))
-    {
-        return Err(Error::Other(
-            "https:// requires TLS support, which is not available in this build".into(),
-        ));
-    }
 
     if let Some(proto) = find_protocol(url) {
         return proto.open(url, flags);
@@ -89,6 +89,14 @@ mod tests {
         assert_eq!(find_protocol("pipe:").map(|p| p.name()), Some("pipe"));
         assert!(find_protocol("in.wav").is_none());
         assert!(find_protocol("-").is_none());
+    }
+
+    #[test]
+    fn protocol_name_is_the_url_scheme() {
+        assert_eq!(find_protocol_name("pipe:0"), Some("pipe"));
+        assert_eq!(find_protocol_name("tcp://127.0.0.1:1234"), Some("tcp"));
+        assert_eq!(find_protocol_name("in.wav"), None);
+        assert_eq!(find_protocol_name("/tmp/in.wav"), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! `tcp_nodelay`.
 //!
 //! Like FFmpeg (`h->is_streamed = 1`), the stream is not seekable and has no
-//! known size. Blocking transfers wake up every [`POLL_INTERVAL`] to observe
+//! known size. Blocking transfers wake up every `POLL_INTERVAL` to observe
 //! [`Interrupt`], so a cancelled read returns [`Error::Interrupted`] promptly.
 //! The interrupt handle is installed after [`Protocol::open`] returns, so
 //! connecting and accepting are bounded by the timeout options instead,
@@ -17,10 +17,11 @@
 
 use std::io::{Read, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use oxmpeg_core::error::{Error, Result};
 
+use crate::clock::Deadline;
 use crate::io::{Interrupt, IoContext};
 use crate::protocol::{Protocol, ProtocolFlags};
 
@@ -128,11 +129,21 @@ fn parse_options(query: &str) -> Result<TcpOptions> {
 
 /// Parse a timeout value in `unit` microseconds: -1 (FFmpeg's default) means
 /// no timeout, smaller values are invalid.
+///
+/// FFmpeg declares both `timeout` and `listen_timeout` as `AV_OPT_TYPE_INT`,
+/// so values above `INT_MAX` are rejected exactly like `av_opt_set_int`.
 fn parse_timeout(value: &str, unit: u32) -> Result<Option<Duration>> {
     let amount: i64 = value.parse().map_err(|_| Error::InvalidArgument)?;
     match amount {
         -1 => Ok(None),
-        amount if amount >= 0 => Ok(Some(Duration::from_micros(amount as u64 * u64::from(unit)))),
+        amount if (0..=i64::from(i32::MAX)).contains(&amount) => {
+            // Capped at INT_MAX above, so the product fits easily; checked
+            // anyway so the conversion can never wrap.
+            let micros = (amount as u64)
+                .checked_mul(u64::from(unit))
+                .ok_or(Error::InvalidArgument)?;
+            Ok(Some(Duration::from_micros(micros)))
+        }
         _ => Err(Error::InvalidArgument),
     }
 }
@@ -185,9 +196,8 @@ impl TcpIo {
     }
 
     /// Deadline for one read/write operation, from `?timeout=`.
-    fn deadline(&self) -> Option<Instant> {
-        self.rw_timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout))
+    fn deadline(&self) -> Deadline {
+        self.rw_timeout.map_or(Deadline::NEVER, Deadline::after)
     }
 }
 
@@ -213,7 +223,7 @@ impl IoContext for TcpIo {
                     return Ok(n);
                 }
                 Err(error) if is_poll_timeout(&error) => {
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    if deadline.expired() {
                         return Err(Error::Io(std::io::ErrorKind::TimedOut));
                     }
                 }
@@ -237,7 +247,7 @@ impl IoContext for TcpIo {
                     return Ok(n);
                 }
                 Err(error) if is_poll_timeout(&error) => {
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    if deadline.expired() {
                         return Err(Error::Io(std::io::ErrorKind::TimedOut));
                     }
                 }
@@ -315,7 +325,7 @@ fn listen(host: &str, port: u16, options: &TcpOptions) -> Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let deadline = options
         .listen_timeout
-        .and_then(|timeout| Instant::now().checked_add(timeout));
+        .map_or(Deadline::NEVER, Deadline::after);
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -323,7 +333,7 @@ fn listen(host: &str, port: u16, options: &TcpOptions) -> Result<TcpStream> {
                 return Ok(stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if deadline.expired() {
                     return Err(Error::Io(std::io::ErrorKind::TimedOut));
                 }
                 std::thread::sleep(ACCEPT_INTERVAL);
@@ -425,6 +435,42 @@ mod tests {
             Error::Other("tcp listen=2 (multi-client) is not supported".into())
         );
         assert!(parse_tcp_url("tcp://127.0.0.1:80?local_port=9").is_err());
+    }
+
+    #[test]
+    fn parses_timeouts_like_ffmpeg_options() {
+        assert_eq!(parse_timeout("-1", 1).unwrap(), None);
+        assert_eq!(parse_timeout("0", 1).unwrap(), Some(Duration::ZERO));
+        assert_eq!(
+            parse_timeout("1500000", 1).unwrap(),
+            Some(Duration::from_millis(1500))
+        );
+        // listen_timeout is in milliseconds, timeout in microseconds.
+        assert_eq!(
+            parse_timeout("50", 1_000).unwrap(),
+            Some(Duration::from_millis(50))
+        );
+
+        // AV_OPT_TYPE_INT caps both options at INT_MAX.
+        let max = i64::from(i32::MAX);
+        assert_eq!(
+            parse_timeout(&max.to_string(), 1).unwrap(),
+            Some(Duration::from_micros(max as u64))
+        );
+        assert_eq!(
+            parse_timeout(&max.to_string(), 1_000).unwrap(),
+            Some(Duration::from_micros(max as u64 * 1_000))
+        );
+
+        // Out of range, negative, or unparsable values are rejected, never
+        // wrapped: i64::MAX * 1000 used to overflow the microsecond product.
+        for bad in ["-2", "2147483648", "9223372036854775807", "abc", ""] {
+            assert_eq!(
+                parse_timeout(bad, 1_000).unwrap_err(),
+                Error::InvalidArgument,
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]

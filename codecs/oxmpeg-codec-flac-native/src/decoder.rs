@@ -642,12 +642,6 @@ fn decode_subframe(
                 return Err(Error::InvalidData);
             }
         }
-        if wasted != 0 && wasted < 32 {
-            // flac_wasted_32_c
-            for sample in decoded.iter_mut().take(blocksize) {
-                *sample = (*sample as u32).wrapping_shl(wasted) as i32;
-            }
-        }
     } else {
         // bps == 33: 32-bit samples with stereo decorrelation.
         match subframe_type {
@@ -673,10 +667,30 @@ fn decode_subframe(
                 return Err(Error::InvalidData);
             }
         }
-        if wasted != 0 && wasted + bps == 33 {
-            // flac_wasted_33_c
+    }
+
+    // FFmpeg applies the wasted-bits shift after the type dispatch, choosing
+    // between the 64-bit and 32-bit variants from the reduced bps:
+    //
+    //     if (wasted) {
+    //         if (wasted+bps == 33)
+    //             s->dsp.wasted33(s->decoded_33bps, decoded, wasted, s->blocksize);
+    //         else if (wasted < 32)
+    //             s->dsp.wasted32(decoded, wasted, s->blocksize);
+    //     }
+    //
+    // A 33-bit subframe with wasted bits decodes through the narrow path
+    // (bps is already reduced), so its samples must still be shifted into
+    // decoded_33bps for the 33-bit decorrelation.
+    if wasted != 0 {
+        if wasted + bps == 33 {
             for i in 0..blocksize {
                 decoded33[i] = (decoded[i] as u32 as u64).wrapping_shl(wasted) as i64;
+            }
+        } else if wasted < 32 {
+            // flac_wasted_32_c
+            for sample in decoded.iter_mut().take(blocksize) {
+                *sample = (*sample as u32).wrapping_shl(wasted) as i32;
             }
         }
     }
@@ -938,6 +952,15 @@ impl FlacDecoder {
         // frame footer: 16-bit data CRC. FFmpeg only verifies it when
         // AV_EF_CRCCHECK is enabled, which is not the default.
         gb.skip_bits(16);
+
+        // FFmpeg's overread check: a frame that consumed more bits than the
+        // packet holds (truncated input) is rejected with AVERROR_INVALIDDATA
+        // and no frame is emitted. Drop it here as well so the decoded output
+        // matches; returning Ok keeps the rest of the stream decodable.
+        if gb.byte_position() > data.len() {
+            warn!("overread: {} bytes", gb.byte_position() - data.len());
+            return Ok(());
+        }
 
         // 33 bps path: decorrelate the wide samples first, then use the plain
         // independent output stage (flac_decode_frame in flacdec.c).
@@ -1395,6 +1418,148 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, vec![40; 4]);
+    }
+
+    #[test]
+    fn wasted_33bps_mid_side_fills_wide_buffer() {
+        // 32-bit stereo mid-side frame: the mid subframe is CONSTANT 0 and
+        // the side subframe is CONSTANT with one wasted bit, so it is decoded
+        // as a 32-bit subframe and then shifted into decoded_33bps by
+        // flac_wasted_33_c before the 33-bit decorrelation.
+        let mut w = BitWriter::new();
+        w.put(0x7FFC, 15); // sync
+        w.put(0, 1);
+        w.put(8, 4); // blocksize 256
+        w.put(9, 4); // 44100 Hz
+        w.put(10, 4); // 2 channels, mid-side
+        w.put(7, 3); // 32 bps
+        w.put(0, 1); // reserved
+        w.put(0, 8); // frame number
+        w.put(0, 8); // header CRC placeholder
+        // Channel 0 (mid): CONSTANT, 32-bit sample 0.
+        w.put(0, 1);
+        w.put(0, 6);
+        w.put(0, 1);
+        w.put(0, 32);
+        // Channel 1 (side): 33 bps, CONSTANT with wasted = 1: the stored
+        // sample is 32 bits and the decoder must shift it into decoded_33bps.
+        w.put(0, 1);
+        w.put(0, 6);
+        w.put(1, 1); // wasted-bits flag
+        w.put(1, 1); // unary stop -> wasted = 1
+        w.put(1, 32); // stored sample
+        w.put(0, 16); // data CRC
+
+        let mut bytes = w.into_bytes();
+        bytes[5] = crc8_atm(&bytes[..5]);
+
+        let params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
+        let mut decoder = FlacDecoder::new(params).unwrap();
+        let mut packet = Packet::from_slice(&bytes);
+        packet.pts = 0;
+        decoder.send_packet(Some(&packet)).unwrap();
+        let frame = decoder.receive_frame().unwrap();
+        let audio = frame.audio().unwrap();
+        assert_eq!(audio.format, SampleFormat::S32);
+        let pcm = audio.planes[0].buffer.data();
+        let left = i32::from_ne_bytes([pcm[0], pcm[1], pcm[2], pcm[3]]);
+        let right = i32::from_ne_bytes([pcm[4], pcm[5], pcm[6], pcm[7]]);
+        // side = 1 << 1 = 2, mid = 0: a = mid - (side >> 1) = -1,
+        // left = a + side = 1, right = a = -1.
+        assert_eq!(left, 1);
+        assert_eq!(right, -1);
+    }
+
+    #[test]
+    fn mid_side_33bps_side_value_exceeds_i32() {
+        // Regression for the 33-bit side channel: the side value itself must
+        // use the extra bit (|side| > i32::MAX), not just the widened
+        // container. 32-bit stereo mid-side frame, blocksize 8, VERBATIM
+        // subframes.
+        const BLOCKSIZE: usize = 8;
+        let mids: [i32; BLOCKSIZE] = [1000, -1000, 0, 1, -1, i32::MAX, i32::MIN, 12345];
+        let sides: [i64; BLOCKSIZE] = [
+            1 << 31,
+            (1 << 31) + 1,
+            -((1 << 31) + 1),
+            -(1 << 32),
+            (1 << 32) - 1,
+            0,
+            -1,
+            1 << 31,
+        ];
+
+        let mut w = BitWriter::new();
+        w.put(0x7FFC, 15); // sync
+        w.put(0, 1);
+        w.put(6, 4); // blocksize code 6: 8-bit blocksize follows
+        w.put(9, 4); // 44100 Hz
+        w.put(10, 4); // 2 channels, mid-side
+        w.put(7, 3); // 32 bps
+        w.put(0, 1); // reserved
+        w.put(0, 8); // frame number
+        w.put((BLOCKSIZE - 1) as u64, 8); // blocksize - 1
+        w.put(0, 8); // header CRC placeholder
+
+        // Channel 0 (mid): VERBATIM, 32 bps.
+        w.put(0, 1);
+        w.put(1, 6);
+        w.put(0, 1);
+        for &mid in &mids {
+            w.put(mid as u32 as u64, 32);
+        }
+        // Channel 1 (side): VERBATIM, 33 bps (32 + 1 for mid-side).
+        w.put(0, 1);
+        w.put(1, 6);
+        w.put(0, 1);
+        for &side in &sides {
+            w.put(side as u64 & ((1u64 << 33) - 1), 33);
+        }
+        w.put(0, 16); // data CRC
+
+        let mut bytes = w.into_bytes();
+        bytes[6] = crc8_atm(&bytes[..6]);
+
+        let params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
+        let mut decoder = FlacDecoder::new(params).unwrap();
+        let mut packet = Packet::from_slice(&bytes);
+        packet.pts = 0;
+        decoder.send_packet(Some(&packet)).unwrap();
+        let frame = decoder.receive_frame().unwrap();
+        let audio = frame.audio().unwrap();
+        assert_eq!(audio.format, SampleFormat::S32);
+        assert_eq!(audio.nb_samples, BLOCKSIZE as u32);
+        let pcm = audio.planes[0].buffer.data();
+        for i in 0..BLOCKSIZE {
+            let mid = mids[i];
+            let side = sides[i];
+            // right = mid - (side >> 1), left = right + side, wrapped to
+            // 32-bit PCM.
+            let right = (mid as i64 - (side >> 1)) as i32;
+            let left = (mid as i64 - (side >> 1) + side) as i32;
+            let got_left =
+                i32::from_ne_bytes([pcm[8 * i], pcm[8 * i + 1], pcm[8 * i + 2], pcm[8 * i + 3]]);
+            let got_right = i32::from_ne_bytes([
+                pcm[8 * i + 4],
+                pcm[8 * i + 5],
+                pcm[8 * i + 6],
+                pcm[8 * i + 7],
+            ]);
+            assert_eq!((got_left, got_right), (left, right), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn truncated_frame_is_dropped() {
+        // FFmpeg rejects a frame that reads past the end of the packet
+        // (overread) without emitting it; the decoder must do the same.
+        let data = constant_frame(-1234, 8);
+        let truncated = &data[..data.len() - 2];
+        let params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
+        let mut decoder = FlacDecoder::new(params).unwrap();
+        let packet = Packet::from_slice(truncated);
+        decoder.send_packet(Some(&packet)).unwrap();
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # `oxmpeg-bsf-aac-adtstoasc`
 
 - Kind: bsf
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/bsf/aac_adtstoasc.c`
+- FFmpeg reference: `FFmpeg/libavcodec/bsf/aac_adtstoasc.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented
 

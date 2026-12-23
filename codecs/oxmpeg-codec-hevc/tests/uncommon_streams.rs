@@ -1,7 +1,6 @@
 //! Regression tests for uncommon-but-legal HEVC streams.
 //!
-//! Reference behavior is FFmpeg's, verified with the pinned debug build
-//! (`/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`):
+//! Reference behavior is FFmpeg's, verified with a pinned debug build:
 //!
 //! - `ff_hevc_decode_nal_pps` bounds tile counts only by the CTB geometry;
 //!   there is no fixed `HEVC_MAX_TILE_COLUMNS`/`ROWS` cap on parsing.

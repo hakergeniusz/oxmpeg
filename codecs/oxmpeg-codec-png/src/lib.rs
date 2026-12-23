@@ -29,11 +29,19 @@
 //! (palette taken from plane 1). Rows use a per-row minimum-sum-of-
 //! absolute-differences filter heuristic over all five filters, and IDAT
 //! is zlib-compressed (flate2/miniz_oxide); compression level 0 stored
-//! blocks are available via the `compression_level` codec option.
+//! blocks are available via the `compression_level` codec option. The
+//! `filter` codec option forces a single filter (`none`, `sub`, `up`,
+//! `average`, `paeth`) or `adaptive`, which tries each fixed filter plus
+//! the heuristic and keeps the smallest compressed result.
 //!
-//! Known gaps (M1): APNG frames beyond the first image are not decoded
-//! (a leading `acTL`/`fcTL` sequence still decodes its default image via
-//! IDAT); iCCP/cICP color metadata other than gAMA is ignored.
+//! Animated PNG is decoded by `ApngDecoder` (see apng.rs): the format
+//! crate slices the file into per-frame packets with IHDR-to-first-fcTL
+//! extradata, and the decoder composites each frame with the APNG dispose
+//! and blend operations.
+//!
+//! Known gaps: iCCP/cICP color metadata other than gAMA is ignored;
+//! interlaced APNG sub-frames are rejected; 16-bit alpha blending is not
+//! implemented (FFmpeg rejects it too).
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -48,11 +56,15 @@ use oxmpeg_codec::registry::{DecoderFactory, EncoderFactory};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame, FrameFlags, FramePlane, PictureType};
+use oxmpeg_core::frame_side_data::{FrameSideData, FrameSideDataType};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::{Buffer, SampleFormat};
 use tracing::debug;
+
+pub mod apng;
+pub use apng::ApngDecoder;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -130,6 +142,46 @@ struct ParsedPng {
     trns: Vec<u8>,
     idat: Vec<u8>,
     gamma: Option<u32>,
+    /// Raw `eXIf` payload: the Exif profile as TIFF bytes, without the
+    /// JPEG APP1 marker or the `Exif\0\0` identifier (PNG spec).
+    exif: Option<Vec<u8>>,
+    /// `tEXt`/`zTXt` keyword/value pairs in chunk order.
+    text: Vec<(String, String)>,
+}
+
+/// FFmpeg's cap on decompressed zTXt payloads (pngdec.c:PNG_ZBUF_MAX_DECOMPRESSED).
+const MAX_TEXT_LEN: u64 = 16 * 1024 * 1024;
+
+/// Latin-1 (ISO 8859-1) bytes to UTF-8, like FFmpeg's iso88591_to_utf8
+/// used for tEXt/zTXt keywords and text.
+fn latin1_to_utf8(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// Parse a tEXt/zTXt chunk into (keyword, text). Malformed chunks are
+/// ignored, mirroring FFmpeg's "Broken tEXt/zTXt chunk" warnings.
+fn decode_text_chunk(chunk: &[u8], compressed: bool) -> Option<(String, String)> {
+    let nul = chunk.iter().position(|&b| b == 0)?;
+    let keyword = latin1_to_utf8(&chunk[..nul]);
+    if keyword.is_empty() {
+        return None;
+    }
+    let rest = &chunk[nul + 1..];
+    let text = if compressed {
+        let (&method, data) = rest.split_first()?;
+        if method != 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        ZlibDecoder::new(data)
+            .take(MAX_TEXT_LEN)
+            .read_to_end(&mut out)
+            .ok()?;
+        out
+    } else {
+        rest.to_vec()
+    };
+    Some((keyword, latin1_to_utf8(&text)))
 }
 
 fn channels_of(color_type: u8) -> Result<u32> {
@@ -151,6 +203,8 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
     let mut trns: Vec<u8> = Vec::new();
     let mut idat: Vec<u8> = Vec::new();
     let mut gamma: Option<u32> = None;
+    let mut exif: Option<Vec<u8>> = None;
+    let mut text: Vec<(String, String)> = Vec::new();
     let mut seen_idat = false;
     let mut pos = 8usize;
     // FFmpeg's png decoder stops at IEND and ignores any trailing bytes.
@@ -179,7 +233,7 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
         // ancillary chunks are skipped without a CRC check, like FFmpeg.
         let known = matches!(
             kind,
-            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"gAMA"
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"gAMA" | b"eXIf"
         );
         if known && crc32(&data[pos + 4..data_end]) != stored_crc {
             return Err(invalid("chunk CRC mismatch"));
@@ -237,6 +291,23 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
             b"gAMA" => {
                 if len == 4 {
                     gamma = Some(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            b"eXIf" => {
+                if ihdr.is_none() {
+                    return Err(invalid("eXIf before IHDR"));
+                }
+                // The last eXIf wins, like FFmpeg's decode_exif_chunk.
+                exif = Some(chunk.to_vec());
+            }
+            b"tEXt" => {
+                if let Some((key, value)) = decode_text_chunk(chunk, false) {
+                    text.push((key, value));
+                }
+            }
+            b"zTXt" => {
+                if let Some((key, value)) = decode_text_chunk(chunk, true) {
+                    text.push((key, value));
                 }
             }
             b"IDAT" => {
@@ -299,6 +370,8 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
         trns,
         idat,
         gamma,
+        exif,
+        text,
     })
 }
 
@@ -643,6 +716,17 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
             .metadata
             .set("gamma", format!("{}.{:05}", g / 100_000, g % 100_000));
     }
+    if let Some(exif) = parsed.exif {
+        // Raw TIFF/EXIF payload, preserved byte-for-byte so a PNG -> PNG
+        // re-encode can re-emit the identical eXIf chunk.
+        frame.add_side_data(FrameSideData {
+            data_type: FrameSideDataType::Exif,
+            data: exif,
+        });
+    }
+    for (key, value) in parsed.text {
+        frame.metadata.set(key, value);
+    }
     debug!(
         width = ihdr.width,
         height = ihdr.height,
@@ -783,9 +867,11 @@ fn write_pixel(
 // Encoding
 // ---------------------------------------------------------------------------
 
-/// Filter heuristic for [`encode_png`]: `0` picks per row by minimum sum
-/// of absolute (signed) filtered bytes; `1`..=`4` force Sub/Up/Average/
-/// Paeth for every row.
+/// Row-filter policy for [`encode_png`]. `Heuristic` picks per row by
+/// minimum sum of absolute (signed) filtered bytes (the libpng rule);
+/// `None`/`Sub`/`Up`/`Average`/`Paeth` force one filter for every row;
+/// `Adaptive` encodes with each of those six policies and keeps the
+/// smallest deflate result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterChoice {
     Heuristic,
@@ -794,6 +880,7 @@ pub enum FilterChoice {
     Up,
     Average,
     Paeth,
+    Adaptive,
 }
 
 struct EncodeSpec {
@@ -933,6 +1020,54 @@ fn filter_row(filter: u8, row: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
     out
 }
 
+/// Filter every row with `choice` and return the PNG filtered stream
+/// (one filter-type byte followed by the filtered row, per row).
+/// `Adaptive` behaves like `Heuristic` here; [`encode_png`] handles it by
+/// trying each fixed policy and keeping the smallest compressed result.
+fn filter_rows(rows: &[Vec<u8>], bpp: usize, choice: FilterChoice) -> Vec<u8> {
+    let row_bytes = rows.first().map_or(0, Vec::len);
+    let zero_row = vec![0u8; row_bytes];
+    let mut filtered: Vec<u8> = Vec::with_capacity((row_bytes + 1) * rows.len());
+    for (y, row) in rows.iter().enumerate() {
+        let prev: &[u8] = if y == 0 { &zero_row } else { &rows[y - 1] };
+        let chosen: u8 = match choice {
+            FilterChoice::None => 0,
+            FilterChoice::Sub => 1,
+            FilterChoice::Up => 2,
+            FilterChoice::Average => 3,
+            FilterChoice::Paeth => 4,
+            FilterChoice::Heuristic | FilterChoice::Adaptive => {
+                let mut best: Option<(u64, u8)> = None;
+                for f in 0..=4u8 {
+                    let cand = filter_row(f, row, prev, bpp);
+                    let score: u64 = cand
+                        .iter()
+                        .map(|&b| u64::from((b as i8).unsigned_abs()))
+                        .sum();
+                    if best.is_none_or(|(bs, _)| score < bs) {
+                        best = Some((score, f));
+                    }
+                }
+                best.map_or(0, |(_, f)| f)
+            }
+        };
+        filtered.push(chosen);
+        filtered.extend_from_slice(&filter_row(chosen, row, prev, bpp));
+    }
+    filtered
+}
+
+fn deflate(data: &[u8], level: u32) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
+    encoder
+        .write_all(data)
+        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))
+}
+
 /// Encode a video frame as a complete PNG file. `compression_level` is a
 /// zlib level 0 (stored blocks) through 9; values above 9 clamp to 9.
 pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -> Result<Vec<u8>> {
@@ -989,44 +1124,32 @@ pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -
     } else {
         spec.src_bpp
     };
-    let mut filtered: Vec<u8> = Vec::with_capacity((row_bytes + 1) * h as usize);
-    let zero_row = vec![0u8; row_bytes];
-    for (y, row) in rows.iter().enumerate() {
-        let prev: &[u8] = if y == 0 { &zero_row } else { &rows[y - 1] };
-        let chosen: u8 = match filter {
-            FilterChoice::None => 0,
-            FilterChoice::Sub => 1,
-            FilterChoice::Up => 2,
-            FilterChoice::Average => 3,
-            FilterChoice::Paeth => 4,
-            FilterChoice::Heuristic => {
-                let mut best: Option<(u64, u8)> = None;
-                for f in 0..=4u8 {
-                    let cand = filter_row(f, row, prev, filter_bpp);
-                    let score: u64 = cand
-                        .iter()
-                        .map(|&b| u64::from((b as i8).unsigned_abs()))
-                        .sum();
-                    if best.is_none_or(|(bs, _)| score < bs) {
-                        best = Some((score, f));
-                    }
-                }
-                best.map_or(0, |(_, f)| f)
-            }
-        };
-        filtered.push(chosen);
-        filtered.extend_from_slice(&filter_row(chosen, row, prev, filter_bpp));
-    }
-
     let level = compression_level.min(9);
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
-    use std::io::Write;
-    encoder
-        .write_all(&filtered)
-        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
-    let idat = encoder
-        .finish()
-        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
+    // Adaptive pays one deflate pass per candidate policy but keeps the
+    // smallest result: per-row MSAD is a local proxy and measurably loses
+    // to a fixed filter on smooth gradients, where deflate matches whole
+    // rows against each other.
+    let idat = if filter == FilterChoice::Adaptive {
+        let mut best: Option<Vec<u8>> = None;
+        for candidate in [
+            FilterChoice::Heuristic,
+            FilterChoice::None,
+            FilterChoice::Sub,
+            FilterChoice::Up,
+            FilterChoice::Average,
+            FilterChoice::Paeth,
+        ] {
+            let filtered = filter_rows(&rows, filter_bpp, candidate);
+            let idat = deflate(&filtered, level)?;
+            if best.as_ref().is_none_or(|b| idat.len() < b.len()) {
+                best = Some(idat);
+            }
+        }
+        best.ok_or(Error::InvalidArgument)?
+    } else {
+        let filtered = filter_rows(&rows, filter_bpp, filter);
+        deflate(&filtered, level)?
+    };
 
     let mut out: Vec<u8> = Vec::with_capacity(idat.len() + 8 + 25 + 12);
     out.extend_from_slice(&PNG_SIGNATURE);
@@ -1039,6 +1162,13 @@ pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -
     ihdr.push(0); // filter method
     ihdr.push(0); // interlace
     write_chunk(&mut out, b"IHDR", &ihdr);
+
+    // eXIf carries the Exif profile as TIFF bytes and must follow IHDR
+    // (before IDAT is recommended, and before PLTE here, like FFmpeg's
+    // png encoder which writes it before the color chunks).
+    if let Some(exif) = frame.get_side_data(FrameSideDataType::Exif) {
+        write_chunk(&mut out, b"eXIf", &exif.data);
+    }
 
     if format == PixelFormat::Pal8 {
         let pal_plane = video.planes.get(1).ok_or_else(|| {
@@ -1193,6 +1323,7 @@ impl PngEncoder {
             "up" => FilterChoice::Up,
             "average" | "avg" => FilterChoice::Average,
             "paeth" => FilterChoice::Paeth,
+            "adaptive" => FilterChoice::Adaptive,
             _ => FilterChoice::Heuristic,
         };
         Ok(Self {

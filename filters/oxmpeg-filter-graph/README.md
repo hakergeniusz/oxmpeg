@@ -1,7 +1,7 @@
 # `oxmpeg-filter-graph`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/avfilter.c`
+- FFmpeg reference: `FFmpeg/libavfilter/avfilter.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (graph, format negotiation with auto-inserted `scale`/`aresample` converters)
 

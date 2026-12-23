@@ -46,14 +46,18 @@ Commit `9f0d242` then fixed the chroma TU width passed to neighbour
 availability, lifting parity to 8/227 (five IPCM vectors newly matching, the
 original three retained).
 
-`oxmpeg-framecrc` links only the native decoder (priority 100), not the
-`oxideav` adapter, so HEVC parity numbers describe the native port.
+`oxmpeg-framecrc` links both HEVC decoders: the native port registers as
+`hevc` at priority 100 and the `oxideav` adapter as `hevc_oxideav` at
+priority 110, so the adapter wins by default. The 222/227 numbers in this
+file are native (`OXMPEG_DECODER=hevc`): the recorded sweep logs pass
+`MVHEVCS_E/F` at 48 frames, which only the native decoder reproduces (the
+adapter emits 96). At `3492364c` a default sweep measures 190/227.
 
 ## Thread dependence of the two damaged streams, measured (2026-12-17)
 
 Vectors `hevc/tile_row_order_damaged.hevc` (6 frames, 256x192) and
 `hevc/two_first_slice.mp4` (1920x1080, truncated, 34 reference frames).
-Reference: `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`, `ffmpeg version
+Reference: `<ffmpeg-src>/ffmpeg_g`, `ffmpeg version
 N-129241-g05c674c913`, md5 `8516db0d2b432b06355e973504db64d9`. Command, the
 same one the sweep uses:
 
@@ -119,6 +123,45 @@ single-threaded reference wherever that reference is deterministic (tile:
 6/6 frames; `two_first_slice.mp4`: 30/30 frames in the FATE window). A
 `-threads 1` reference run would restore a deterministic oracle for the
 sweep.
+
+## The three reference-undecodable vectors, characterized (2026-12-18)
+
+The three REFFAIL entries of the 222/227 sweep are vectors the reference
+FFmpeg (N-129241-g05c674c913, `<ffmpeg-src>/ffmpeg_g`)
+rejects before emitting any frame. The system FFmpeg (n9.1) rejects all three
+identically. Measured with a fresh build of this tree at `3492364c` and
+`OXMPEG_DECODER=hevc`; the native sweep reproduces 222/227 exactly.
+
+| vector | reference failure | Oxmpeg native | verdict |
+|---|---|---|---|
+| `hevc/hdr10plus-padded-1f.mp4` | prefix SEI: the HDR10+ `user_data_registered_itu_t_t35` payload is padded to 1024 bytes and `av_dynamic_hdr_plus_from_t35()` rejects any size above `AV_HDR_PLUS_MAX_PAYLOAD_SIZE` (907) | 1 frame, framecrc `0x4a0bddb6` | reference limitation; Oxmpeg output verified (see below) |
+| `hevc-conformance/EXT_A_ericsson_3.bit` | SPS parse: "Overread SPS by 8 bits" (`ps.c:1713`); the SPS sets `range_extension=1` and `multilayer_extension=1` and the multilayer extension syntax is longer than the 1 bit FFmpeg skips | SPS parse fails -> 0 frames, stream dimensions 0x0 | parameter-set extension ceiling in both implementations, not a regression |
+| `hevc-conformance/TSUNEQBD_A_MAIN10_Technicolor_2.bit` | SPS parse: "Luma bit depth (10) is different from chroma bit depth (9), this is unsupported." (`ps.c:1381`) | same SPS check (`sps.rs`, `bit_depth_chroma != bit_depth`) -> 0 frames | unsupported-feature ceiling; no reference output exists to compare against |
+
+Details:
+
+- `hdr10plus-padded-1f.mp4`: the prefix SEI is payload type 4, declared size
+  1024, of which only 41 bytes are non-zero; the rest is zero padding with
+  emulation-prevention bytes. `AV_HDR_PLUS_MAX_PAYLOAD_SIZE` is 907
+  (`libavutil/hdr_dynamic_metadata.h:360`) and `hdr_dynamic_metadata.c:69-70`
+  returns `AVERROR(EINVAL)` for a larger payload, which surfaces as "Error
+  parsing NAL unit #0" and aborts the decode before the IDR slice is touched.
+  With only the SEI NAL removed (picture NALs untouched) the reference decodes
+  the single 1920x1080 frame to framecrc `0x4a0bddb6`, identical to Oxmpeg on
+  the unmodified file.
+- `EXT_A_ericsson_3.bit`: gdb at the `sps->extension_present` read
+  (`ps.c:1544`) gives `gb->index=230`, `gb->size_in_bits=232`,
+  `vui_present=1`, `range_extension=1`, `multilayer_extension=1`,
+  `sps_3d_extension=0`, `scc_extension=0`, `chroma_format_idc=1`,
+  `bit_depth=8`, 416x240. At `ps.c:1713` `get_bits_left(gb)` is -8, so FFmpeg
+  returns `AVERROR_INVALIDDATA` and never stores SPS 0. Oxmpeg's SPS parser
+  follows the same syntax order and also rejects the RBSP (the demuxer probe
+  reports 0x0 dimensions).
+- `TSUNEQBD_A_MAIN10_Technicolor_2.bit`: luma 10 bit, chroma 9 bit. Both
+  FFmpeg and the native Oxmpeg decoder reject the SPS by design. The
+  `hevc_oxideav` adapter emits 8 frames, but no decoder on this machine
+  produces an oracle for unequal luma/chroma bit depth, so that output is
+  unverified and this vector stays a ceiling.
 
 ## Next measured targets
 
@@ -556,7 +599,7 @@ Wave 36/37 added two more HEVC matches:
   fail (RASL skipping, extradata NAL order, RPL modification).
 
 Both fixes were verified on main together: all gates green, 83/227 with the
-same three pre-existing ERROR entries, and `scripts/check_tmp.sh` passing.
+same three pre-existing ERROR entries.
 
 ## CCLM gate divergence, measured on QMATRIX (2026-12-05, landed 2026-12-06)
 
@@ -566,7 +609,7 @@ reference the tree measures **83/227** (the documented baseline). The
 system n9.1 ffmpeg gives 81/227 because its RExt 12-bit 4:4:4 decoding differs
 (`12bit-444-qp74/75` CRCs `0x676fd247`/`0x7305dde0` vs the w62-era
 `0xe49d741e`/`0xd93c96fd`). Always pin
-`REF_FFMPEG=/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g` for parity sweeps.
+`REF_FFMPEG=<ffmpeg-src>/ffmpeg_g` for parity sweeps.
 
 An initial CCLM attempt did measure no parity change, but it was measured
 before the accompanying fixes landed (see the next section); the combined
@@ -603,9 +646,9 @@ reuses that latched value across the whole transform tree; Oxmpeg's
 `cross_pf` reads `self.intra.chroma_modes[sel]` where `sel = blk_idx & 3` for
 every format. Measure the per-TU latched value on both sides before any fix.
 
-Evidence: `/var/cache/zstd5/qmatrix-ff-gates.txt`,
-`/var/cache/zstd5/qmatrix-ox-gates.txt`, `/var/cache/zstd5/hevc-sweep-clean.log`.
-Reference assets: `/var/cache/zstd5/wedeo-ref/fate-suite/{hevc,hevc-conformance}`.
+Evidence: `<local-scratch>/qmatrix-ff-gates.txt`,
+`<local-scratch>/qmatrix-ox-gates.txt`, `<local-scratch>/hevc-sweep-clean.log`.
+Reference assets: `$FATE_SUITE/{hevc,hevc-conformance}`.
 
 ## QMATRIX transform-split divergence (2026-12-05, no patch)
 
@@ -615,8 +658,8 @@ CABAC states diverge, upstream of CCLM entirely:
 - At `x=24 y=0 lts=3 depth=0 blk=0`, FFmpeg decodes
   `split_transform_flag=0` (8x8 TU, no split) while Oxmpeg decodes `1`
   (four 4x4 TUs at `depth=1`). Evidence:
-  `/var/cache/zstd5/qmatrix-ff-split.txt`,
-  `/var/cache/zstd5/qmatrix-ox-split.txt`.
+  `<local-scratch>/qmatrix-ff-split.txt`,
+  `<local-scratch>/qmatrix-ox-split.txt`.
 - Both decoders report `part=Part2Nx2N` / `intra_split_flag=0` there, so the
   split flag itself is the first structural divergence.
 - FFmpeg's chroma-mode latch at transform-tree entry
@@ -643,8 +686,8 @@ the first entropy divergence:
   `decode_part_mode` at bin 835. So bins 40-834 are the **residual coefficient
   stream** of that CU, and bin 85 lies inside it.
 
-Evidence: `/var/cache/zstd5/qmatrix-ff-bins.txt`,
-`/var/cache/zstd5/qmatrix-ox-bins.txt`, `/var/cache/zstd5/qmatrix-ox-syntax.txt`.
+Evidence: `<local-scratch>/qmatrix-ff-bins.txt`,
+`<local-scratch>/qmatrix-ox-bins.txt`, `<local-scratch>/qmatrix-ox-syntax.txt`.
 This is upstream of both the transform-split divergence and CCLM: the two
 decoders disagree inside residual coefficient decoding of the first CU. Next
 step is to identify the exact coefficient-decode bin at index 85 on both sides
@@ -680,7 +723,7 @@ Two changes landed together against `5af2515`:
    `decode_coeff_sign_flag`) instead of per-bin bypass reads — the bulk path
    leaves a different `low` behind and is not optional (see cabac.c).
 
-Sweep with the pinned reference (`/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`,
+Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
 227 vectors incl. the `.mov/.mp4/.bin/.h265` container files):
 
 - HEAD `5af2515`: **83/227** bit-exact.
@@ -1007,7 +1050,7 @@ Full sweep on main: 188/227 -> 192/227 (84.6%), no vector lost.
 one of the 5 vectors that "error out in the reference FFmpeg itself". The
 reference is only blocked by the invocation:
 
-    /var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g -bitexact -v error -noautorotate \
+    <ffmpeg-src>/ffmpeg_g -bitexact -v error -noautorotate \
         -i fate-suite/hevc/dv84.mov -an -f framecrc -
 
 decodes 100/100 frames (rc 0). Without `-an` the minimal reference build fails

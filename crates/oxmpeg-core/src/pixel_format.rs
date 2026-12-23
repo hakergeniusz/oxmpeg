@@ -118,6 +118,23 @@ pub enum PixelFormat {
     Rgba64be = 193,
     /// packed RGBA, 16-bit little-endian per component (`RGBA64LE`).
     Rgba64le = 194,
+    // BMP-related packed formats. The discriminants are the exact
+    // AVPixelFormat values from FFmpeg's libavutil/pixfmt.h (little-endian
+    // variants, as produced by the BMP decoder on a little-endian host).
+    /// packed RGB 5:6:5, 16bpp, little-endian (`AV_PIX_FMT_RGB565LE`).
+    Rgb565 = 37,
+    /// packed RGB 5:5:5, 16bpp, little-endian (`AV_PIX_FMT_RGB555LE`).
+    Rgb555 = 39,
+    /// packed RGB 4:4:4, 16bpp, little-endian (`AV_PIX_FMT_RGB444LE`).
+    Rgb444 = 52,
+    /// packed RGB 8:8:8, 32bpp, XRGBXRGB... X=unused (`AV_PIX_FMT_0RGB`).
+    Xrgb = 118,
+    /// packed RGB 8:8:8, 32bpp, RGBXRGBX... X=unused (`AV_PIX_FMT_RGB0`).
+    Rgbx = 119,
+    /// packed BGR 8:8:8, 32bpp, XBGRXBGR... X=unused (`AV_PIX_FMT_0BGR`).
+    Xbgr = 120,
+    /// packed BGR 8:8:8, 32bpp, BGRXBGRX... X=unused (`AV_PIX_FMT_BGR0`).
+    Bgrx = 121,
 }
 
 impl PixelFormat {
@@ -181,6 +198,13 @@ impl PixelFormat {
             PixelFormat::Ya16le => "ya16le",
             PixelFormat::Rgba64be => "rgba64be",
             PixelFormat::Rgba64le => "rgba64le",
+            PixelFormat::Rgb565 => "rgb565le",
+            PixelFormat::Rgb555 => "rgb555le",
+            PixelFormat::Rgb444 => "rgb444le",
+            PixelFormat::Xrgb => "0rgb",
+            PixelFormat::Rgbx => "rgb0",
+            PixelFormat::Xbgr => "0bgr",
+            PixelFormat::Bgrx => "bgr0",
         }
     }
 
@@ -245,6 +269,13 @@ impl PixelFormat {
             "ya16le" => PixelFormat::Ya16le,
             "rgba64be" => PixelFormat::Rgba64be,
             "rgba64le" => PixelFormat::Rgba64le,
+            "rgb565le" | "rgb565" => PixelFormat::Rgb565,
+            "rgb555le" | "rgb555" => PixelFormat::Rgb555,
+            "rgb444le" | "rgb444" => PixelFormat::Rgb444,
+            "0rgb" => PixelFormat::Xrgb,
+            "rgb0" => PixelFormat::Rgbx,
+            "0bgr" => PixelFormat::Xbgr,
+            "bgr0" => PixelFormat::Bgrx,
             _ => return None,
         };
         Some(format)

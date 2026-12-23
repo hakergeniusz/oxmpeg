@@ -1,8 +1,9 @@
 // JPEG XL support for Oxmpeg - milestone plan (M0 scoping, M1 implemented)
 //
-// Status: M0 (this document) + M1 parser slice implemented in
-// codecs/oxmpeg-codec-jpegxl. No pixel decoding exists yet.
-// Reference tree used for all FFmpeg citations: /var/cache/zstd5/ffmpeg-src-w61
+// Status: M0 + M1 parser + M2a entropy foundation + M2b modular still
+// decoding implemented in codecs/oxmpeg-codec-jpegxl. VarDCT pixel
+// decoding does not exist yet (clean Unsupported).
+// Reference tree used for all FFmpeg citations: <ffmpeg-src>
 // (the ./FFmpeg submodule directory in the main worktree is empty in this
 // environment). Oracle tools: cjxl/djxl v0.13.0 and system ffmpeg with
 // libjxl encoders/decoders (libjxl, libjxl_anim).
@@ -140,7 +141,7 @@
 //   ffmpeg -i FILE.jxl -f framemd5 -         (frame hash reference)
 //   ffmpeg -i SRC -i REF -filter_complex psnr -f null -   (PSNR baseline)
 //
-// M0 corpus is generated under /var/cache/zstd5/jxl-m0/{src,samples,ref}
+// M0 corpus is generated under <local-scratch>/jxl-m0/{src,samples,ref}
 // (machine-local, not committed as binaries): PPM/PGM/PAM sources
 // (rgb64x48 gradient, gray32x24, rgba64x48 PAM, rgb16x16 two-colour) encoded
 // with cjxl v0.13.0 as: modular lossless (bare + container), VarDCT lossy
@@ -172,22 +173,37 @@
 //   Gate: header fields match ffprobe/djxl for the M0 corpus; truncated and
 //   mutated inputs never panic; cargo test/fmt/clippy green.
 //
-// M2a - entropy foundation (ANS + prefix + hybrid Uint + LZ77 window)
-//   Scope: port entropy_decoder_init/read paths from jpegxl_parser.c as a
-//   standalone, unit-tested decoder (distribution building: simple, flat,
-//   prefix-code with canonical codes, ANS frequency->symbol tables).
-//   This is the exact point where entropy decode begins: M1 stops at the
-//   permuted-TOC bit and at the ICC brsize; the first ANS symbol read is
-//   step one of M2a. Also enables ICC-profile skipping (frame-after-ICC).
+// M2a - entropy foundation (ANS + prefix + hybrid Uint + LZ77 window) (DONE)
+//   Landed in entropy.rs + vlc.rs: distribution bundles (simple, flat and
+//   complex histograms, cluster maps incl. nested bundles and MTF, canonical
+//   prefix codes, ANS alias tables), rANS symbol decoding with the LZ77
+//   window, and both FFmpeg consumers wired in frame.rs/lib.rs: the
+//   permuted TOC and the entropy-coded ICC profile. Every M0/M2a sample now
+//   parses to the last frame and consumes its codestream exactly.
 //   Effort: 1-2 weeks with heavy unit tests. Risk: medium-high (table
 //   building bugs are silent; needs symbol-level differential tests against
 //   FFmpeg's parser on permuted-TOC and ICC files).
 //
-// M2b - modular lossless stills (small images, no palette/transforms first)
-//   Scope: modular frame payload: MA-tree context modelling with the
-//   modular predictors (gradient/clamped-gradient), palette, RCT and
-//   channel transforms, squeeze for large images, group decoding, output
-//   conversion for 8-bit int, Gray/RGB/RGBA. Bit-exact framemd5 gate vs djxl.
+// M2b - modular lossless stills (DONE for the supported subset below)
+//   Landed in modular.rs on the M2a entropy layer: DC-global stream
+//   (global MA tree + histograms, DC-quant prologue), DC and AC modular
+//   groups (incl. permuted TOC section order and multi-pass brackets),
+//   MA-tree context modelling with all spec predictors incl. the
+//   weighted predictor, RCT (incl. YCoCg form), palette (explicit,
+//   implicit cube and delta entries, delta predictors incl. weighted),
+//   and squeeze (explicit and default parameters). Output: interleaved
+//   integer samples for single regular frames, upsampling 1, non-XYB
+//   non-YCbCr colour, integer bit depth up to 16, Gray/RGB(+alpha).
+//   Gate: bit-exact vs djxl on every modular corpus sample (small,
+//   RGBA, container/jxlp/largesize variants, ICC-carrying, and the
+//   512x512 multi-group files in both TOC orders), verified as
+//   framemd5 equality (MD5 of the interleaved payload).
+//   Remainder (clean Unsupported, entry point for later work): VarDCT
+//   frames (M3), XYB-encoded modular frames and XYB-to-RGB conversion,
+//   YCbCr colour transform with chroma subsampling, frame upsampling
+//   and extra-channel upsampling, float samples, associated alpha,
+//   patches/splines/noise/LF-frame flags, cropped/partial frames and
+//   multi-frame/animation input, decoder registry wiring.
 //   Effort: 2-4 weeks for small/single-group, more for full modular
 //   (MA predictors, palette, ICC/XYB cases). Risk: high.
 //

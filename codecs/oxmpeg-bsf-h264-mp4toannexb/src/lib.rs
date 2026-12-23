@@ -162,7 +162,7 @@ impl Default for H264Mp4ToAnnexb {
 impl H264Mp4ToAnnexb {
     /// Create a filter with no extradata. Without extradata the filter is a
     /// transparent pass-through until an `AV_PKT_DATA_NEW_EXTRADATA` packet
-    /// side data (or [`Self::parse_extradata`]) supplies AVCC parameters.
+    /// side data (or [`Self::init_extradata`]) supplies AVCC parameters.
     pub fn new() -> Self {
         Self {
             sps: Vec::new(),

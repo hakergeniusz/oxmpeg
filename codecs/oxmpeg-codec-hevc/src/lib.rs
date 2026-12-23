@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Native HEVC / H.265 decoder.
 //!
 //! FFmpeg reference: `libavcodec/hevc/hevcdec.c` (plus `filter.c`, `cabac.c`,
@@ -15,5 +15,6 @@ pub mod intra;
 pub mod picture;
 pub mod residual;
 pub mod tables;
+mod threading;
 
 pub use decoder::HevcDecoder;

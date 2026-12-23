@@ -830,6 +830,105 @@ fn rejects_mxf_without_essence() {
     assert!(InputContext::open(&path).is_err());
 }
 
+fn find_program(name: &str) -> Option<String> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            let p = dir.join(name);
+            p.is_file().then(|| p.to_string_lossy().into_owned())
+        })
+    })
+}
+
+/// Generates a multi-track MXF (video + two PCM audio tracks) with ffmpeg and
+/// compares the packet list of every stream against ffprobe -show_packets:
+/// one stream per essence track, SID-based essence distribution and a separate
+/// edit-unit counter per track.
+#[test]
+fn ffmpeg_generated_multitrack_packets_match_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        eprintln!("SKIP: ffmpeg/ffprobe not available");
+        return;
+    };
+    let path = tmp_path("oxmpeg_mxf_multitrack.mxf");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "mxf",
+            path.as_str(),
+        ])
+        .status()
+        .unwrap();
+    if !status.success() {
+        eprintln!("SKIP: ffmpeg could not write a multi-track MXF");
+        return;
+    }
+    let out = std::process::Command::new(&ffprobe)
+        .args([
+            "-hide_banner",
+            "-show_packets",
+            "-show_entries",
+            "packet=stream_index,pts,size",
+            "-of",
+            "csv",
+            path.as_str(),
+        ])
+        .output()
+        .unwrap();
+    // CSV packet rows are `packet,<stream_index>,<pts>,<size>`; the field
+    // order is ffprobe's fixed packet order, not the requested one.
+    let expected: Vec<(usize, i64, usize)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split(',');
+            if f.next()? != "packet" {
+                return None;
+            }
+            let stream = f.next()?.parse().ok()?;
+            let pts = f.next()?.parse().ok()?;
+            let size = f.next()?.parse().ok()?;
+            Some((stream, pts, size))
+        })
+        .collect();
+    assert!(!expected.is_empty(), "ffprobe returned no packets");
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 3, "one stream per essence track");
+    let pkts = read_all_packets(&mut input);
+    let ours: Vec<(usize, i64, usize)> = pkts
+        .iter()
+        .map(|p| (p.stream_index, p.pts, p.data.size()))
+        .collect();
+    assert_eq!(ours, expected);
+}
+
 #[test]
 fn timecode_and_timestamp_formatting() {
     assert_eq!(
@@ -853,4 +952,115 @@ fn timecode_and_timestamp_formatting() {
         Some("2024-01-02T03:04:05.120000Z")
     );
     assert_eq!(mxf_timestamp_to_iso(0), None);
+}
+
+#[test]
+fn fate_sony_xavc_packets_and_seek_match_ffprobe() {
+    // The single MXF sample in the local FATE suite. Reference packet list:
+    //   ffprobe -show_packets \
+    //       -show_entries packet=stream_index,pts,dts,duration,size,pos \
+    //       -of csv h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF
+    // Timestamps are in each stream's time base.
+    let Some(path) = std::env::var_os("FATE_SUITE").map(|d| {
+        std::path::PathBuf::from(d).join("h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF")
+    }) else {
+        eprintln!("SKIP: no FATE_SUITE");
+        return;
+    };
+    if !path.exists() {
+        eprintln!("SKIP: sample missing");
+        return;
+    }
+    let expected: &[(usize, i64, i64, i64, usize, i64)] = &[
+        (0, 2, -1, 1, 553248, 1049088),
+        (1, 0, 0, 1920, 5760, 1602560),
+        (2, 0, 0, 1920, 5760, 1608704),
+        (3, 0, 0, 1920, 5760, 1614848),
+        (4, 0, 0, 1920, 5760, 1620992),
+        (5, 0, 0, 1, 150, 1627136),
+        (0, 0, 0, 1, 119985, 1628672),
+        (1, 1920, 1920, 1920, 5760, 1748992),
+        (2, 1920, 1920, 1920, 5760, 1755136),
+        (3, 1920, 1920, 1920, 5760, 1761280),
+        (4, 1920, 1920, 1920, 5760, 1767424),
+        (5, 1, 1, 1, 150, 1773568),
+        (0, 1, 1, 1, 98815, 1775104),
+        (1, 3840, 3840, 1920, 5760, 1874432),
+        (2, 3840, 3840, 1920, 5760, 1880576),
+        (3, 3840, 3840, 1920, 5760, 1886720),
+        (4, 3840, 3840, 1920, 5760, 1892864),
+        (5, 2, 2, 1, 150, 1899008),
+        (0, 5, 2, 1, 257022, 1900544),
+        (1, 5760, 5760, 1920, 5760, 2158080),
+        (2, 5760, 5760, 1920, 5760, 2164224),
+        (3, 5760, 5760, 1920, 5760, 2170368),
+        (4, 5760, 5760, 1920, 5760, 2176512),
+        (5, 3, 3, 1, 150, 2182656),
+        (0, 3, 3, 1, 123833, 2184192),
+        (1, 7680, 7680, 1920, 5760, 2308096),
+        (2, 7680, 7680, 1920, 5760, 2314240),
+        (3, 7680, 7680, 1920, 5760, 2320384),
+        (4, 7680, 7680, 1920, 5760, 2326528),
+        (5, 4, 4, 1, 150, 2332672),
+        (0, 4, 4, 1, 117099, 2334208),
+        (1, 9600, 9600, 1920, 5760, 2451456),
+        (2, 9600, 9600, 1920, 5760, 2457600),
+        (3, 9600, 9600, 1920, 5760, 2463744),
+        (4, 9600, 9600, 1920, 5760, 2469888),
+        (5, 5, 5, 1, 150, 2476032),
+        (0, 8, 5, 1, 82412, 2477568),
+    ];
+
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(input.nb_streams(), 6);
+    let pkts = read_all_packets(&mut input);
+    assert_eq!(pkts.len(), expected.len());
+    for (i, (pkt, exp)) in pkts.iter().zip(expected).enumerate() {
+        assert_eq!(
+            (
+                pkt.stream_index,
+                pkt.pts,
+                pkt.dts,
+                pkt.duration,
+                pkt.data.size(),
+                pkt.pos
+            ),
+            *exp,
+            "packet {i}"
+        );
+    }
+
+    // A target past the 7 frames present in this truncated sample seeks past
+    // EOF: ffprobe -read_intervals 2%+0.4 prints no packets.
+    input.seek(0, 50, SeekFlags::BACKWARD).unwrap();
+    assert!(matches!(input.read_packet(), Err(Error::Eof)));
+
+    // Seeking back into the file restores the counters and read position.
+    // ffprobe -read_intervals 0.2%+0.2 seeks to edit unit 5 with
+    // AVSEEK_FLAG_BACKWARD; the index maps that back to the first keyframe
+    // (edit unit 0), so FFmpeg re-reads from the essence start. Its CSV output
+    // is `expected` without the final packet, which ffprobe drops as corrupt
+    // at the EOF of this truncated sample.
+    input.seek(0, 5, SeekFlags::BACKWARD).unwrap();
+    let after_seek = read_all_packets(&mut input);
+    let fields = |p: &Packet| {
+        (
+            p.stream_index,
+            p.pts,
+            p.dts,
+            p.duration,
+            p.data.size(),
+            p.pos,
+        )
+    };
+    assert_eq!(after_seek.len(), expected.len());
+    for (i, (pkt, exp)) in after_seek.iter().zip(expected).enumerate() {
+        assert_eq!(fields(pkt), *exp, "packet {i} after seek");
+    }
+
+    // Seeking on an audio stream goes through the same index table, with the
+    // timestamp first rescaled from samples to edit units.
+    input.seek(1, 4800, SeekFlags::BACKWARD).unwrap();
+    let first = input.read_packet().unwrap();
+    assert_eq!((first.stream_index, first.pts, first.pos), (0, 2, 1049088));
 }

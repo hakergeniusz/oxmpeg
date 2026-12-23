@@ -19,7 +19,7 @@ use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::context::InputContext;
-use oxmpeg_format::demuxer::ProbeData;
+use oxmpeg_format::demuxer::{ProbeData, SeekFlags};
 use oxmpeg_format::registry::{find_demuxer_by_name, probe};
 
 fn fate_path(rel: &str) -> Option<PathBuf> {
@@ -54,6 +54,58 @@ fn ffmpeg_framecrc(path: &Path, copy: bool) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run FFmpeg's framecrc in stream-copy mode after an input seek (`-ss`).
+/// Timestamps in the output are shifted by the seek target, but packet sizes
+/// and checksums are those of the original stream.
+fn ffmpeg_framecrc_ss(path: &Path, seconds: f64) -> Option<String> {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-bitexact",
+            "-ss",
+            &seconds.to_string(),
+        ])
+        .arg("-i")
+        .arg(path)
+        .args(["-c", "copy", "-f", "framecrc", "-"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Generate a 20 s MPEG-2 video TS with ffmpeg for the seek tests.
+fn generate_seek_fixture() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-ts-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("seek.ts");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=20:size=320x240:rate=25",
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "12",
+            "-q:v",
+            "5",
+        ])
+        .arg(&path)
+        .status()
+        .ok()?;
+    status.success().then_some(path)
 }
 
 /// FFmpeg's `-f md5` muxer hashes the concatenation of all packet payloads.
@@ -277,6 +329,146 @@ fn fate_packet_boundaries_match_ffmpeg() {
     for (i, (w, f)) in produced.iter().zip(expected.iter()).enumerate() {
         assert_eq!(w, f, "PES packet {i} differs (oxmpeg={w:?}, ffmpeg={f:?})");
     }
+}
+
+/// Timestamp seeking on a seekable TS: the PCR-to-byte ratio jumps near the
+/// target, then PES timestamps pick the packet. The remainder must be the
+/// exact tail of the full demux and cover the same packets as FFmpeg's `-ss`.
+#[test]
+fn seek_to_timestamp_matches_ffmpeg() {
+    let Some(path) = generate_seek_fixture() else {
+        eprintln!("Skipping: ffmpeg not available");
+        return;
+    };
+
+    // Baseline: every packet in file order with its payload checksum.
+    let mut baseline: Vec<(i64, usize, u32)> = Vec::new();
+    {
+        let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+        while let Ok(pkt) = ctx.read_packet() {
+            baseline.push((
+                pkt.pts,
+                pkt.data.data().len(),
+                framecrc_adler32(pkt.data.data()),
+            ));
+        }
+    }
+    assert!(
+        baseline.len() > 100,
+        "fixture demuxed only {} packets",
+        baseline.len()
+    );
+
+    // Seek to 10 s (the 90 kHz MPEG-TS time base) and collect the remainder.
+    let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+    ctx.seek(0, 900_000, SeekFlags::empty()).unwrap();
+    let mut remainder: Vec<(i64, usize, u32)> = Vec::new();
+    while let Ok(pkt) = ctx.read_packet() {
+        remainder.push((
+            pkt.pts,
+            pkt.data.data().len(),
+            framecrc_adler32(pkt.data.data()),
+        ));
+    }
+    assert!(!remainder.is_empty(), "no packets after seek");
+
+    // The first packet is at the target, within half a second.
+    let first_pts = remainder[0].0;
+    assert!(
+        (first_pts - 900_000).abs() <= 45_000,
+        "first packet PTS {first_pts} is not within 0.5 s of 900000"
+    );
+
+    // The remainder is exactly the baseline tail: parser state was reset and
+    // no packet was skipped or duplicated.
+    let idx = baseline
+        .iter()
+        .position(|b| *b == remainder[0])
+        .expect("first packet after seek is missing from the full demux");
+    assert_eq!(
+        &remainder[..],
+        &baseline[idx..],
+        "seek remainder is not the full-demux tail"
+    );
+
+    // FFmpeg's -ss 10 demux (stream copy) covers the same tail: its packet
+    // checksums form a baseline suffix, so it must start no earlier than our
+    // landing (we never skip a packet FFmpeg would emit). FFmpeg's own seek
+    // overshoots here: it starts at a later keyframe, 1.5 s past the target.
+    let Some(ffmpeg) = ffmpeg_framecrc_ss(&path, 10.0) else {
+        return;
+    };
+    let ffmpeg: Vec<(usize, u32)> = parse_framecrc(&ffmpeg)
+        .into_iter()
+        .map(|(_, size, crc)| {
+            (
+                size.parse().unwrap(),
+                u32::from_str_radix(crc.trim_start_matches("0x"), 16).unwrap(),
+            )
+        })
+        .collect();
+    assert!(!ffmpeg.is_empty(), "ffmpeg -ss produced no packets");
+    let start = (0..baseline.len())
+        .find(|&j| {
+            j + ffmpeg.len() <= baseline.len()
+                && ffmpeg
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &(size, crc))| baseline[j + k].1 == size && baseline[j + k].2 == crc)
+        })
+        .expect("ffmpeg -ss output does not match the baseline packet list");
+    assert!(
+        idx <= start,
+        "we start at baseline[{idx}], after ffmpeg -ss at baseline[{start}]"
+    );
+    assert_eq!(
+        start + ffmpeg.len(),
+        baseline.len(),
+        "ffmpeg -ss output is not the file tail"
+    );
+
+    // Decoded frames: our full decode is bit-exact with FFmpeg's, so after a
+    // seek FFmpeg's `-ss 10` frame output must be a suffix of ours. A gap would
+    // mean the landing skipped frames FFmpeg keeps (e.g. a broken reference
+    // chain right after the seek point).
+    let ours = Command::new(framecrc_bin())
+        .arg(&path)
+        .args(["--seek", "900000"])
+        .output()
+        .unwrap();
+    assert!(ours.status.success(), "oxmpeg-framecrc --seek failed");
+    let ffmpeg = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-bitexact",
+            "-ss",
+            "10",
+            "-i",
+        ])
+        .arg(&path)
+        .args(["-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    assert!(ffmpeg.status.success(), "ffmpeg -ss decode failed");
+    let frames = |out: &[u8]| -> Vec<(String, String)> {
+        parse_framecrc(&String::from_utf8_lossy(out))
+            .into_iter()
+            .map(|(_, size, crc)| (size, crc))
+            .collect()
+    };
+    let ours = frames(&ours.stdout);
+    let ffmpeg = frames(&ffmpeg.stdout);
+    assert!(!ours.is_empty() && !ffmpeg.is_empty());
+    assert!(
+        ours.len() >= ffmpeg.len() && ours[ours.len() - ffmpeg.len()..] == ffmpeg[..],
+        "decoded frames after seek ({} frames) do not end with FFmpeg's -ss output ({} frames)",
+        ours.len(),
+        ffmpeg.len()
+    );
+
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

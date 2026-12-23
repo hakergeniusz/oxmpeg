@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 mod seek;
+mod subtitle;
 
 use std::collections::VecDeque;
 use std::env;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 // Ensure inventory registrations are linked in.
+use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
@@ -39,6 +41,7 @@ use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
+use oxmpeg_codec_wavpack as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
 use oxmpeg_filter_format as _;
@@ -57,13 +60,17 @@ use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
 use oxmpeg_format_mjpeg_demux as _;
 use oxmpeg_format_mp4 as _;
+use oxmpeg_format_mpegps as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_wv as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_sub_image_oxideav as _;
+use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
 
 use oxmpeg_codec::decoder::DecoderBuilder;
@@ -76,6 +83,7 @@ use oxmpeg_core::{MediaType, Packet};
 use oxmpeg_format::context::InputContext;
 use oxmpeg_format::demuxer::SeekFlags;
 use oxmpeg_resample::{Quality, Resampler};
+use subtitle::{BitmapOverlay, CueContent, SubPosition, SubtitleCue, SubtitleStyle};
 
 // ---------------------------------------------------------------------------
 // WGSL shader: full-screen triangle + YUV420p → RGB with color space support
@@ -240,6 +248,17 @@ enum SeekTarget {
     Byte(u64),
 }
 
+/// Subtitle stream selection from the command line (`--sid`, `--no-sub`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubSelect {
+    /// Disable subtitle decoding.
+    Off,
+    /// First subtitle stream, if the input has one.
+    Auto,
+    /// 0-based ordinal among the input's subtitle streams.
+    Index(usize),
+}
+
 /// Commands sent from the main thread to the read thread.
 enum Command {
     Quit,
@@ -254,8 +273,10 @@ struct ReadThreadArgs {
     ctx: InputContext,
     video_idx: Option<usize>,
     audio_idx: Option<usize>,
+    subtitle_idx: Option<usize>,
     video_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
     audio_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
+    subtitle_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
     event_tx: mpsc::Sender<DecodeEvent>,
     cmd_rx: mpsc::Receiver<Command>,
     /// Shared atomic counters for self-throttle (matching ffplay's
@@ -286,6 +307,14 @@ struct AudioDecodeArgs {
     device_sample_rate: u32,
     device_channels: usize,
     pkt_count: Arc<AtomicU64>,
+    serial: Arc<AtomicU64>,
+}
+
+/// Arguments for the subtitle decode thread.
+struct SubtitleDecodeArgs {
+    decoder: Box<dyn oxmpeg_codec::decoder::Decoder>,
+    pkt_rx: mpsc::Receiver<PacketMsg>,
+    cue_tx: mpsc::Sender<SubtitleCue>,
     serial: Arc<AtomicU64>,
 }
 
@@ -363,6 +392,7 @@ struct App {
     // Channels (to/from decode thread)
     video_rx: mpsc::Receiver<VideoFrame>,
     audio_rx: mpsc::Receiver<AudioData>,
+    subtitle_rx: mpsc::Receiver<SubtitleCue>,
     event_rx: mpsc::Receiver<DecodeEvent>,
     cmd_tx: mpsc::Sender<Command>,
     /// Serial a consumer should accept; data from older seeks is discarded.
@@ -373,6 +403,7 @@ struct App {
     audio_pts_shared: Arc<AtomicU64>,
     audio_samples_written: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
     rb_prod: <HeapRb<f32> as Split>::Prod,
     audio_stream: Option<cpal::Stream>,
 
@@ -383,6 +414,10 @@ struct App {
     // Playback state
     pending_video: VecDeque<VideoFrame>,
     pending_audio: Vec<f32>,
+    /// Decoded subtitle cues, sorted by start time.
+    cues: Vec<SubtitleCue>,
+    /// Presentation overrides from the `--sub-*` options.
+    sub_style: SubtitleStyle,
     frame_count: u64,
     eof: bool,
     audio_playing: bool,
@@ -391,12 +426,18 @@ struct App {
     pause: PauseState,
     pause_start: Option<Instant>,
     current_volume: f32,
+    current_muted: bool,
     has_first_frame: bool,
     /// PTS of the last displayed video frame, used as the position for
     /// relative seeks when audio is not the master.
     last_video_pts: f64,
-    /// Chapter start times in seconds, in container order.
-    chapters: Vec<f64>,
+    /// Chapters with titles, in container order.
+    chapters: Vec<ChapterInfo>,
+    /// Chapter start times in seconds, kept in sync with `chapters`.
+    chapter_starts: Vec<f64>,
+    /// Chapter currently shown in the status area (avoids redundant title
+    /// updates); `None` before the first chapter.
+    chapter_shown: Option<usize>,
     /// Set when the input supports byte seeking (ffplay's `seek_by_bytes`).
     byte_seek: Option<ByteSeek>,
 
@@ -461,9 +502,17 @@ fn main() {
     let mut scale: Option<usize> = None;
     let mut file = None;
     let mut seek_test = false;
+    let mut sub_test = false;
+    let mut chapter_test = false;
+    let mut start_chapter: Option<usize> = None;
+    let mut sub_select = SubSelect::Auto;
+    let mut sub_style = SubtitleStyle::default();
     let mut seek_cases: Vec<SeekCase> = Vec::new();
     let mut seek_tolerance = 2.0f64;
     let mut av_bound = 0.5f64;
+    let mut audio_device: Option<String> = None;
+    let mut volume_percent = 100.0f32;
+    let mut start_muted = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -477,6 +526,67 @@ fn main() {
                 scale = Some(if s == 0 { 1 } else { s });
             }
             "--seek-test" => seek_test = true,
+            "--sub-test" => sub_test = true,
+            "--chapter-test" => chapter_test = true,
+            "--chapter" => {
+                i += 1;
+                let index = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--chapter requires a chapter index");
+                    std::process::exit(1);
+                });
+                start_chapter = Some(index);
+            }
+            "--no-sub" => sub_select = SubSelect::Off,
+            "--sid" => {
+                i += 1;
+                let n = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sid requires a subtitle stream number");
+                    std::process::exit(1);
+                });
+                sub_select = SubSelect::Index(n);
+            }
+            "--sub-font-scale" => {
+                i += 1;
+                let v: f32 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sub-font-scale requires a number between 0.5 and 3");
+                    std::process::exit(1);
+                });
+                if !v.is_finite() || !(0.5..=3.0).contains(&v) {
+                    eprintln!("--sub-font-scale must be between 0.5 and 3 (got {v})");
+                    std::process::exit(1);
+                }
+                sub_style.font_scale = v;
+            }
+            "--sub-color" => {
+                i += 1;
+                let value = args.get(i).map(String::as_str).unwrap_or_else(|| {
+                    eprintln!("--sub-color requires #RRGGBB");
+                    std::process::exit(1);
+                });
+                sub_style.color = Some(subtitle::parse_hex_color(value).unwrap_or_else(|| {
+                    eprintln!("--sub-color requires #RRGGBB (got {value})");
+                    std::process::exit(1);
+                }));
+            }
+            "--sub-position" => {
+                i += 1;
+                let value = args.get(i).map(String::as_str).unwrap_or_else(|| {
+                    eprintln!("--sub-position requires bottom, top or a row number");
+                    std::process::exit(1);
+                });
+                sub_style.position = SubPosition::parse(value).unwrap_or_else(|| {
+                    eprintln!("--sub-position requires bottom, top or a row number (got {value})");
+                    std::process::exit(1);
+                });
+            }
+            "--sub-delay" => {
+                i += 1;
+                let ms: i64 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sub-delay requires a number of milliseconds");
+                    std::process::exit(1);
+                });
+                sub_style.delay = ms as f64 / 1000.0;
+            }
             "--seek-at" | "--paused-seek-at" => {
                 let paused = args[i] == "--paused-seek-at";
                 i += 1;
@@ -525,6 +635,26 @@ fn main() {
                     std::process::exit(1);
                 });
             }
+            "--audio-device" => {
+                i += 1;
+                audio_device = Some(args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--audio-device requires a device name or \"list\"");
+                    std::process::exit(1);
+                }));
+            }
+            "--volume" => {
+                i += 1;
+                let v: f32 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--volume requires a number between 0 and 100");
+                    std::process::exit(1);
+                });
+                if !(0.0..=100.0).contains(&v) {
+                    eprintln!("--volume must be between 0 and 100 (got {v})");
+                    std::process::exit(1);
+                }
+                volume_percent = v;
+            }
+            "--mute" => start_muted = true,
             s if s.starts_with('-') => {
                 eprintln!("Unknown option: {s}");
                 std::process::exit(1);
@@ -536,15 +666,34 @@ fn main() {
         i += 1;
     }
 
+    // `--audio-device list` prints the available output devices and exits;
+    // no input file is needed.
+    if audio_device.as_deref() == Some("list") {
+        if let Err(e) = list_audio_devices() {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let file = file.unwrap_or_else(|| {
         eprintln!(
-            "Usage: oxmpeg-play <input-file> [--scale N]\n\
+            "Usage: oxmpeg-play <input-file> [--scale N] [--sid N | --no-sub]\n\
+             \x20   [--sub-font-scale 0.5..3] [--sub-color '#RRGGBB']\n\
+             \x20   [--sub-position bottom|top|ROW] [--sub-delay MS]\n\
+             \x20   [--audio-device NAME | --audio-device list] [--volume 0..100] [--mute]\n\
              \n\
              Scripted seek test (headless, no window or audio device):\n\
              oxmpeg-play <input-file> --seek-test [--seek-at SECONDS]...\n\
              \x20   [--paused-seek-at SECONDS]... [--seek-chapter INDEX]...\n\
              \x20   [--seek-byte OFFSET]... [--seek-tolerance SECONDS]\n\
-             \x20   [--av-bound SECONDS]"
+             \x20   [--av-bound SECONDS]\n\
+             \n\
+             Subtitle smoke test (headless, no window or audio device):\n\
+             oxmpeg-play <input-file> --sub-test [--sid N]\n\
+             \n\
+             Chapter listing (headless, no window or audio device):\n\
+             oxmpeg-play <input-file> --chapter-test [--chapter N]"
         );
         std::process::exit(1);
     });
@@ -553,8 +702,23 @@ fn main() {
 
     let result = if seek_test {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
+    } else if sub_test {
+        run_sub_test(&file, sub_select, sub_style)
+    } else if chapter_test {
+        run_chapter_test(&file, start_chapter)
     } else {
-        run(&file, scale)
+        run(
+            &file,
+            PlayOptions {
+                scale,
+                sub: sub_select,
+                sub_style,
+                audio_device,
+                volume_percent,
+                start_muted,
+                start_chapter,
+            },
+        )
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
@@ -580,8 +744,10 @@ fn init_tracing() {
 struct StreamSetup {
     video_idx: Option<usize>,
     audio_idx: Option<usize>,
+    subtitle_idx: Option<usize>,
     video_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
     audio_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
+    subtitle_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
     vid_width: u32,
     vid_height: u32,
     vid_time_base: Rational,
@@ -591,8 +757,8 @@ struct StreamSetup {
     byte_seek_size: Option<u64>,
 }
 
-/// Open an input file and prepare the video/audio decoders.
-fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
+/// Open an input file and prepare the video/audio/subtitle decoders.
+fn open_input(path: &str, sub: SubSelect) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
     let mut ctx = InputContext::open(path)?;
     // Complete streams whose parameters the container header does not carry
     // (avformat_find_stream_info() in ffplay's read_thread()).
@@ -629,6 +795,25 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
             )
         });
 
+    // Subtitle streams are optional: the first one is picked by default, or
+    // the 0-based ordinal given with --sid among all subtitle streams.
+    let subtitle_streams: Vec<_> = ctx
+        .streams
+        .iter()
+        .filter(|s| s.codec_params.media_type == MediaType::Subtitle)
+        .collect();
+    let subtitle_info = match sub {
+        SubSelect::Off => None,
+        SubSelect::Auto => subtitle_streams.first().copied(),
+        SubSelect::Index(n) => Some(subtitle_streams.get(n).copied().ok_or_else(|| {
+            Error::Other(format!(
+                "subtitle stream {n} not found (input has {} subtitle streams)",
+                subtitle_streams.len()
+            ))
+        })?),
+    }
+    .map(|s| (s.index, s.time_base, s.codec_params.clone()));
+
     if video_info.is_none() && audio_info.is_none() {
         return Err(Error::StreamNotFound);
     }
@@ -642,11 +827,29 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
         .map(|a| DecoderBuilder::new(a.3.clone()).open())
         .transpose()?;
 
+    // A subtitle codec the player cannot decode is a warning, not a fatal
+    // error: playback still works without subtitles.
+    let (subtitle_idx, subtitle_decoder) = match subtitle_info {
+        Some((idx, time_base, mut params)) => {
+            params.time_base = time_base;
+            match DecoderBuilder::new(params).open() {
+                Ok(decoder) => (Some(idx), Some(decoder)),
+                Err(e) => {
+                    eprintln!("Warning: subtitle decoder unavailable: {e}");
+                    (None, None)
+                }
+            }
+        }
+        None => (None, None),
+    };
+
     let setup = StreamSetup {
         video_idx: video_info.as_ref().map(|v| v.0),
         audio_idx: audio_info.as_ref().map(|a| a.0),
+        subtitle_idx,
         video_decoder,
         audio_decoder,
+        subtitle_decoder,
         vid_width: video_info.as_ref().map(|v| v.1).unwrap_or(640),
         vid_height: video_info.as_ref().map(|v| v.2).unwrap_or(480),
         vid_time_base: video_info
@@ -663,16 +866,64 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
     Ok((ctx, setup))
 }
 
-/// Chapter start times in seconds, in container order (ffplay's chapters[]).
-fn chapter_starts(ctx: &InputContext) -> Vec<f64> {
+/// One chapter as the player shows it: its start time and optional title.
+#[derive(Debug, Clone, PartialEq)]
+struct ChapterInfo {
+    /// Start time in seconds.
+    start: f64,
+    /// Chapter title from the container metadata, when present.
+    title: Option<String>,
+}
+
+impl ChapterInfo {
+    /// Title for display, falling back to the start time for untitled
+    /// chapters (ffplay prints nothing there; a player status line needs
+    /// something).
+    fn label(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("{:.3}s", self.start))
+    }
+}
+
+/// Chapters in container order with their titles (ffplay's chapters[]).
+fn chapter_infos(ctx: &InputContext) -> Vec<ChapterInfo> {
     ctx.chapters
         .iter()
-        .map(|ch| timestamp_to_seconds(ch.start, ch.time_base))
+        .map(|ch| ChapterInfo {
+            start: timestamp_to_seconds(ch.start, ch.time_base),
+            title: ch.title().map(str::to_owned),
+        })
         .collect()
 }
 
-fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
-    let (ctx, setup) = open_input(path)?;
+/// Start times in seconds, the shape the seek helpers in `seek.rs` use.
+fn chapter_start_times(chapters: &[ChapterInfo]) -> Vec<f64> {
+    chapters.iter().map(|ch| ch.start).collect()
+}
+
+/// Playback options collected from the command line and handed to [`run`].
+struct PlayOptions {
+    scale: Option<usize>,
+    sub: SubSelect,
+    sub_style: SubtitleStyle,
+    audio_device: Option<String>,
+    volume_percent: f32,
+    start_muted: bool,
+    start_chapter: Option<usize>,
+}
+
+fn run(path: &str, opts: PlayOptions) -> oxmpeg_core::Result<()> {
+    let PlayOptions {
+        scale: initial_scale,
+        sub,
+        sub_style,
+        audio_device,
+        volume_percent,
+        start_muted,
+        start_chapter,
+    } = opts;
+    let (ctx, setup) = open_input(path, sub)?;
     let has_audio = setup.audio_idx.is_some();
     let vid_width = setup.vid_width;
     let vid_height = setup.vid_height;
@@ -683,13 +934,13 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 
     // Audio output via cpal.
     let audio_clock = Arc::new(Mutex::new(AudioClock::new()));
-    let volume = Arc::new(AtomicU32::new(f32::to_bits(1.0)));
+    // Linear gain, 1.0 = 100%; --volume is a percentage of that.
+    let initial_gain = volume_percent_to_gain(volume_percent);
+    let volume = Arc::new(AtomicU32::new(f32::to_bits(initial_gain)));
+    let muted = Arc::new(AtomicBool::new(start_muted));
     let cpal_device = if has_audio {
         let host = cpal::default_host();
-        Some(
-            host.default_output_device()
-                .ok_or(Error::Other("no audio output device".into()))?,
-        )
+        Some(select_output_device(&host, audio_device.as_deref())?)
     } else {
         None
     };
@@ -734,6 +985,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 
         let clock = audio_clock.clone();
         let vol = volume.clone();
+        let mute = muted.clone();
         let pts_shared = audio_pts_shared.clone();
         let samples_written = audio_samples_written.clone();
         let samples_read = audio_samples_read.clone();
@@ -768,10 +1020,9 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
                         return;
                     }
                     let gain = f32::from_bits(vol.load(Ordering::Relaxed));
+                    let is_muted = mute.load(Ordering::Relaxed);
                     let filled = audio_consumer.pop_slice(data);
-                    for sample in &mut data[..filled] {
-                        *sample *= gain;
-                    }
+                    apply_gain(&mut data[..filled], gain, is_muted);
                     for sample in &mut data[filled..] {
                         *sample = 0.0;
                     }
@@ -815,7 +1066,23 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 
     // Chapter list and byte-seek anchor are read from the input before the
     // read thread takes ownership of the context.
-    let chapters = chapter_starts(&ctx);
+    let chapters = chapter_infos(&ctx);
+    let chapter_starts = chapter_start_times(&chapters);
+    // `--chapter N` starts playback at that chapter's start time.
+    let start_target = match start_chapter {
+        Some(index) => Some(
+            chapters
+                .get(index)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "chapter {index} not found (input has {} chapters)",
+                        chapters.len()
+                    ))
+                })?
+                .start,
+        ),
+        None => None,
+    };
     let byte_seek = setup.byte_seek_size.map(|size| ByteSeek {
         size,
         duration: if ctx.duration > 0 {
@@ -848,6 +1115,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         init_win_size: (init_win_w, init_win_h),
         video_rx: pipeline.video_rx,
         audio_rx: pipeline.audio_rx,
+        subtitle_rx: pipeline.subtitle_rx,
         event_rx: pipeline.event_rx,
         cmd_tx: pipeline.cmd_tx,
         serial_gate: SerialGate::new(Arc::clone(&pipeline.serial)),
@@ -855,22 +1123,30 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         audio_pts_shared,
         audio_samples_written,
         volume,
+        muted,
         rb_prod,
         audio_stream,
         window: None,
         gpu: None,
         pending_video: VecDeque::new(),
         pending_audio: Vec::new(),
+        cues: Vec::new(),
+        sub_style,
         frame_count: 0,
         eof: false,
         audio_playing: false,
         first_audio_pts: None,
         pause: PauseState::default(),
         pause_start: None,
-        current_volume: 1.0,
+        current_volume: initial_gain,
+        current_muted: start_muted,
         has_first_frame: false,
         last_video_pts: 0.0,
         chapters,
+        chapter_starts,
+        // A `--chapter N` start is shown as soon as its seek completes; do not
+        // flash chapter 0 while the initial seek is in flight.
+        chapter_shown: start_chapter,
         byte_seek,
         frame_timer: None,
         frame_duration: 1.0 / 24.0, // default; updated from actual PTS gaps
@@ -879,6 +1155,16 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         fps_dropped: 0,
         init_error: None,
     };
+
+    // Start at the chapter requested with `--chapter N`: the read thread is
+    // already running from position 0, so this is an ordinary seek (serial
+    // bump discards everything read before it).
+    if let Some(target) = start_target {
+        eprintln!("chapter: start at {target:.3}s");
+        let _ = app.cmd_tx.send(Command::Seek {
+            target: SeekTarget::Time(target),
+        });
+    }
 
     event_loop
         .run_app(&mut app)
@@ -896,6 +1182,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 struct Pipeline {
     video_rx: mpsc::Receiver<VideoFrame>,
     audio_rx: mpsc::Receiver<AudioData>,
+    subtitle_rx: mpsc::Receiver<SubtitleCue>,
     event_rx: mpsc::Receiver<DecodeEvent>,
     cmd_tx: mpsc::Sender<Command>,
     serial: Arc<AtomicU64>,
@@ -917,8 +1204,10 @@ fn spawn_pipeline(
     let StreamSetup {
         video_idx,
         audio_idx,
+        subtitle_idx,
         video_decoder,
         audio_decoder,
+        subtitle_decoder,
         vid_time_base,
         audio_time_base,
         src_sample_rate,
@@ -928,6 +1217,7 @@ fn spawn_pipeline(
     // Output channels (decode threads → display thread).
     let (video_tx, video_rx) = mpsc::sync_channel::<VideoFrame>(8);
     let (audio_tx, audio_rx) = mpsc::sync_channel::<AudioData>(16);
+    let (subtitle_tx, subtitle_rx) = mpsc::channel::<SubtitleCue>();
     let (event_tx, event_rx) = mpsc::channel::<DecodeEvent>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
@@ -943,6 +1233,12 @@ fn spawn_pipeline(
         (None, None)
     };
     let (audio_pkt_tx, audio_pkt_rx) = if audio_decoder.is_some() {
+        let (tx, rx) = mpsc::channel::<PacketMsg>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let (subtitle_pkt_tx, subtitle_pkt_rx) = if subtitle_decoder.is_some() {
         let (tx, rx) = mpsc::channel::<PacketMsg>();
         (Some(tx), Some(rx))
     } else {
@@ -988,6 +1284,21 @@ fn spawn_pipeline(
         });
     }
 
+    // Spawn subtitle decode thread.
+    if let (Some(dec), Some(pkt_rx)) = (subtitle_decoder, subtitle_pkt_rx) {
+        let serial = Arc::clone(&serial);
+        thread::spawn(move || {
+            subtitle_decode_thread(SubtitleDecodeArgs {
+                decoder: dec,
+                pkt_rx,
+                cue_tx: subtitle_tx,
+                serial,
+            });
+        });
+    } else {
+        drop(subtitle_tx);
+    }
+
     // Spawn read thread.
     let read_serial = Arc::clone(&serial);
     let _read_handle = thread::spawn(move || {
@@ -995,8 +1306,10 @@ fn spawn_pipeline(
             ctx,
             video_idx,
             audio_idx,
+            subtitle_idx,
             video_pkt_tx,
             audio_pkt_tx,
+            subtitle_pkt_tx,
             event_tx,
             cmd_rx,
             video_pkt_count,
@@ -1008,6 +1321,7 @@ fn spawn_pipeline(
     Pipeline {
         video_rx,
         audio_rx,
+        subtitle_rx,
         event_rx,
         cmd_tx,
         serial,
@@ -1108,9 +1422,9 @@ fn run_seek_test(
     tolerance: f64,
     av_bound: f64,
 ) -> oxmpeg_core::Result<()> {
-    let (ctx, setup) = open_input(path)?;
+    let (ctx, setup) = open_input(path, SubSelect::Off)?;
     let has_audio = setup.audio_idx.is_some();
-    let chapters = chapter_starts(&ctx);
+    let chapters = chapter_start_times(&chapter_infos(&ctx));
     if chapters.len() > 1 {
         eprintln!(
             "seek-test: chapters=[{}]",
@@ -1388,6 +1702,114 @@ fn run_seek_test(
     Ok(())
 }
 
+/// Headless chapter listing: print every chapter with its start time and
+/// title, and resolve `--chapter N` to the seek target the player would use.
+/// No window, no audio device, no decoding.
+fn run_chapter_test(path: &str, start_chapter: Option<usize>) -> oxmpeg_core::Result<()> {
+    let ctx = InputContext::open(path)?;
+    let chapters = chapter_infos(&ctx);
+    eprintln!("chapter-test: count={}", chapters.len());
+    for (index, chapter) in chapters.iter().enumerate() {
+        eprintln!(
+            "chapter-test: [{index}] start={:.3} title={}",
+            chapter.start,
+            chapter.title.as_deref().unwrap_or("(untitled)")
+        );
+    }
+    if let Some(index) = start_chapter {
+        let chapter = chapters.get(index).ok_or_else(|| {
+            Error::Other(format!(
+                "chapter {index} not found (input has {} chapters)",
+                chapters.len()
+            ))
+        })?;
+        eprintln!(
+            "chapter-test: chapter[{index}] target={:.3} title={}",
+            chapter.start,
+            chapter.title.as_deref().unwrap_or("(untitled)")
+        );
+    }
+    Ok(())
+}
+
+/// Headless smoke test of the subtitle path: runs the real read/decode
+/// threads, draws cues onto decoded frames inside their PTS window, and
+/// reports what came through. No window and no audio device.
+fn run_sub_test(path: &str, sub: SubSelect, style: SubtitleStyle) -> oxmpeg_core::Result<()> {
+    let (ctx, setup) = open_input(path, sub)?;
+    if setup.subtitle_idx.is_none() {
+        return Err(Error::Other(
+            "sub-test: input has no decodable subtitle stream".into(),
+        ));
+    }
+    let sample_rate = if setup.src_sample_rate > 0 {
+        setup.src_sample_rate
+    } else {
+        48000
+    };
+    let serial = Arc::new(AtomicU64::new(0));
+    let pipeline = spawn_pipeline(ctx, setup, sample_rate, 2, serial);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut bitmap_cues = 0usize;
+    let mut frames = 0usize;
+    let mut frames_with_cues = 0usize;
+    let mut eof = false;
+    let mut last_data = Instant::now();
+
+    loop {
+        if Instant::now() > deadline {
+            return Err(Error::Other("sub-test timed out".into()));
+        }
+        let mut got_data = false;
+        while let Ok(cue) = pipeline.subtitle_rx.try_recv() {
+            if matches!(cue.content, CueContent::Bitmap(_)) {
+                bitmap_cues += 1;
+            }
+            subtitle::insert_cue(&mut cues, cue);
+            got_data = true;
+        }
+        loop {
+            match pipeline.video_rx.try_recv() {
+                Ok(mut frame) => {
+                    frames += 1;
+                    if subtitle::overlay_subtitles_with_style(&mut frame, &cues, &style).is_some() {
+                        frames_with_cues += 1;
+                    }
+                    got_data = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        while let Ok(evt) = pipeline.event_rx.try_recv() {
+            if matches!(evt, DecodeEvent::Eof) {
+                eof = true;
+            }
+        }
+        if got_data {
+            last_data = Instant::now();
+        }
+        // Give the decode threads a moment to flush after EOF, then stop.
+        if eof && last_data.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = pipeline.cmd_tx.send(Command::Quit);
+
+    eprintln!(
+        "sub-test: cues={} text={} bitmap={bitmap_cues} frames={frames} frames_with_subtitles={frames_with_cues}",
+        cues.len(),
+        cues.len().saturating_sub(bitmap_cues)
+    );
+    if cues.is_empty() {
+        return Err(Error::Other("sub-test: no subtitle cues decoded".into()));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // App helpers
 // ---------------------------------------------------------------------------
@@ -1409,6 +1831,24 @@ impl App {
                     eprintln!("seek to {target} failed: {error}");
                 }
             }
+        }
+        // Chapter OSD: the status area follows the displayed position.
+        self.update_chapter_status();
+
+        // Subtitle cues decoded for the current epoch. Cues are rare, so a
+        // plain Vec sorted on insert is enough.
+        let mut added_cue = false;
+        while let Ok(cue) = self.subtitle_rx.try_recv() {
+            if self.serial_gate.accepts(cue.serial) {
+                subtitle::insert_cue(&mut self.cues, cue);
+                added_cue = true;
+            }
+        }
+        if added_cue {
+            // Drop cues that ended well before the displayed position. A
+            // positive delay keeps them alive longer, matching the overlay.
+            let horizon = self.last_video_pts - 1.0 - self.sub_style.delay;
+            self.cues.retain(|c| c.end >= horizon);
         }
 
         if self.pause.is_paused() {
@@ -1596,16 +2036,49 @@ impl App {
     /// ffplay's PageUp/PageDown handler: seek to the next/previous chapter,
     /// or 10 minutes in that direction when there is at most one chapter.
     fn seek_chapter(&mut self, direction: isize) {
-        if self.chapters.len() <= 1 {
+        if self.chapter_starts.len() <= 1 {
             self.request_seek(if direction > 0 { 600.0 } else { -600.0 });
             return;
         }
-        let current = current_chapter(&self.chapters, self.current_position())
+        let current = current_chapter(&self.chapter_starts, self.current_position())
             .map(|i| i as isize)
             .unwrap_or(-1);
-        if let Some((index, target)) = chapter_target(&self.chapters, current + direction) {
-            eprintln!("chapter: seek to {index} at {target:.3}s");
+        if let Some((index, target)) = chapter_target(&self.chapter_starts, current + direction) {
+            let label = self
+                .chapters
+                .get(index)
+                .map(ChapterInfo::label)
+                .unwrap_or_default();
+            eprintln!("chapter: seek to [{index}] {target:.3}s {label}");
             self.request_seek_absolute(target);
+        }
+    }
+
+    /// Chapter containing the current playback position.
+    fn chapter_at_position(&self) -> Option<usize> {
+        current_chapter(&self.chapter_starts, self.current_position())
+    }
+
+    /// Show the current chapter title in the status area (the window title,
+    /// the only OSD this player has) and on stderr whenever the chapter
+    /// changes. Mirrors ffplay's chapter OSD, minus the overlay text.
+    fn update_chapter_status(&mut self) {
+        let current = self.chapter_at_position();
+        if current == self.chapter_shown {
+            return;
+        }
+        self.chapter_shown = current;
+        let Some(index) = current else { return };
+        let label = self
+            .chapters
+            .get(index)
+            .map(ChapterInfo::label)
+            .unwrap_or_default();
+        let last = self.chapters.len().saturating_sub(1);
+        let status = format!("chapter [{index}/{last}] {label}");
+        eprintln!("{status}");
+        if let Some(window) = &self.window {
+            window.set_title(&format!("oxmpeg-play - {} - {status}", self.path));
         }
     }
 
@@ -1615,6 +2088,7 @@ impl App {
         // queues are ours to drop (ffplay's frame_queue_flush).
         self.pending_video.clear();
         self.pending_audio.clear();
+        self.cues.clear();
         self.eof = false;
         self.frame_timer = None;
         self.first_audio_pts = None;
@@ -1761,8 +2235,11 @@ impl App {
                 }
 
                 // Display this frame (ffplay line 1734: frame_queue_next).
-                if let Some(frame) = self.pending_video.pop_front() {
+                if let Some(mut frame) = self.pending_video.pop_front() {
                     self.last_video_pts = frame.pts_sec;
+                    // Draw the subtitle cues covering this frame's PTS into
+                    // the YUV planes before the GPU upload.
+                    subtitle::overlay_subtitles_with_style(&mut frame, &self.cues, &self.sub_style);
                     let gpu = self.gpu.as_mut().unwrap();
                     if frame.width != gpu.tex_width || frame.height != gpu.tex_height {
                         gpu.recreate_textures(frame.width, frame.height);
@@ -1871,7 +2348,7 @@ impl ApplicationHandler for App {
         }
 
         let attrs = Window::default_attributes()
-            .with_title(format!("oxmpeg-play — {}", self.path))
+            .with_title(format!("oxmpeg-play - {}", self.path))
             .with_inner_size(LogicalSize::new(self.init_win_size.0, self.init_win_size.1))
             .with_resizable(true);
 
@@ -1924,10 +2401,18 @@ impl ApplicationHandler for App {
                         Key::Named(NamedKey::Space) => self.toggle_pause(),
                         // ffplay's `s`: show exactly one frame while paused.
                         Key::Character(ref c) if c == "s" => self.step_to_next_frame(),
+                        // ffplay's `m`: toggle mute.
+                        Key::Character(ref c) if c == "m" => {
+                            self.current_muted = !self.current_muted;
+                            self.muted.store(self.current_muted, Ordering::Relaxed);
+                        }
                         // ffplay's PageUp/PageDown: next/previous chapter (or
                         // 10 minutes when the input has no chapter list).
+                        // `n`/`p` are the same actions on plain keys.
                         Key::Named(NamedKey::PageUp) => self.seek_chapter(1),
                         Key::Named(NamedKey::PageDown) => self.seek_chapter(-1),
+                        Key::Character(ref c) if c == "n" => self.seek_chapter(1),
+                        Key::Character(ref c) if c == "p" => self.seek_chapter(-1),
                         Key::Named(NamedKey::ArrowUp) => {
                             self.current_volume = (self.current_volume + 0.1).min(2.0);
                             self.volume
@@ -2477,8 +2962,10 @@ fn read_thread_fn(args: ReadThreadArgs) {
         mut ctx,
         video_idx,
         audio_idx,
+        subtitle_idx,
         video_pkt_tx,
         audio_pkt_tx,
+        subtitle_pkt_tx,
         event_tx,
         cmd_rx,
         video_pkt_count,
@@ -2562,6 +3049,16 @@ fn read_thread_fn(args: ReadThreadArgs) {
                     {
                         break;
                     }
+                } else if Some(idx) == subtitle_idx
+                    && let Some(ref tx) = subtitle_pkt_tx
+                    && tx
+                        .send(PacketMsg::Packet {
+                            packet,
+                            serial: packet_serial,
+                        })
+                        .is_err()
+                {
+                    break;
                 }
             }
             Err(Error::Eof) => {
@@ -2918,6 +3415,144 @@ fn drain_audio_frames(
 }
 
 // ---------------------------------------------------------------------------
+// Subtitle decode thread — decodes subtitle packets into timed text cues.
+// ---------------------------------------------------------------------------
+
+/// Display time for a cue whose packet carries no duration.
+const DEFAULT_CUE_SECONDS: f64 = 3.0;
+
+fn subtitle_decode_thread(args: SubtitleDecodeArgs) {
+    let SubtitleDecodeArgs {
+        mut decoder,
+        pkt_rx,
+        cue_tx,
+        serial,
+    } = args;
+
+    let mut pkt_serial: Option<u64> = None;
+    loop {
+        match pkt_rx.recv() {
+            Ok(PacketMsg::Packet {
+                packet,
+                serial: packet_serial,
+            }) => {
+                if pkt_serial != Some(packet_serial) {
+                    decoder.flush();
+                    pkt_serial = Some(packet_serial);
+                }
+                if packet_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
+                if decoder.send_packet(Some(&packet)).is_ok() {
+                    drain_subtitle_frames(&mut *decoder, &cue_tx, packet_serial, &serial);
+                }
+            }
+            Err(mpsc::RecvError) => {
+                let _ = decoder.send_packet(None);
+                drain_subtitle_frames(&mut *decoder, &cue_tx, pkt_serial.unwrap_or(0), &serial);
+                break;
+            }
+        }
+    }
+}
+
+/// Drain all subtitle frames from a decoder and forward them as cues.
+fn drain_subtitle_frames(
+    decoder: &mut dyn oxmpeg_codec::decoder::Decoder,
+    cue_tx: &mpsc::Sender<SubtitleCue>,
+    frame_serial: u64,
+    serial: &AtomicU64,
+) {
+    loop {
+        match decoder.receive_frame() {
+            Ok(frame) => {
+                if frame_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
+                let content = if is_bitmap_frame(&frame) {
+                    // A fully transparent canvas is a valid erase: forward it
+                    // so an earlier bitmap cue stops showing.
+                    match bitmap_overlay(&frame) {
+                        Some(Some(bitmap)) => CueContent::Bitmap(bitmap),
+                        Some(None) => CueContent::ClearBitmap,
+                        None => continue,
+                    }
+                } else {
+                    let Some(text) = subtitle_text(&frame) else {
+                        continue;
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    CueContent::Text(text)
+                };
+                let start = pts_to_sec(frame.pts, frame.time_base);
+                let duration = if frame.duration > 0 {
+                    pts_to_sec(frame.duration, frame.time_base)
+                } else {
+                    0.0
+                };
+                let end = if duration > 0.0 {
+                    start + duration
+                } else {
+                    start + DEFAULT_CUE_SECONDS
+                };
+                if cue_tx
+                    .send(SubtitleCue {
+                        start,
+                        end,
+                        content,
+                        serial: frame_serial,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Whether a subtitle frame carries a bitmap (RGBA) rather than text.
+fn is_bitmap_frame(frame: &Frame) -> bool {
+    frame.video().is_some_and(|v| v.format == PixelFormat::Rgba)
+}
+
+/// RGBA canvas of a bitmap subtitle frame, cropped to its painted area.
+///
+/// `Some(None)` is a valid, fully transparent canvas (an erase); `None` means
+/// the frame is malformed.
+fn bitmap_overlay(frame: &Frame) -> Option<Option<BitmapOverlay>> {
+    let video = frame.video()?;
+    let plane = video.planes.first()?;
+    if plane.linesize == 0 || plane.linesize % 4 != 0 {
+        return None;
+    }
+    let width = (plane.linesize / 4) as u32;
+    let bytes = plane.buffer.data();
+    let start = plane.offset.min(bytes.len());
+    let data = &bytes[start..];
+    let height = (data.len() / plane.linesize) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(BitmapOverlay::from_canvas(data, width, height))
+}
+
+/// Text payload of a subtitle frame: the adapter carriers put UTF-8 text in
+/// plane 0, with `linesize` as its length.
+fn subtitle_text(frame: &Frame) -> Option<String> {
+    let video = frame.video()?;
+    let plane = video.planes.first()?;
+    let bytes = plane.buffer.data();
+    let start = plane.offset.min(bytes.len());
+    let end = start.saturating_add(plane.linesize).min(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
+}
+
+// ---------------------------------------------------------------------------
 // Time conversion helpers
 // ---------------------------------------------------------------------------
 
@@ -3128,6 +3763,103 @@ fn map_channels(samples: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Audio output: volume, mute and device selection
+// ---------------------------------------------------------------------------
+
+/// Largest linear gain reachable with the volume keys (200%).
+const MAX_GAIN: f32 = 2.0;
+
+/// Map a `--volume` percentage to a linear gain.
+///
+/// The CLI restricts the value to 0..=100, but the mapping clamps anyway so a
+/// bogus value can never produce a negative or absurd gain.
+fn volume_percent_to_gain(percent: f32) -> f32 {
+    (percent / 100.0).clamp(0.0, MAX_GAIN)
+}
+
+/// Apply the volume state to decoded samples in place.
+///
+/// `gain` is a linear multiplier (1.0 = unity), clamped to `0..=MAX_GAIN`.
+/// `muted` forces silence regardless of `gain`. Samples are clamped to the
+/// nominal f32 audio range so a gain above 1.0 clips instead of wrapping.
+fn apply_gain(samples: &mut [f32], gain: f32, muted: bool) {
+    let gain = if muted {
+        0.0
+    } else {
+        gain.clamp(0.0, MAX_GAIN)
+    };
+    for sample in samples {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+}
+
+/// Print every output device of the default host, marking the default one.
+fn list_audio_devices() -> oxmpeg_core::Result<()> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|d| d.description().ok())
+        .map(|desc| desc.name().to_string());
+    let devices = host
+        .output_devices()
+        .map_err(|e| Error::Other(format!("audio devices: {e}")))?;
+    let mut found = false;
+    for device in devices {
+        if let Ok(desc) = device.description() {
+            found = true;
+            let name = desc.name();
+            let marker = if default_name.as_deref() == Some(name) {
+                " (default)"
+            } else {
+                ""
+            };
+            println!("{name}{marker}");
+        }
+    }
+    if !found {
+        println!("(no audio output devices)");
+    }
+    Ok(())
+}
+
+/// Resolve the output device: the default one, or the first whose name
+/// contains `want` case-insensitively.
+fn select_output_device(
+    host: &cpal::Host,
+    want: Option<&str>,
+) -> oxmpeg_core::Result<cpal::Device> {
+    let Some(want) = want else {
+        return host
+            .default_output_device()
+            .ok_or(Error::Other("no audio output device".into()));
+    };
+    let needle = want.to_lowercase();
+    let mut names = Vec::new();
+    let devices = host
+        .output_devices()
+        .map_err(|e| Error::Other(format!("audio devices: {e}")))?;
+    for device in devices {
+        let Ok(desc) = device.description() else {
+            continue;
+        };
+        let name = desc.name();
+        if name.to_lowercase().contains(&needle) {
+            eprintln!("Using audio device: {name}");
+            return Ok(device);
+        }
+        names.push(name.to_string());
+    }
+    Err(Error::Other(format!(
+        "no audio output device matching {want:?} (available: {})",
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3172,6 +3904,55 @@ mod tests {
             pos: 0,
         };
         assert_eq!(bs.target(1.0), 180_000);
+    }
+
+    #[test]
+    fn volume_percent_maps_to_gain_with_clamping() {
+        assert_eq!(volume_percent_to_gain(0.0), 0.0);
+        assert_eq!(volume_percent_to_gain(50.0), 0.5);
+        assert_eq!(volume_percent_to_gain(100.0), 1.0);
+        // Defensive clamp: never negative, never above the hotkey ceiling.
+        assert_eq!(volume_percent_to_gain(-10.0), 0.0);
+        assert_eq!(volume_percent_to_gain(250.0), MAX_GAIN);
+    }
+
+    #[test]
+    fn apply_gain_handles_boundaries_and_clamping() {
+        // 0% is silence.
+        let mut samples = [0.5, -0.5, 0.0];
+        apply_gain(&mut samples, 0.0, false);
+        assert_eq!(samples, [0.0, 0.0, 0.0]);
+
+        // 100% is unity.
+        let mut samples = [0.5, -0.5, 0.25];
+        apply_gain(&mut samples, 1.0, false);
+        assert_eq!(samples, [0.5, -0.5, 0.25]);
+
+        // Gain above the ceiling is clamped to MAX_GAIN and clips.
+        let mut samples = [0.75, -0.75];
+        apply_gain(&mut samples, 10.0, false);
+        assert_eq!(samples, [1.0, -1.0]);
+
+        // Negative gain clamps to silence.
+        let mut samples = [0.5];
+        apply_gain(&mut samples, -1.0, false);
+        assert_eq!(samples, [0.0]);
+
+        // Out-of-range samples are clipped even at unity.
+        let mut samples = [1.5, -1.5];
+        apply_gain(&mut samples, 1.0, false);
+        assert_eq!(samples, [1.0, -1.0]);
+    }
+
+    #[test]
+    fn mute_forces_silence_regardless_of_gain() {
+        let mut samples = [0.5, -0.5];
+        apply_gain(&mut samples, 1.0, true);
+        assert_eq!(samples, [0.0, 0.0]);
+
+        let mut samples = [0.5];
+        apply_gain(&mut samples, MAX_GAIN, true);
+        assert_eq!(samples, [0.0]);
     }
 
     #[test]
@@ -3228,6 +4009,45 @@ mod tests {
             CompositeAlphaMode::Opaque
         );
         assert_eq!(choose_alpha_mode(&[]), CompositeAlphaMode::Auto);
+    }
+
+    #[test]
+    fn bitmap_subtitle_frames_are_detected_and_cropped() {
+        use oxmpeg_core::buffer::Buffer;
+        use oxmpeg_core::frame::FrameData;
+
+        let rgba_frame = |pixels: &[u8], width: u32, height: u32| {
+            let mut frame = Frame::new_video(width, height, PixelFormat::Rgba);
+            if let FrameData::Video(v) = &mut frame.data {
+                v.planes = vec![FramePlane {
+                    buffer: Buffer::from_slice(pixels),
+                    offset: 0,
+                    linesize: width as usize * 4,
+                }];
+            }
+            frame
+        };
+
+        // A 2x1 opaque block at (1, 0) on a 4x2 canvas.
+        let mut canvas = vec![0u8; 4 * 2 * 4];
+        for x in 1..3 {
+            canvas[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let frame = rgba_frame(&canvas, 4, 2);
+        assert!(is_bitmap_frame(&frame));
+        let overlay = bitmap_overlay(&frame)
+            .expect("well-formed frame")
+            .expect("painted canvas");
+        assert_eq!((overlay.width, overlay.height), (2, 1));
+        assert_eq!((overlay.canvas_x, overlay.canvas_y), (1, 0));
+
+        // A fully transparent canvas is a valid erase, not a malformed frame.
+        let frame = rgba_frame(&[0u8; 4 * 2 * 4], 4, 2);
+        assert_eq!(bitmap_overlay(&frame), Some(None));
+
+        // Text carriers are not bitmap frames.
+        let frame = Frame::new_video(0, 0, PixelFormat::None);
+        assert!(!is_bitmap_frame(&frame));
     }
 
     #[derive(Clone, Default)]

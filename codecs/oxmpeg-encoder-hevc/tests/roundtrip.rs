@@ -451,6 +451,50 @@ fn intra_stream_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
 }
 
+/// Slice segmentation (`slices` option) must keep cross-decoder identity:
+/// for every setting Oxmpeg and FFmpeg reconstruct the same pictures, in
+/// display order, for intra-only and IBBP streams (equal frames imply equal
+/// framecrc).
+#[test]
+fn multi_slice_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 4);
+    for (slices, bframes) in [("1", "0"), ("2", "0"), ("4", "0"), ("2", "2")] {
+        let mut b = builder(64, 48);
+        b.options.set("slices", slices);
+        b.options.set("bframes", bframes);
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let stream: Vec<u8> = packets.concat();
+        let decoded = decode_packets(&packets);
+        assert_eq!(decoded.len(), frames.len());
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("slices-{slices}-b{bframes}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(
+                oxmpeg, ffmpeg,
+                "slices={slices} bframes={bframes}: Oxmpeg and FFmpeg decodes differ"
+            );
+        }
+    }
+}
+
+/// A rate-control target is a quota only while the controller can still spend
+/// bits: at the QP floor the encoder is at its maximum quality and the target
+/// becomes a ceiling. Overshooting the target is always a failure.
+fn assert_rate_target(enc: &HevcEncoder, achieved: f64, target: u64, label: &str) {
+    let ratio = achieved / target as f64;
+    let at_floor = enc.current_qp() <= 1;
+    assert!(
+        (0.75..=1.25).contains(&ratio) || (at_floor && ratio < 0.75),
+        "{label}: achieved {achieved:.0} bit/s vs target {target} bit/s \
+         (ratio {ratio:.3}, qp {})",
+        enc.current_qp()
+    );
+}
+
 /// A moving clip: frame `t` is shifted by (2t, t) against frame 0.
 fn moving_clip(width: u32, height: u32, n: usize) -> Vec<Frame> {
     (0..n)
@@ -492,6 +536,29 @@ fn p_slice_multi_frame_roundtrips() {
         let psnr = luma_psnr(&frames[i], frame);
         eprintln!("frame {i}: luma PSNR {psnr:.2} dB");
         assert!(psnr > 25.0, "frame {i}: PSNR {psnr:.2} dB");
+    }
+}
+
+/// The full sub-pel search produces a stream both decoders reconstruct
+/// identically (the option is opt-in, so no quality assertion here).
+#[test]
+fn full_subpel_search_cross_decoder() {
+    let frames = moving_clip(64, 48, 4);
+    let mut b = builder(64, 48);
+    b.options.set("me_subpel", "full");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "subpel-full") {
+        assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
     }
 }
 
@@ -652,6 +719,38 @@ fn sao_improves_or_preserves_psnr() {
             psnr[0],
             psnr[1]
         );
+    }
+}
+
+/// Transform skip: with `tu_depth = 2` the encoder may code 4x4 luma and
+/// chroma residual blocks with `transform_skip_flag = 1`. Every stream must
+/// still reconstruct bit-identically in Oxmpeg's and FFmpeg's decoders.
+#[test]
+fn transform_skip_roundtrips_and_matches_ffmpeg() {
+    let frames = moving_clip(64, 48, 4);
+    for qp in [22i64, 32, 40] {
+        for ts in [false, true] {
+            let mut b = builder(64, 48);
+            b.options.set("qp", qp.to_string());
+            b.options.set("tu_depth", "2");
+            b.options.set("transform_skip", if ts { "1" } else { "0" });
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let packets = encode_frames(&mut enc, &frames);
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), frames.len());
+            let stream: Vec<u8> = packets.concat();
+            let mut oxmpeg = Vec::new();
+            for frame in &decoded {
+                oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+            }
+            let tag = format!("txskip-{qp}-{ts}");
+            if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+                assert_eq!(
+                    oxmpeg, ffmpeg,
+                    "QP {qp} transform_skip={ts}: decoders differ"
+                );
+            }
+        }
     }
 }
 
@@ -827,10 +926,7 @@ fn b_slice_rate_control_hits_target() {
     let total: usize = packets.iter().map(Vec::len).sum();
     let achieved = total as f64 * 8.0 * fps / frames.len() as f64;
     eprintln!("B rate control: target {target}, achieved {achieved:.0}");
-    assert!(
-        (0.75..=1.25).contains(&(achieved / target as f64)),
-        "achieved {achieved:.0} bit/s vs target {target}"
-    );
+    assert_rate_target(&enc, achieved, target, "B rate control");
     let decoded = decode_packets(&packets);
     assert_eq!(decoded.len(), frames.len());
     let stream: Vec<u8> = packets.concat();
@@ -996,11 +1092,9 @@ fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
             enc.current_qp()
         );
         assert_eq!(enc.target_bitrate(), Some(target));
-        // Stated tolerance: within 25% of the target over a short clip.
-        assert!(
-            (0.75..=1.25).contains(&ratio),
-            "achieved {achieved:.0} bit/s vs target {target} bit/s: ratio {ratio:.3}"
-        );
+        // Stated tolerance: within 25% of the target over a short clip, or
+        // below it once the controller sits at the QP floor.
+        assert_rate_target(&enc, achieved, target, "rate control");
         let stream: Vec<u8> = packets.concat();
         let decoded = decode(&stream);
         assert_eq!(decoded.len(), frames.len());
@@ -1106,10 +1200,7 @@ fn vbv_rate_control_hits_target_and_matches_ffmpeg_framecrc() {
     let achieved = total as f64 * 8.0 * fps / frames.len() as f64;
     let ratio = achieved / target as f64;
     eprintln!("vbv rate control: target {target}, achieved {achieved:.0} (ratio {ratio:.3})");
-    assert!(
-        (0.75..=1.25).contains(&ratio),
-        "achieved {achieved:.0} bit/s vs target {target} bit/s: ratio {ratio:.3}"
-    );
+    assert_rate_target(&enc, achieved, target, "vbv rate control");
     let stream: Vec<u8> = packets.concat();
     let decoded = decode(&stream);
     assert_eq!(decoded.len(), frames.len());

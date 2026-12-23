@@ -28,8 +28,6 @@ use crate::mc::mc_part;
 use crate::recon::{FrameBuffer, References};
 use crate::types::*;
 
-const MARGIN: i32 = 64; // (16 << 2) in FFmpeg
-
 /// Native VP8 decoder.
 pub struct Vp8Decoder {
     #[allow(dead_code)]
@@ -82,6 +80,8 @@ impl Vp8Decoder {
             keyframe = info.keyframe,
             width = info.width,
             height = info.height,
+            hscale = info.hscale,
+            vscale = info.vscale,
             invisible = info.invisible,
             "VP8 frame header decoded"
         );
@@ -123,23 +123,9 @@ impl Vp8Decoder {
         let mut mb_grid = vec![MbState::default(); mb_w * mb_h];
         let dummy = MbState::default();
 
-        let mut min_y = -MARGIN;
-        let mut max_y = ((mb_h as i32 - 1) << 6) + MARGIN;
-
         for mb_y in 0..mb_h {
             intra4x4_left = [DC_PRED; 4];
             left_nnz = [0u8; 9];
-            // FFmpeg tightens the MV x-bounds by 64 after every macroblock
-            // column (vp8.c decode_mb_row_no_filter, mv_min.x/mv_max.x -= 64).
-            // Keeping them fixed per row makes large MVs escape the clamp,
-            // corrupting the MV-neighbour predictors for later MBs and
-            // eventually exhausting the header range coder.
-            let mut bounds = MvBounds {
-                min_x: -MARGIN,
-                max_x: ((mb_w as i32 - 1) << 6) + MARGIN,
-                min_y,
-                max_y,
-            };
 
             for mb_x in 0..mb_w {
                 if header_coder.is_end() {
@@ -182,7 +168,7 @@ impl Vp8Decoder {
                     left,
                     top,
                     topleft,
-                    &bounds,
+                    &crate::mb::mv_bounds(mb_w, mb_h, mb_x, mb_y),
                     &mut intra4x4_top,
                     &mut intra4x4_left,
                 );
@@ -238,13 +224,7 @@ impl Vp8Decoder {
                 }
 
                 mb_grid[mb_xy] = mb;
-
-                // FFmpeg: td->mv_bounds.mv_min.x -= 64; td->mv_bounds.mv_max.x -= 64;
-                bounds.min_x -= 64;
-                bounds.max_x -= 64;
             }
-            min_y -= 64;
-            max_y -= 64;
         }
 
         // Loop filter (after all reconstruction, in raster order).
@@ -619,16 +599,8 @@ impl Decoder for Vp8Decoder {
                 Ok(())
             }
             Some(pkt) => {
-                let frame_count = self.frame_count;
                 self.frame_count += 1;
-                match self.decode_frame(pkt.data.data(), pkt.pts) {
-                    Ok(()) => Ok(()),
-                    Err(Error::PatchwelcomeNotImplemented) => {
-                        debug!(frame = frame_count, "VP8: skipping unsupported frame");
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                self.decode_frame(pkt.data.data(), pkt.pts)
             }
         }
     }

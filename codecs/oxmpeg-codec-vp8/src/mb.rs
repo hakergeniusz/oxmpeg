@@ -27,7 +27,7 @@ fn get_submv_prob(left: Mv, top: Mv) -> &'static [u8; 3] {
 }
 
 /// `read_mv_component` from vp8.c (VP8 path).
-fn read_mv_component(c: &mut BoolDecoder<'_>, p: &[u8; 19]) -> i32 {
+pub fn read_mv_component(c: &mut BoolDecoder<'_>, p: &[u8; 19]) -> i32 {
     let mut x = 0i32;
     if c.get_prob(p[0]) {
         for i in 0..3 {
@@ -55,13 +55,78 @@ fn read_mv_component(c: &mut BoolDecoder<'_>, p: &[u8; 19]) -> i32 {
 
 /// `clamp_mv` from vp8.c.
 #[inline]
-fn clamp_mv(bounds: &MvBounds, mv: Mv) -> Mv {
+pub fn clamp_mv(bounds: &MvBounds, mv: Mv) -> Mv {
     let cx = (mv.x as i32).clamp(bounds.min_x, bounds.max_x);
     let cy = (mv.y as i32).clamp(bounds.min_y, bounds.max_y);
     Mv::new(
         cx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         cy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
     )
+}
+
+/// Motion-vector clamping bounds for macroblock (`mb_x`, `mb_y`).
+///
+/// Equivalent to the decoder's incremental bounds: `mv_min/max.x` start at
+/// `-MARGIN` / `((mb_width - 1) << 6) + MARGIN` and shrink by 64 per macroblock
+/// column, and the y bounds do the same per row (`MARGIN` is 64).
+pub fn mv_bounds(mb_width: usize, mb_height: usize, mb_x: usize, mb_y: usize) -> MvBounds {
+    const MARGIN: i32 = 64;
+    MvBounds {
+        min_x: -MARGIN - 64 * mb_x as i32,
+        max_x: ((mb_width as i32 - 1) << 6) + MARGIN - 64 * mb_x as i32,
+        min_y: -MARGIN - 64 * mb_y as i32,
+        max_y: ((mb_height as i32 - 1) << 6) + MARGIN - 64 * mb_y as i32,
+    }
+}
+
+/// The near-MV predictors and their match counts for the current
+/// macroblock (17.2), after the decoder's merge and swap adjustments.
+///
+/// Shared with the encoder, which needs the same values to write exactly the
+/// bits `vp8_decode_mvs` will read. `left`, `top` and `topleft` are the
+/// already-decoded neighbour macroblocks (a zeroed dummy at frame edges).
+pub fn mv_predictors(
+    sign_bias: &[i8; 4],
+    ref_frame: FrameType,
+    left: &MbState,
+    top: &MbState,
+    topleft: &MbState,
+) -> ([Mv; 4], [u8; 4]) {
+    let edges = [top, left, topleft];
+    let mut near_mv = [Mv::new(0, 0); 4];
+    let mut cnt = [0u8; 4];
+    let mut idx = 0usize;
+    let cur_sign_bias = sign_bias[ref_frame.index()];
+
+    for (n, edge) in edges.iter().enumerate() {
+        if edge.ref_frame == FrameType::Current {
+            continue;
+        }
+        let mut mv = edge.mv;
+        if !mv.is_zero() {
+            if cur_sign_bias != sign_bias[edge.ref_frame.index()] {
+                mv = Mv::new(-mv.x, -mv.y);
+            }
+            if n == 0 || mv != near_mv[idx] {
+                idx += 1;
+                near_mv[idx] = mv;
+            }
+            cnt[idx] += 1 + u8::from(n != 2);
+        } else {
+            cnt[0] += 1 + u8::from(n != 2);
+        }
+    }
+
+    // If we have three distinct MVs, merge first and last if they're the same.
+    if cnt[3] != 0 && near_mv[1] == near_mv[3] {
+        cnt[1] += 1;
+    }
+    // Swap near and nearest if necessary.
+    if cnt[2] > cnt[1] {
+        cnt.swap(1, 2);
+        near_mv.swap(1, 2);
+    }
+    (near_mv, cnt)
 }
 
 /// `decode_splitmvs` from vp8.c. Returns the number of pieces decoded.
@@ -138,41 +203,11 @@ pub fn decode_mvs(
     topleft: &MbState,
     bounds: &MvBounds,
 ) {
-    let edges = [top, left, topleft];
-    let mut near_mv = [Mv::new(0, 0); 4];
-    let mut cnt = [0u8; 4];
-    let mut idx = 0usize;
-    let cur_sign_bias = header.sign_bias[mb.ref_frame.index()];
-
-    for (n, edge) in edges.iter().enumerate() {
-        if edge.ref_frame == FrameType::Current {
-            continue;
-        }
-        let mut mv = edge.mv;
-        if !mv.is_zero() {
-            if cur_sign_bias != header.sign_bias[edge.ref_frame.index()] {
-                mv = Mv::new(-mv.x, -mv.y);
-            }
-            if n == 0 || mv != near_mv[idx] {
-                idx += 1;
-                near_mv[idx] = mv;
-            }
-            cnt[idx] += 1 + u8::from(n != 2);
-        } else {
-            cnt[0] += 1 + u8::from(n != 2);
-        }
-    }
+    let (near_mv, cnt) = mv_predictors(&header.sign_bias, mb.ref_frame, left, top, topleft);
 
     mb.partitioning = SPLITMVMODE_NONE;
     if c.get_prob(MODE_CONTEXTS[cnt[0] as usize][0]) {
         mb.mode = MVMODE_MV;
-        if cnt[3] != 0 && near_mv[1] == near_mv[3] {
-            cnt[1] += 1;
-        }
-        if cnt[2] > cnt[1] {
-            cnt.swap(1, 2);
-            near_mv.swap(1, 2);
-        }
 
         if c.get_prob(MODE_CONTEXTS[cnt[1] as usize][1]) {
             if c.get_prob(MODE_CONTEXTS[cnt[2] as usize][2]) {

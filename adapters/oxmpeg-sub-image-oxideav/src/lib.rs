@@ -6,7 +6,7 @@
 //!
 //! # CREDITS.md provenance note
 //!
-//! `oxideav-sub-image` 0.0.9 (MIT, https://github.com/OxideAV/oxideav-sub-image,
+//! `oxideav-sub-image` 0.0.9 (MIT, <https://github.com/OxideAV/oxideav-sub-image>,
 //! author Mark Karpeles) is used as a Cargo dependency only. This adapter
 //! crate is LGPL-2.1-or-later. The upstream crate decodes PGS (`.sup`), DVB
 //! subtitles and VobSub to RGBA video frames; it encodes PGS and DVB
@@ -60,6 +60,46 @@ fn to_w_error(e: oxideav_core::Error) -> Error {
 
 fn time_base(tb: Rational) -> oxideav_core::TimeBase {
     oxideav_core::TimeBase::new(tb.num.max(1) as i64, tb.den.max(1) as i64)
+}
+
+/// Rebuild `.sup` record headers around a bare PGS segment stream.
+///
+/// PGS reaches a decoder in two shapes: raw `.sup` records (`"PG"` + PTS +
+/// DTS + type + size + body) as read from a `.sup` file, or the bare segment
+/// stream (`type` + size + body) a container like Matroska or MPEG-TS carries.
+/// The upstream decoder only parses the `.sup` form, so wrap each bare
+/// segment with a record header, stamping it with the packet timestamp in
+/// the 90 kHz PGS clock. Data that already starts with `"PG"` is passed
+/// through unchanged.
+fn pgs_packet_data(data: &[u8], pts: i64, tb: Rational) -> Vec<u8> {
+    if data.starts_with(b"PG") {
+        return data.to_vec();
+    }
+    let pts_90k = if pts == NOPTS || pts < 0 || tb.num <= 0 || tb.den <= 0 {
+        0u32
+    } else {
+        // seconds = pts * num / den, then * 90 kHz.
+        ((pts as i128 * tb.num as i128 * 90_000) / tb.den as i128).clamp(0, u32::MAX as i128) as u32
+    };
+    let mut out = Vec::with_capacity(data.len() + 13 * 4);
+    let mut cur = 0;
+    while cur + 3 <= data.len() {
+        let seg_type = data[cur];
+        let size = u16::from_be_bytes([data[cur + 1], data[cur + 2]]) as usize;
+        let end = cur + 3 + size;
+        if end > data.len() {
+            // Truncated trailing segment: keep what parses.
+            break;
+        }
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts_90k.to_be_bytes());
+        out.extend_from_slice(&pts_90k.to_be_bytes());
+        out.push(seg_type);
+        out.extend_from_slice(&(size as u16).to_be_bytes());
+        out.extend_from_slice(&data[cur + 3..end]);
+        cur = end;
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,7 +255,11 @@ impl WDecoder for OxideavBitmapSubtitleDecoder {
         self.drain_frames()?;
         match packet {
             Some(pkt) => {
-                let mut op = OPacket::new(0, time_base(self.tb), pkt.data.data().to_vec());
+                let data = match self.kind {
+                    BitmapKind::Pgs => pgs_packet_data(pkt.data.data(), pkt.pts, self.tb),
+                    _ => pkt.data.data().to_vec(),
+                };
+                let mut op = OPacket::new(0, time_base(self.tb), data);
                 if pkt.pts != NOPTS {
                     op.pts = Some(pkt.pts);
                 }
@@ -497,6 +541,50 @@ mod tests {
             }];
         }
         frame
+    }
+
+    #[test]
+    fn pgs_container_segments_are_wrapped_back_into_sup_records() {
+        // A container (Matroska) strips the `.sup` record headers and stores
+        // just the segment stream; the decoder must still see the records.
+        let sup = oxideav_sub_image::pgs::build_demo_display_set(
+            (4, 2),
+            (2, 1),
+            (1, 1),
+            &[(1, [0x22, 0x44, 0x66, 0xFF])],
+            &[1, 1],
+        );
+        let mut bare = Vec::new();
+        let mut cur = 0;
+        while cur + 13 <= sup.len() {
+            let size = u16::from_be_bytes([sup[cur + 11], sup[cur + 12]]) as usize;
+            let end = cur + 13 + size;
+            if end > sup.len() {
+                break;
+            }
+            bare.extend_from_slice(&sup[cur + 10..end]); // type + size + body
+            cur = end;
+        }
+        assert!(!bare.starts_with(b"PG"), "fixture must be headerless");
+
+        let mut params = WParams::new(CodecId::SubPgs, MediaType::Subtitle);
+        params.time_base = Rational::new(1, 1000);
+        let mut dec = OxideavBitmapSubtitleDecoder::new(params, BitmapKind::Pgs).unwrap();
+        let mut pkt = WPacket::from_slice(&bare);
+        pkt.pts = 1_500; // 1.5 s in the 1/1000 time base
+        dec.send_packet(Some(&pkt)).unwrap();
+        let frame = dec.receive_frame().unwrap();
+        assert_eq!(frame.pts, 1_500);
+        assert_eq!(frame.video().unwrap().width, 4);
+        assert_eq!(frame.video().unwrap().height, 2);
+
+        // The rebuilt header carries the 90 kHz timestamp.
+        let rebuilt = pgs_packet_data(&bare, 1_500, Rational::new(1, 1000));
+        assert_eq!(&rebuilt[..2], b"PG");
+        let pts_90k = u32::from_be_bytes([rebuilt[2], rebuilt[3], rebuilt[4], rebuilt[5]]);
+        assert_eq!(pts_90k, 135_000);
+        // Already-wrapped data is passed through untouched.
+        assert_eq!(pgs_packet_data(&sup, 0, Rational::new(1, 1000)), sup);
     }
 
     #[test]

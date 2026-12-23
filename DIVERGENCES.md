@@ -71,8 +71,10 @@ is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
 encoder delay and padding, then trims via `trim_start`/`trim_end` on
 packets. Symphonia's MP4 demuxer does not natively support gapless, so
 this is handled in the oxmpeg adapter layer. Sample count difference vs
-FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container),
-no trimming is applied (same as before).
+FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container) the
+only priming signal is FAAC's version string in the first frame's fill
+element; the decoder trims one AAC frame for it exactly like FFmpeg's
+`decode_fill` (`avci->skip_samples = 1024`).
 
 ## Decoder Implementation Differences
 
@@ -159,6 +161,11 @@ read and write positions.
 buffering is invalidated on seek/flush. Write buffering flushes on seek
 or explicit `flush()` call. The two buffers are never active simultaneously
 in practice (a given `BufferedIo` is used for either reading or writing).
+`BufferedIo::seek()` also flushes pending writes first and, on a non-seekable
+sink, can only seek within the read buffer. FFmpeg's `avio_seek()` can
+reposition inside the pending write buffer without flushing, so its muxers
+may patch a size field that has not been written out yet; the Wave64 muxer
+sidesteps that by writing chunks with known sizes directly (`w64.rs`).
 
 ## Probe and Registry
 
@@ -181,6 +188,21 @@ as a tie-breaker when probe scores are equal.
 **Oxmpeg**: Same scores. The symphonia WAV demuxer replicates FFmpeg's exact
 probe scoring including the ACT demuxer conflict avoidance.
 
+## WAV / RIFF Containers
+
+### RIFX muxing
+
+**FFmpeg**: The WAV demuxer accepts RIFX (big-endian RIFF), but the WAV muxer
+rejects big-endian PCM codecs ("Codec pcm_s16be not supported in WAVE
+format"), so FFmpeg cannot produce RIFX.
+
+**Oxmpeg**: The WAV muxer writes RIFX when the stream codec is a big-endian
+PCM variant (`pcm_s16be`, `pcm_s24be`, `pcm_s32be`, `pcm_f32be`,
+`pcm_f64be`): big-endian magic, chunk sizes and fmt fields. RIFX cannot be
+combined with the RF64 options because the ds64 extension is defined for
+RIFF only. RIFF output for little-endian codecs is unchanged and remains
+byte-identical to FFmpeg.
+
 ## Timestamp Handling
 
 ### Negative timestamps
@@ -192,6 +214,27 @@ probe scoring including the ACT demuxer conflict avoidance.
 when passing timestamps to symphonia, we cast `i64` to `u64` which wraps
 negative values. This could cause issues for files with negative DTS, but
 is safe for typical audio files.
+
+## Ogg Chained Links
+
+### Multistream chained Ogg files
+
+**FFmpeg**: when a new link's BOS page carries an unknown serial,
+`ogg_replace_stream()` only supports files with a single logical stream and
+otherwise reports "Changing stream parameters in multistream ogg" and stops
+demuxing (`AVERROR_PATCHWELCOME`). Single-stream links are replaced in place
+and their timestamps continue through `av_read_frame()`.
+
+**Oxmpeg**: each BOS page of a new link is mapped onto the existing stream
+slot with the same codec, so a chained file whose links share their stream
+layout is demuxed to the end while the stream list from `read_header()` stays
+valid. Timestamps continue across the link boundary: when a link restarts its
+granule timeline at zero, its packets are shifted by the previous link's
+duration. A link whose codec cannot be mapped onto an open stream is rejected,
+as in FFmpeg.
+
+**Impact**: multistream chained files return all packets instead of stopping
+at the second link. Single-stream chained files stay bit-exact with FFmpeg.
 
 ## Exp-Golomb Overflow Behavior
 
@@ -277,6 +320,22 @@ decodes the video and checksums the raw YUV output.
 (matching FFmpeg's decode behavior). Audio streams use packet passthrough mode
 (matching FFmpeg's `-c copy`). The output format matches FFmpeg's header lines
 (`#codec_id 0: rawvideo`, `#dimensions 0: WxH`, `#sar 0: N/D`).
+
+### Error concealment (damaged streams)
+
+**FFmpeg**: `ff_er_frame_end()` marks undecoded/errored MBs, guesses motion
+vectors from the neighbors (`guess_mv`), reconstructs each concealed MB through
+the normal inter path against `ref_list[0][0]`, falls back to intra DC
+prediction when no reference exists, and applies its own block filter.
+
+**Oxmpeg**: Fills undecoded MBs by copying the co-located MB of the first L0
+(or L1) reference with a zero motion vector, or with a DC fill from decoded
+neighbors when there is no usable reference. Field pictures are skipped,
+matching FFmpeg. There is no MV guessing and no ER block filter.
+
+**Impact**: On damaged test streams the concealed output is not bit-identical
+to FFmpeg's, but measured luma PSNR against the pristine decode is equal or
+higher on every tested vector.
 
 ## Adler-32 Checksum
 
@@ -412,4 +471,141 @@ FFmpeg.
 **Impact**: Cameras writing non-standard sampling grids (e.g. 2x2 luma
 with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
 repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
-variant in `PixelFormat`); the JPEG color range is still reported.DIV_EOF_9
+variant in `PixelFormat`); the JPEG color range is still reported.
+
+## MXF
+
+### Seeking fallbacks
+
+**FFmpeg**: `mxf_read_seek()` falls back to a rudimentary byte seek based on
+`AVFormatContext.bit_rate` when the file has no IndexTable, and can resume a
+partially read clip-wrapped KLV from any partition it scanned.
+
+**Oxmpeg**: The IndexTable path is ported, but the byte-seek fallback returns
+`PatchwelcomeNotImplemented` because the demuxer has no bit-rate estimate.
+Clip-wrapped continuation only works for the first essence partition seen
+during the forward header scan.
+
+**Impact**: Seeking works for index-bearing files (the common case) within
+the first essence partition; index-less files fail to seek instead of
+seeking approximately.
+
+DIV_EOF_9
+## PGS bitmap subtitle decoder
+
+**FFmpeg**: `libavcodec/pgssubdec.c` emits an `AVSubtitle` with up to two
+paletted (`AV_PIX_FMT_PAL8`) rectangles per object, each carrying its own
+256-entry palette, x/y placement and `end_display_time = UINT32_MAX` (PGS
+has no explicit end time; the next display set replaces or clears it).
+
+**Oxmpeg**: `oxmpeg-codec-pgs` (`pgssub`, priority 100) follows the same
+segment state machine, palette mathematics and RLE quirks, but the
+`Decoder` trait returns video `Frame`s, so it composites the rectangles
+source-over onto a transparent RGBA canvas of the PCS dimensions. The
+placement is encoded in the composite; `Frame::duration` is 0 (unknown)
+because PGS carries no end timestamp. `oxmpeg-format-sup-demux` registers
+the `sup` demuxer from `libavformat/supdec.c` and emits one raw-segment
+packet per `.sup` record.
+
+**Safety divergences**: the decoder rejects truncated palette entries and
+malformed short PCS/WDS bodies that FFmpeg would read past the segment
+end into packet padding or the next segment; it caps canvas/object axes at
+8192 (FFmpeg only validates against the PCS dimensions and `max_pixels`).
+Whole `PG`-framed packets are also accepted directly as a superset of the
+raw-segment packet form. Segment errors are logged and ignored by default
+and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
+bit (8), matching FFmpeg's default `decode()` behavior.
+## ASF (WMV/WMA) demuxer
+
+### Stream aspect ratio
+
+**FFmpeg**: Applies `AspectRatioX`/`AspectRatioY` metadata and payload
+extension `0x54` to `AVStream.sample_aspect_ratio`.
+
+**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so the values are
+parsed (to keep the object cursor in sync) and dropped. Pixel dimensions
+are unaffected.
+
+### Language codes
+
+**FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
+`ff_convert_lang_to()` (e.g. `en` -> `eng`).
+
+**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
+metadata.
+
+### Attached pictures and ID3 tags in metadata
+
+**FFmpeg**: `WM/Picture` byte arrays become attached-picture streams and
+`ID3` byte arrays are parsed as ID3v2 tags (`ff_asf_handle_byte_array()`).
+
+**Oxmpeg**: Byte-array metadata values are skipped; only text and numeric
+tags are kept.
+
+### Missing pts
+
+**FFmpeg**: The ASF demuxer returns packets with only a dts for most
+streams; `compute_pkt_fields()` in avformat fills in `pts = dts` afterwards.
+
+**Oxmpeg**: There is no post-processing layer, so the demuxer itself fills
+a missing pts from the dts before returning the packet. The packets a
+caller sees are the same.
+
+## ASF (WMV/WMA) muxer
+
+### Language list and extended stream properties
+
+**FFmpeg**: Writes a Language List Object inside the Header Extension and one
+Extended Stream Properties Object per stream when any stream carries a
+language tag.
+
+**Oxmpeg**: Not written; the Header Extension Object is empty. Stream
+language metadata is dropped on muxing.
+
+### Aspect ratio metadata
+
+**FFmpeg**: Writes `AspectRatioX`/`AspectRatioY` metadata entries for video
+streams with a sample aspect ratio.
+
+**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so nothing is written.
+
+### Chapters (ASF marker object)
+
+**FFmpeg**: Chapters become an ASF Marker Object in the header.
+
+**Oxmpeg**: `set_chapters()` is not implemented by the ASF muxer; chapters are
+ignored.
+
+### Non-seekable output
+
+**FFmpeg**: The `asf` muxer leaves the placeholder sizes in the header and
+appends an end-of-stream chunk; the `asf_stream` muxer wraps packets in
+streaming chunks.
+
+**Oxmpeg**: The header is only rewritten when the output is seekable; on a
+pipe the placeholder sizes stay and the broadcast flag is set. The
+`asf_stream` variant and its chunk wrapper are not provided.
+
+### Creation time
+
+**FFmpeg**: Uses the `creation_time` metadata tag when present.
+
+**Oxmpeg**: Always writes the Unix epoch as the creation time.
+
+## Theora decoder (keyframe milestone)
+
+**FFmpeg**: `libavcodec/vp3.c` decodes VP3/VP4/Theora, including inter frames,
+and outputs the coded frame with crop metadata (`frame->crop_*` set from the
+identification header's visible area and offsets).
+
+**Oxmpeg**: `oxmpeg-codec-theora` ports the Theora keyframe (intra) path from
+`vp3.c`/`vp3dsp.c`. Inter frames are detected and skipped as unsupported
+instead of being decoded incorrectly. The output frame is cropped to the
+visible area, so `Frame` dimensions are the visible dimensions rather than the
+coded (macroblock-aligned) ones. Pre-alpha3 bitstreams (`version < 0x030200`),
+which use the old flipped frame layout, are rejected.
+
+**Safety divergences**: a zero run that would touch `num_coded_frags[64]`
+(one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
+block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
+127; an invalid Huffman code returns `InvalidData` instead of reading garbage.
