@@ -11,11 +11,14 @@ pub mod muxer;
 // VP8X canvas size, an ARGB pixel format and a 1/1000 time base, and
 // each ANMF payload is emitted as one packet (first packet key, pts
 // accumulated from the clamped frame durations). The ANIM background
-// colour is not put into extradata and the loop count is not repeated,
-// matching FFmpeg's demuxer defaults (`usebgcolor=0`, `ignore_loop=1`).
-// ICCP, EXIF and XMP chunks are exposed as packet side data on the first
-// packet (`IccProfile`, `Exif`), mirroring FFmpeg's coded side data; the
-// XMP text is additionally put into the animated stream metadata.
+// colour is passed to the decoder in extradata (BGRA file order), which
+// is what FFmpeg's webp_anim demuxer does with `usebgcolor=1`; we always
+// enable it so the canvas and dispose-to-background rects use the colour
+// the file declares (FFmpeg defaults to 0 and ignores it). The loop
+// count is not repeated, matching `ignore_loop=1`. ICCP, EXIF and XMP
+// chunks are exposed as packet side data on the first packet
+// (`IccProfile`, `Exif`), mirroring FFmpeg's coded side data; the XMP
+// text is additionally put into the animated stream metadata.
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_codec::decoder::CodecParameters;
@@ -122,6 +125,8 @@ struct HeaderInfo {
     pixel_format: PixelFormat,
     animated: bool,
     frames: Vec<AnimFrameInfo>,
+    /// ANIM background colour, BGRA file order.
+    background: Option<[u8; 4]>,
     iccp: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
@@ -140,6 +145,7 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
     let mut alpha_supported = false;
     let mut vp8x_flags: u8 = 0;
     let mut frames: Vec<AnimFrameInfo> = Vec::new();
+    let mut background: Option<[u8; 4]> = None;
     let mut iccp: Option<Vec<u8>> = None;
     let mut exif: Option<Vec<u8>> = None;
     let mut xmp: Option<Vec<u8>> = None;
@@ -185,6 +191,9 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
                     pos: offset as i64,
                 });
             }
+            b"ANIM" if background.is_none() && payload.len() >= 6 => {
+                background = Some([payload[0], payload[1], payload[2], payload[3]]);
+            }
             b"ICCP" if iccp.is_none() => {
                 iccp = Some(payload.to_vec());
             }
@@ -228,6 +237,7 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
         pixel_format,
         animated,
         frames,
+        background,
         iccp,
         exif,
         xmp,
@@ -272,6 +282,14 @@ impl Demuxer for WebpDemuxer {
         params.width = info.width;
         params.height = info.height;
         params.pixel_format = info.pixel_format;
+        if info.animated
+            && let Some(background) = info.background
+        {
+            // Same 4-byte BGRA extradata FFmpeg's webp_anim demuxer writes
+            // when usebgcolor is enabled: the decoder fills the canvas and
+            // dispose-to-background rects with this colour.
+            params.extradata = background.to_vec();
+        }
 
         let mut stream = Stream::new(0, params);
         stream.time_base = if info.animated {
@@ -445,6 +463,68 @@ mod tests {
         assert_eq!(info.frames[1].duration, 150);
         assert_eq!(info.frames[0].len, 16);
         assert!(info.frames[1].pos > info.frames[0].pos);
+        // ANIM background is kept in BGRA file order for extradata.
+        assert_eq!(info.background, Some([0x30, 0x20, 0x10, 0xFF]));
+    }
+
+    /// Seekable in-memory I/O so the demuxer runs without a file.
+    struct MemIo {
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl oxmpeg_format::io::IoContext for MemIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.buf.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::InvalidArgument.with_context("read-only test IO"))
+        }
+
+        fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
+            self.pos = match pos {
+                std::io::SeekFrom::Start(p) => p as usize,
+                std::io::SeekFrom::Current(d) => (self.pos as i64 + d) as usize,
+                std::io::SeekFrom::End(d) => (self.buf.len() as i64 + d) as usize,
+            };
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.buf.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn read_header_exposes_anim_background_as_extradata() {
+        let mut vp8x = vec![VP8X_FLAG_ANIMATION, 0, 0, 0];
+        vp8x.extend_from_slice(&30u32.to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&20u32.to_le_bytes()[..3]);
+        // ANIM background BGRA 30 20 10 FF, loop count 0.
+        let anim = [0x30u8, 0x20, 0x10, 0xFF, 0, 0];
+        let data = riff(&[
+            (b"VP8X", &vp8x),
+            (b"ANIM", &anim),
+            (b"ANMF", &anmf_payload(100)),
+        ]);
+        let mut io = BufferedIo::new(Box::new(MemIo { buf: data, pos: 0 }));
+        let header = WebpDemuxer::new().read_header(&mut io).unwrap();
+        let params = &header.streams[0].codec_params;
+        assert_eq!(params.codec_id, CodecId::WebpAnim);
+        // The decoder reads extradata as BGRA and converts it to ARGB.
+        assert_eq!(params.extradata, vec![0x30, 0x20, 0x10, 0xFF]);
     }
 
     #[test]

@@ -1,0 +1,24 @@
+[package]
+name = "oxmpeg-format-concat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Concat demuxer for oxmpeg (ffconcat playlist)"
+
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-codec = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+
+[lints]
+workspace = true
