@@ -925,6 +925,11 @@ fn stream_type_to_codec(
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
         stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
         stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
+        // Caption service descriptor (0x86) on PRIVATE_DATA stream type:
+        // derive codec from the descriptor rather than defaulting to None.
+        stream_type::PRIVATE_DATA if reg_desc == u32::from(descriptor::CAPTION_SERVICE) => {
+            (CodecId::SubSrt, MediaType::Subtitle)
+        }
         _ => (CodecId::None, MediaType::Data),
     }
 }

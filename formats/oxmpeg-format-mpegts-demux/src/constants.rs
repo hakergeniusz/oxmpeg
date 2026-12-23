@@ -92,6 +92,7 @@ pub mod stream_type {
     /// ANSI/SCTE 35 splice info section (`STREAM_TYPE_SCTE_DATA_SCTE_35` in
     /// `mpegts.h`). Shares the value 0x86 with the ATSC caption service
     /// descriptor tag, but is a stream type, not a caption stream.
+    #[allow(dead_code)]
     pub const SCTE_35: u8 = 0x86;
     /// HLS sample-encryption types (`HLS_SAMPLE_ENC_types` in `mpegts.c`).
     pub const HLS_SE_VIDEO_H264: u8 = 0xdb;
