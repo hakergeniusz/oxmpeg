@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn muxer_writes_aifc_for_every_compressed_codec() {
+    fn muxer_writes_aifc_for_every_tagged_codec() {
         for (codec_id, tag) in [
             (CodecId::PcmS16le, b"sowt"),
             (CodecId::PcmF32be, b"fl32"),

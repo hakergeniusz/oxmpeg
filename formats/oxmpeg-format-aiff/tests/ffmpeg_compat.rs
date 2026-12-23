@@ -79,6 +79,34 @@ const VARIANTS: &[Variant] = &[
         probe_name: "pcm_mulaw",
         aifc_tag: Some("ulaw"),
     },
+    Variant {
+        codec_id: CodecId::PcmS8,
+        ff_codec: "pcm_s8",
+        raw_format: "s8",
+        probe_name: "pcm_s8",
+        aifc_tag: None,
+    },
+    Variant {
+        codec_id: CodecId::PcmS24be,
+        ff_codec: "pcm_s24be",
+        raw_format: "s24be",
+        probe_name: "pcm_s24be",
+        aifc_tag: None,
+    },
+    Variant {
+        codec_id: CodecId::PcmS32be,
+        ff_codec: "pcm_s32be",
+        raw_format: "s32be",
+        probe_name: "pcm_s32be",
+        aifc_tag: None,
+    },
+    Variant {
+        codec_id: CodecId::PcmU8,
+        ff_codec: "pcm_u8",
+        raw_format: "u8",
+        probe_name: "pcm_u8",
+        aifc_tag: Some("raw "),
+    },
 ];
 
 /// Per-test temporary directory, removed on drop.
@@ -172,34 +200,44 @@ fn demux_file_with_stream(path: &str) -> (Vec<u8>, Stream) {
     (data, stream)
 }
 
+/// Encode the deterministic PCM source with FFmpeg into `out_name`, forcing
+/// the raw `out_format` when given (otherwise the container follows the file
+/// extension), and return the written path.
+fn ffmpeg_encode(dir: &TempDir, codec: &str, out_name: &str, out_format: Option<&str>) -> String {
+    let raw = dir.path("src.pcm");
+    std::fs::write(&raw, pcm_s16()).unwrap();
+    let out = dir.path(out_name);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-i",
+        raw.as_str(),
+    ]);
+    if let Some(format) = out_format {
+        cmd.args(["-f", format]);
+    }
+    let status = cmd.args(["-c:a", codec, out.as_str()]).status().unwrap();
+    assert!(status.success(), "ffmpeg encode {codec}");
+    out
+}
+
 /// Encode the deterministic PCM source into `variant`'s sample format and
 /// return the raw payload bytes.
 fn encode_payload(dir: &TempDir, variant: &Variant) -> Vec<u8> {
-    let raw = dir.path("src.pcm");
-    std::fs::write(&raw, pcm_s16()).unwrap();
-    let out = dir.path(&format!("src.{}", variant.raw_format));
-    let status = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-i",
-            raw.as_str(),
-            "-c:a",
-            variant.ff_codec,
-            "-f",
-            variant.raw_format,
-            out.as_str(),
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "ffmpeg encode {}", variant.ff_codec);
+    let out = ffmpeg_encode(
+        dir,
+        variant.ff_codec,
+        &format!("src.{}", variant.raw_format),
+        Some(variant.raw_format),
+    );
     std::fs::read(&out).unwrap()
 }
 
@@ -256,31 +294,7 @@ fn demuxer_reads_ffmpeg_aiff() {
         return;
     }
     let dir = TempDir::new("demux");
-    let pcm_le = pcm_s16();
-    let raw = dir.path("raw.pcm");
-    std::fs::write(&raw, &pcm_le).unwrap();
-    let path = dir.path("ffmpeg.aiff");
-
-    let status = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-i",
-            raw.as_str(),
-            "-c:a",
-            "pcm_s16be",
-            path.as_str(),
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let path = ffmpeg_encode(&dir, "pcm_s16be", "ffmpeg.aiff", None);
 
     let expected = run(Command::new("ffmpeg").args([
         "-v",
@@ -297,37 +311,7 @@ fn demuxer_reads_ffmpeg_aiff() {
 }
 
 #[test]
-fn ffmpeg_reads_sowt_aifc() {
-    if !ffmpeg_available() {
-        return;
-    }
-    let dir = TempDir::new("sowt");
-    let pcm = pcm_s16();
-    let path = dir.path("sowt.aiff");
-    mux_file(&path, CodecId::PcmS16le, &pcm);
-
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[8..12], b"AIFC");
-
-    let probe = run(Command::new("ffprobe").args([
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_name,sample_rate,channels",
-        "-of",
-        "default=nw=1",
-        path.as_str(),
-    ]));
-    let probe = String::from_utf8_lossy(&probe);
-    assert!(probe.contains("codec_name=pcm_s16le"), "{probe}");
-
-    let decoded =
-        run(Command::new("ffmpeg").args(["-v", "error", "-i", path.as_str(), "-f", "s16le", "-"]));
-    assert_eq!(decoded, pcm, "ffmpeg-decoded sowt PCM differs");
-}
-
-#[test]
-fn ffmpeg_reads_every_muxed_aifc_variant() {
+fn ffmpeg_reads_every_muxed_variant() {
     if !ffmpeg_available() {
         return;
     }
@@ -343,9 +327,11 @@ fn ffmpeg_reads_every_muxed_aifc_variant() {
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(&bytes[8..12], b"AIFC", "{}", variant.probe_name);
             assert_eq!(&bytes[12..16], b"FVER", "{}", variant.probe_name);
-            assert!(
-                bytes.windows(4).any(|w| w == tag.as_bytes()),
-                "{}: missing compression tag {tag}",
+            assert_eq!(&bytes[24..28], b"COMM", "{}", variant.probe_name);
+            assert_eq!(
+                &bytes[50..54],
+                tag.as_bytes(),
+                "{}: wrong compression tag",
                 variant.probe_name
             );
         } else {
@@ -391,35 +377,13 @@ fn ffmpeg_reads_every_muxed_aifc_variant() {
 }
 
 #[test]
-fn demuxer_reads_every_ffmpeg_aifc_variant() {
+fn demuxer_reads_every_ffmpeg_variant() {
     if !ffmpeg_available() {
         return;
     }
     for variant in VARIANTS {
         let dir = TempDir::new(&format!("demux-{}", variant.raw_format));
-        let raw = dir.path("src.pcm");
-        std::fs::write(&raw, pcm_s16()).unwrap();
-        let path = dir.path("ffmpeg.aiff");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "s16le",
-                "-ar",
-                "44100",
-                "-ac",
-                "2",
-                "-i",
-                raw.as_str(),
-                "-c:a",
-                variant.ff_codec,
-                path.as_str(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success(), "ffmpeg encode {}", variant.ff_codec);
+        let path = ffmpeg_encode(&dir, variant.ff_codec, "ffmpeg.aiff", None);
 
         // `-c:a copy -f <raw>` emits the raw SSND payload, so it is exactly
         // what a container demuxer must hand out (no decode, no conversion).
