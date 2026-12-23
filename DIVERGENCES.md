@@ -125,9 +125,9 @@ tail trimmed.
 **FFmpeg**: Internal Vorbis decoder compiled with platform-specific float
 instruction scheduling.
 
-**Oxmpeg**: Symphonia's Vorbis decoder is pure Rust. Produces ~140 dB SNR
-vs FFmpeg - only the last bit of IEEE 754 mantissa differs. Functionally
-bitexact.
+**Oxmpeg**: Symphonia's Vorbis decoder is pure Rust. It produces ~140 dB SNR
+vs FFmpeg: only the last bit of the IEEE 754 mantissa differs, so the output
+is functionally bitexact.
 
 ### Lossy codec output format
 
@@ -514,6 +514,7 @@ Whole `PG`-framed packets are also accepted directly as a superset of the
 raw-segment packet form. Segment errors are logged and ignored by default
 and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
+
 ## ASF (WMV/WMA) demuxer
 
 ### Stream aspect ratio

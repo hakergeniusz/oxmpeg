@@ -48,7 +48,7 @@
 
 **Target: smooth 1080p24 playback with A/V sync ≤ ±40ms. ACHIEVED.**
 
-Measured on player v0.1.1 (wgpu+winit, ffplay pts_drift clock; the workspace is now v0.2.0):
+Measured on player v0.1.1 (wgpu+winit, ffplay pts_drift clock; the workspace is now v0.3.0):
 - 24.0fps steady, 0 frame drops on 1080p H.264 @ 23.976fps
 - A/V sync drift: <40ms (within ffplay's correction threshold)
 - GPU YUV→RGB via WGSL shader (BT.601/709, MPEG/JPEG range)
@@ -82,8 +82,6 @@ Remaining optimizations:
 
 ## Testing gaps
 
-- [x] **ALAC decode test** - tested via FFmpeg-generated M4A
-- [x] **ADPCM decode test** - tests added (gracefully skip on symphonia metadata limitation)
 - [x] **Opus multistream (surround)** - landed as `10a2f8c`: mapping families 0/1/255 in `adapters/oxmpeg-symphonia/src/opus.rs` (`rusty_opus::multistream::OpusMSDecoder`)
 - [ ] **Big-endian PCM through symphonia** - untested (we have no BE test files running through symphonia path)
 - [ ] **MKV with multiple audio tracks** - test stream_index handling in symphonia demuxer

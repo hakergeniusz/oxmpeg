@@ -12,6 +12,8 @@ Mark Karpeles) is used as a Cargo dependency only. This adapter crate is LGPL-2.
 later. The upstream crate decodes PGS (`.sup`), DVB subtitles and VobSub to RGBA video
 frames; it encodes PGS and DVB subtitles. VobSub encoding does not exist upstream.
 PGS uses `CodecId::SubPgs` (name `pgs_oxideav`, priority 50), VobSub uses
+`CodecId::SubDvdSubtitle` (name `vobsub_oxideav`, priority 40) and DVB
+subtitles use `CodecId::SubDvbSubtitle`.
 
 ## API
 

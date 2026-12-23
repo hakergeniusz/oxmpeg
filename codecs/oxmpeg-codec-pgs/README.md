@@ -12,6 +12,8 @@ rectangles source-over onto a transparent RGBA canvas of the PCS size, which is 
 shape oxmpeg's `Decoder` trait (returning `Frame`s) and the existing `oxideav-sub-image`
 adapter use. Palette math, RLE quirks, epoch caching, ODS fragmentation and error
 tolerance follow pgssubdec.c; see `decoder.rs` for the exact contract and the documented
+divergences (PG-framed `.sup` packets accepted, canvas dimension cap, truncated
+palette entries rejected).
 
 ## API
 
