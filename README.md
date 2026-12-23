@@ -20,8 +20,7 @@ Release assets for Linux and Windows are on the
 **Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64:
 
 ```sh
-tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz
-install -m755 oxmpeg-0.5.0-linux-x86_64/bin/oxmpeg-* ~/.local/bin/
+tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz && install -m755 bin/oxmpeg-* ~/.local/bin/
 ```
 
 **Windows** - `oxmpeg-0.5.0-windows-x86_64.zip`, or run the
@@ -46,6 +45,9 @@ oxmpeg-cli -i input.mp4 -show_format -show_streams -of json  # ffprobe-style JSO
 cat in.wav | oxmpeg-cli -i - -f wav -                        # pipe stdin to stdout
 ```
 
+Not a drop-in FFmpeg replacement; performance is well behind C FFmpeg per
+[STATUS.md](STATUS.md) and [PERF_PROFILE.md](PERF_PROFILE.md).
+
 `oxmpeg-play input.mkv` opens the player: wgpu rendering, ffplay-style A/V sync,
 subtitles, chapters and seeking.
 
@@ -55,7 +57,7 @@ subtitles, chapters and seeking.
   full vector suites; AV1 FATE 4/4 through the rav1d adapter.
 - **Encoders**: native H.264, HEVC, VP9, AAC-LC, MP2 and lossless WebP, plus
   rav1e (AV1), rusty-opus (Opus) and vorbis-enc adapters.
-- **Containers**: 40+ formats, from MP4/MOV, Matroska/WebM, MPEG-TS and WAV to
+- **Containers**: 54 formats, from MP4/MOV, Matroska/WebM, MPEG-TS and WAV to
   Ogg, FLV, AVI, MXF, HLS and raw video. Full list:
   [support matrix](SUPPORT_MATRIX.md).
 - **Bitstream filters**: H.264/HEVC MP4 to Annex B, VP9 superframe merge/split,
