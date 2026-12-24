@@ -61,11 +61,17 @@ impl WebVttDemuxer {
             {
                 continue;
             }
-            // The keyword is the whole first line: a cue identifier like
-            // "STYLE1" is not a STYLE block.
-            if cue.lines().next() == Some("STYLE") {
-                // Keep the CSS after the "STYLE" keyword line.
-                if let Some(style) = cue.split_once('\n').map(|(_, rest)| rest.trim())
+            // The keyword is the whole first line (plus optional trailing
+            // spaces/tabs): a cue identifier like "STYLE1" is not a STYLE
+            // block.
+            if cue
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim_end_matches([' ', '\t']) == "STYLE")
+            {
+                // Keep the CSS after the "STYLE" keyword line, preserving
+                // indentation on its first line.
+                if let Some(style) = cue.split_once('\n').map(|(_, rest)| rest.trim_end())
                     && !style.is_empty()
                 {
                     self.styles.push(style.to_string());
@@ -176,10 +182,13 @@ impl Demuxer for WebVttDemuxer {
         let mut stream = Stream::new(0, params);
         stream.time_base = MS_TIME_BASE;
         if !self.styles.is_empty() {
-            // Join with a single newline (CSS concatenation): a blank line
-            // inside the metadata would terminate a `STYLE` block on re-demux
-            // and drop every cue after it.
-            stream.metadata.set("webvtt_style", self.styles.join("\n"));
+            // Join with a blank line, which ends a WebVTT block and therefore
+            // cannot occur inside a `STYLE` block's CSS. Single newlines in
+            // multi-line CSS stay intact, and the muxer splits on the blank
+            // line to emit one `STYLE` block per original block.
+            stream
+                .metadata
+                .set("webvtt_style", self.styles.join("\n\n"));
         }
 
         Ok(DemuxerHeader {
@@ -361,6 +370,21 @@ mod tests {
             streams[0].metadata.get("webvtt_style"),
             Some("::cue { color: red }")
         );
+    }
+
+    #[test]
+    fn style_keyword_accepts_trailing_spaces_and_tabs() {
+        let data = b"WEBVTT\n\nSTYLE \t\n::cue { color: red }\n\n\
+                     00:01.000 --> 00:02.000\nx\n\n\
+                     00:03.000 --> 00:04.000\ny\n";
+        let (streams, packets) = demux(data);
+        assert_eq!(
+            streams[0].metadata.get("webvtt_style"),
+            Some("::cue { color: red }")
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(packets[1].data.data(), b"y");
     }
 
     #[test]

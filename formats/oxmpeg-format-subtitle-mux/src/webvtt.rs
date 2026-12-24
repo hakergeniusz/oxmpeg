@@ -44,13 +44,14 @@ impl WebVttMuxer {
 
     /// Queue each `STYLE` block in `style` unless it is already queued.
     ///
-    /// `webvtt_style` metadata carries every block joined by a newline
-    /// (the demuxer's encoding) and a WebVTT `STYLE` block cannot contain
-    /// a blank line, so a newline separates blocks. A blank-line-joined
-    /// value from an external source is also tolerated: its empty entries
-    /// are skipped.
+    /// `webvtt_style` metadata carries every block joined by a blank line
+    /// (the demuxer's encoding). A blank line ends a WebVTT block, so it
+    /// cannot occur inside a `STYLE` block's CSS and unambiguously separates
+    /// blocks while preserving multi-line CSS. A single-newline-joined value
+    /// from an external source stays one valid `STYLE` block.
     fn add_style(&mut self, style: &str) {
-        for block in style.split('\n').map(str::trim) {
+        let normalized = style.replace("\r\n", "\n");
+        for block in normalized.split("\n\n").map(str::trim) {
             if !block.is_empty() && !self.styles.iter().any(|s| s == block) {
                 self.styles.push(block.to_string());
             }
@@ -192,6 +193,10 @@ impl Muxer for WebVttMuxer {
         // avpriv_set_pts_info(s, 64, 1, 1000)
         if let Some(stream) = streams.first() {
             self.time_base = stream.time_base;
+        }
+        // Style metadata belongs to the subtitle stream, which need not be
+        // the first stream when a video stream precedes it.
+        for stream in streams {
             if let Some(style) = stream.metadata.get("webvtt_style") {
                 self.add_style(style);
             }
@@ -564,6 +569,27 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "WEBVTT\n\nSTYLE\n::cue(b) { font-weight: bold }\n\
              \nSTYLE\n::cue { color: red }\n\
+             \n00:00.000 --> 00:01.000\nx\n"
+        );
+    }
+
+    #[test]
+    fn multiline_css_and_styles_on_a_later_stream() {
+        let mut subtitle = stream();
+        subtitle.metadata.set(
+            "webvtt_style",
+            "::cue {\r\n  color: red;\r\n  background: black;\r\n}\r\n\r\n\
+             ::cue(b) { font-weight: bold }",
+        );
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 1000), subtitle],
+            &[subtitle_packet(b"x", 0, 1000)],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\nSTYLE\n::cue {\n  color: red;\n  background: black;\n}\n\n\
+             STYLE\n::cue(b) { font-weight: bold }\n\
              \n00:00.000 --> 00:01.000\nx\n"
         );
     }

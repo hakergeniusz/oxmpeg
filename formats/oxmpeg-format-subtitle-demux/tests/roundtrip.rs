@@ -225,10 +225,10 @@ fn webvtt_style_blocks_survive_remux() {
     assert_eq!(cues(&packets2), cues(&packets));
 }
 
-/// Two STYLE blocks: the demuxer joins them into one metadata string, so the
-/// muxer must split them back into separate blocks. A single joined block
-/// would contain a blank line, which terminates it on re-demux and makes the
-/// second half swallow the following cues.
+/// Two STYLE blocks: the demuxer joins them into one metadata string with a
+/// blank line, so the muxer must split them back into separate blocks. A
+/// single joined block would contain a blank line, which terminates it on
+/// re-demux and makes the second half swallow the following cues.
 const WEBVTT_TWO_STYLES: &[u8] = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
 STYLE\n::cue(b) { font-weight: bold }\n\n\
 00:00:01.000 --> 00:00:02.000\nHello\n\n\
@@ -239,7 +239,7 @@ fn webvtt_multiple_style_blocks_survive_remux() {
     let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_TWO_STYLES);
     assert_eq!(
         streams[0].metadata.get("webvtt_style"),
-        Some("::cue { color: red }\n::cue(b) { font-weight: bold }")
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
     );
     assert_eq!(packets.len(), 2);
 
@@ -253,7 +253,46 @@ fn webvtt_multiple_style_blocks_survive_remux() {
     let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
     assert_eq!(
         streams2[0].metadata.get("webvtt_style"),
-        Some("::cue { color: red }\n::cue(b) { font-weight: bold }")
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+    );
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
+/// A multi-line CSS rule inside a single STYLE block, followed by another
+/// STYLE block and cues: single newlines inside CSS must not be treated as
+/// block separators (splitting them corrupted rules and dedup dropped braces).
+const WEBVTT_MULTILINE_STYLE: &[u8] = concat!(
+    "WEBVTT\n\nSTYLE \n",
+    "::cue {\n  color: red;\n  background: black;\n}\n\n",
+    "STYLE\n::cue(b) { font-weight: bold }\n\n",
+    "00:00:01.000 --> 00:00:02.000\nHello\n\n",
+    "00:00:03.000 --> 00:00:04.000\nWorld\n"
+)
+.as_bytes();
+
+#[test]
+fn webvtt_multiline_css_style_survives_remux() {
+    const STYLE_METADATA: &str =
+        "::cue {\n  color: red;\n  background: black;\n}\n\n::cue(b) { font-weight: bold }";
+    let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_MULTILINE_STYLE);
+    assert_eq!(
+        streams[0].metadata.get("webvtt_style"),
+        Some(STYLE_METADATA)
+    );
+    assert_eq!(packets.len(), 2);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\nSTYLE\n::cue {\n  color: red;\n  background: black;\n}\n\n\
+         STYLE\n::cue(b) { font-weight: bold }\n\
+         \n00:01.000 --> 00:02.000\nHello\n\n00:03.000 --> 00:04.000\nWorld\n"
+    );
+
+    let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(
+        streams2[0].metadata.get("webvtt_style"),
+        Some(STYLE_METADATA)
     );
     assert_eq!(cues(&packets2), cues(&packets));
 }
