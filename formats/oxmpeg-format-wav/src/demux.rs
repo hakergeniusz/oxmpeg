@@ -858,7 +858,6 @@ impl Demuxer for WavDemuxer {
                 }
             } else if kind == ChunkKind::Data {
                 let data_ofs = io.tell()?;
-                let mut known_size = true;
                 if rf64 {
                     // ds64 holds the real data size; the data chunk's 32-bit
                     // size is normally the 0xFFFFFFFF placeholder.
@@ -872,22 +871,21 @@ impl Demuxer for WavDemuxer {
                 } else if raw_size > 0 && raw_size != u64::from(u32::MAX) {
                     data_size = raw_size;
                 } else {
-                    // Unknown length: read until EOF, like FFmpeg's INT64_MAX.
+                    // Unknown length (0 or 0xFFFFFFFF placeholder): read until
+                    // EOF, like FFmpeg's INT64_MAX, bounded by the file size.
                     data_size = io.size().unwrap_or(0).saturating_sub(data_ofs);
-                    known_size = false;
                 }
                 if !got_data {
                     self.data_offset = data_ofs;
                     self.data_end = data_ofs.saturating_add(data_size);
                     got_data = true;
                 }
-                // wav_read_header() keeps scanning past 'data' when the input
-                // is seekable and the payload length is known, so footer chunks
-                // (iXML, bext, LIST, a late fmt) still count. RF64 always
-                // scans; BW64 and plain RIFF stop when the 32-bit size field
-                // is 0. Otherwise stop at data: some files carry junk chunks
-                // after it.
-                if !known_size || !io.is_seekable() || (!(rf64 && !bw64) && raw_size == 0) {
+                // FFmpeg keeps scanning past 'data' for a seekable input when it
+                // knows where the data ends (RF64/BW64 via ds64; plain RIFF/RIFX
+                // /W64 when the size field is real and nonzero). A 0xFFFFFFFF
+                // placeholder still lets a seekable reader scan to EOF so footer
+                // chunks (iXML, bext, LIST, a late fmt) still count.
+                if !io.is_seekable() || (!rf64 && !bw64 && raw_size == 0) {
                     stop_after_data = true;
                 } else if !self.w64 {
                     next_tag_ofs = self.data_end.saturating_add(data_size & 1);
