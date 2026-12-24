@@ -372,8 +372,19 @@ impl Mpeg12Encoder {
             self.cfg.intra_dc_precision,
         );
         let dc_init = 128i32 << self.cfg.intra_dc_precision;
+        // MPEG-2 pictures taller than 2800 lines carry the macroblock row as a
+        // 7-bit slice_vertical_position in the start code plus a 3-bit
+        // slice_vertical_position_extension.  See ISO/IEC 13818-2 6.2.3.2 and
+        // FFmpeg mpegvideo_enc.c:put_slice_header().
+        let tall = self.cfg.height > 2800;
         for mb_y in 0..self.cfg.mb_height {
-            w.start_code(SLICE_MIN_START_CODE + mb_y as u32);
+            if tall {
+                w.start_code(SLICE_MIN_START_CODE + ((mb_y as u32) & 127));
+                // slice_vertical_position_extension (3 bits): mb_y >> 7
+                w.put_bits(3, ((mb_y as u32) >> 7) & 7);
+            } else {
+                w.start_code(SLICE_MIN_START_CODE + mb_y as u32);
+            }
             w.put_bits(5, self.qscale as u32);
             w.put_bits(1, 0); // extra_bit_slice
             let mut st = SliceState {
@@ -822,5 +833,114 @@ mod tests {
         b.options.set("intra_dc_precision", "-1");
         let enc = Mpeg12Encoder::new(&b).unwrap();
         assert_eq!(enc.cfg.intra_dc_precision, 0);
+    }
+
+    #[test]
+    fn tall_frame_uses_slice_vertical_position_extension() {
+        use oxmpeg_codec::decoder::{CodecParameters, Decoder};
+        use oxmpeg_codec::encoder::Encoder;
+        use oxmpeg_codec_mpeg12::Mpeg12Decoder;
+        use oxmpeg_core::buffer::Buffer;
+        use oxmpeg_core::frame::{
+            ColorRange, ColorSpace, Frame, FrameData, FramePlane, PictureType, VideoFrameData,
+        };
+        use oxmpeg_core::media_type::MediaType;
+        use oxmpeg_core::{ChromaLocation, ColorPrimaries, ColorTransferCharacteristic};
+
+        // 2816 lines = 176 macroblock rows, so mb_y reaches 175 which exceeds
+        // the 7-bit slice_vertical_position field (max 174).  The encoder must
+        // emit the 3-bit slice_vertical_position_extension instead of
+        // overflowing into reserved slice start codes (0x000001B0..0x000001FF).
+        let width = 16u32;
+        let height = 2816u32;
+        let mut b = builder(width, height);
+        b.options.set("qscale", "2");
+        let mut enc = Mpeg12Encoder::new(&b).unwrap();
+
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let mut luma = vec![128u8; (width * height) as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                luma[y * width as usize + x] = ((x * 7 + y * 3) & 0xFF) as u8;
+            }
+        }
+        let cb = vec![128u8; ((width / 2) * (height / 2)) as usize];
+        let cr = vec![128u8; ((width / 2) * (height / 2)) as usize];
+        frame.data = FrameData::Video(VideoFrameData {
+            planes: vec![
+                FramePlane {
+                    buffer: Buffer::from_slice(&luma),
+                    offset: 0,
+                    linesize: width as usize,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&cb),
+                    offset: 0,
+                    linesize: (width / 2) as usize,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&cr),
+                    offset: 0,
+                    linesize: (width / 2) as usize,
+                },
+            ],
+            width,
+            height,
+            format: PixelFormat::Yuv420p,
+            picture_type: PictureType::None,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
+            chroma_location: ChromaLocation::Unspecified,
+            sample_aspect_ratio: Rational::new(0, 1),
+            crop_top: 0,
+            crop_bottom: 0,
+            crop_left: 0,
+            crop_right: 0,
+        });
+
+        enc.send_frame(Some(&frame)).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        let data = pkt.data.data();
+
+        let mut i = 0usize;
+        let mut saw_last_row = false;
+        while i + 3 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                let code = data[i + 3];
+                assert!(
+                    matches!(code, 0x00 | 0x01..=0xAF | 0xB2 | 0xB3 | 0xB5 | 0xB7 | 0xB8),
+                    "reserved or unexpected start code 0x000001{code:02X} at byte {i}"
+                );
+                // Row 175 is encoded as slice_vertical_position 47 (175 & 127)
+                // with a 3-bit extension of 1, not as start code 0xB0.
+                if code == (1 + (175u8 & 127)) && i + 4 < data.len() {
+                    let ext = data[i + 4] >> 5;
+                    if ext == (175u8 >> 7) {
+                        saw_last_row = true;
+                    }
+                }
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(
+            saw_last_row,
+            "did not see slice for macroblock row 175 with extension=1"
+        );
+
+        // Roundtrip through the native MPEG-2 decoder.
+        let mut params = CodecParameters::new(CodecId::Mpeg2video, MediaType::Video);
+        params.width = width;
+        params.height = height;
+        let mut dec = Mpeg12Decoder::new(&params).unwrap();
+        dec.send_packet(Some(&pkt)).unwrap();
+        dec.send_packet(None).unwrap();
+        let out = dec.receive_frame().unwrap();
+        let v = out.video().unwrap();
+        assert_eq!(v.width, width);
+        assert_eq!(v.height, height);
     }
 }
