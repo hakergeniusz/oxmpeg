@@ -1115,3 +1115,31 @@ measured BD-rate pyramid vs flat is -3.92% (seq176), -4.49% (cut) and
 validated yet (the MAD1 5-20 gap region is unmeasured). Commit `1e129d6`
 added a BD-rate gate (B GOP at most +1% over P-only) on a moving clip in
 the HEVC encoder roundtrip tests.
+
+## 2026-12-24: residuals audit (independent verification)
+
+Verified in a fresh worktree off origin/main `5b5d3a95` by building
+`oxmpeg-framecrc` (debug) and running each vector with the commands below.
+No decoder or runner code changed.
+
+Reference binary: system `ffmpeg` (`ffmpeg version n9.1 Copyright (c) 2000-2026 the FFmpeg developers`, `ffmpeg -version | head -1`).
+Reference command (per vector):
+`ffmpeg -bitexact -v error -threads 1 -reinit_filter 0 -noautorotate -an -i <vector> -f framecrc -`
+Oxmpeg command (HEVC): `OXMPEG_DECODER=hevc oxmpeg-framecrc <vector>`
+Oxmpeg command (H.264): `oxmpeg-framecrc <vector>`
+
+The "framecrc md5" column is `md5sum` of the full framecrc output (including header lines). Frame CRC comparisons below refer to the per-frame CRC fields.
+
+| vector | ref exit | ref frames | ref framecrc md5 | ref stderr (first line) | ox exit | ox frames | ox framecrc md5 | ox notes | verdict |
+|---|---:|---:|---|---|---:|---:|---|---|---|
+| hevc/tile_row_order_damaged.hevc | 0 | 6 | a2b0f67fab8f93482f7a0c2ed3db512f | (none) | 0 | 6 | c6e072caa360d715a0bfc0776cb9af11 | per-frame CRCs identical to ref on all 6 frames (0xf335c004,0x141bd1a8,0x843cb446,0x24721509,0xa2ec2f8a,0xeae4590d); md5 differs only because framecrc header differs (lavf/tb/sar) | C: confirmed. Damaged stream; output matches deterministic threads=1 reference on every frame. |
+| hevc/two_first_slice.mp4 | 0 | 34 | 0438a80c62544711e221124dfa941633 | `[hevc @ ...] The cu_qp_delta -27 is outside the valid range [-26, 25].` | 0 | 35 | 5576c7d02fabb4a13734b60004006fc0 | frames 0-29 identical to ref (last matching pos 29 CRC 0x50cbc2c3); frames 30-33 differ from ref; ox outputs 1 extra frame (35 total). Matches the documented truncated-tail pattern. | C: confirmed. Truncated/damaged tail (frames 30-33) has no deterministic oracle; frames 0-29 match threads=1 reference exactly. |
+| hevc/hdr10plus-padded-1f.mp4 | 69 | 0 | ae9306b0787edadc5096fd4846386774 | `[vist#0:0/hevc @ ...] [dec:hevc @ ...] Error submitting packet to decoder: Invalid argument` | 0 | 1 | 6000c0699ba7a6cdd924bd54d9415c5d | frame 0 CRC 0x4a0bddb6, 1920x1080 | C: confirmed. Ref rejects oversized HDR10+ prefix SEI (type 39, 1024-byte padded payload). With SEI type 39 removed (`-bsf:v filter_units=remove_types=39`, remux to mp4) ref decodes 1 frame with CRC 0x4a0bddb6, identical to Oxmpeg on the original file. |
+| hevc-conformance/EXT_A_ericsson_3.bit | 183 | 0 | d41d8cd98f00b204e9800998ecf8427e | `[hevc @ ...] Overread SPS by 8 bits` | 0 | 0 | 2ee76ec3bc899c6700048a7eecef5594 | dimensions 0x0, no frames | C: confirmed. Ref and Oxmpeg both reject SPS (multilayer extension overread / unsupported extension syntax). No decodable output from either. |
+| hevc-conformance/TSUNEQBD_A_MAIN10_Technicolor_2.bit | 183 | 0 | d41d8cd98f00b204e9800998ecf8427e | `[hevc @ ...] Luma bit depth (10) is different from chroma bit depth (9), this is unsupported.` | 0 | 0 | 2ee76ec3bc899c6700048a7eecef5594 | dimensions 0x0, no frames | C: confirmed. Ref and Oxmpeg both reject SPS (luma/chroma bit depth mismatch). No reference output exists. |
+| h264-conformance/FM2_SVA_B.264 | 69 | 0 | d41d8cd98f00b204e9800998ecf8427e | `[h264 @ ...] non-existing PPS 0 referenced` | 0 | 17 | ebe9a78cec69f18f98592fd85401360d | raw YUV MD5 bd0ed007d1cba3746073cb82974a1191 (`oxmpeg-framecrc --raw-yuv`) | C: confirmed. FFmpeg cannot decode FMO (0 frames). Oxmpeg decodes 17 frames; raw YUV MD5 matches JM 19.0 / documented golden bd0ed007d1cba3746073cb82974a1191. |
+| h264-conformance/FM2_SVA_C.264 | 69 | 0 | d41d8cd98f00b204e9800998ecf8427e | `[h264 @ ...] non-existing PPS 0 referenced` | 0 | 17 | 895a8db35babf367bf6e0b46ff274b30 | raw YUV MD5 2ca2331ff02689d0cc036935a7f0d4bf (`oxmpeg-framecrc --raw-yuv`) | C: confirmed. FFmpeg cannot decode FMO (0 frames). Oxmpeg decodes 17 frames; raw YUV MD5 matches ITU golden 2ca2331ff02689d0cc036935a7f0d4bf. |
+
+Notes:
+- This audit used system ffmpeg n9.1 (the only reference available per task instructions). The earlier 2026-12-17 HEVC_GAPS measurements used FFmpeg N-129241-g05c674c913; for the two damaged HEVC streams that build produced different framecrc md5s than n9.1, but the per-frame CRC evidence here shows Oxmpeg matches n9.1 threads=1 on every deterministic frame (tile: 6/6, two_first_slice: 30/30 in the non-tail window).
+- No classification change, no runner change, no decoder patch. All 7 are confirmed C (documented limitation / reference limitation).
