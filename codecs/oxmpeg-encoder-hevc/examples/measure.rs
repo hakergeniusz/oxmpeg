@@ -3,6 +3,11 @@
 //!
 //! Usage: measure <clip.yuv> <width> <height> <frames> <qp> <out.hevc> [opt=val...]
 //!
+//! `bframes` cannot be set here: the PSNR loop below pairs decoded frames
+//! with source frames in decode order, which only holds when the decoder
+//! emits one frame per packet with no reordering (bframes > 0 delays and
+//! reorders the output). bframes is forced to 0.
+//!
 //! The output bitstream is decoded with the oxmpeg HEVC decoder, so the PSNR
 //! is measured on exactly what a decoder reconstructs (conformance window
 //! applied), not on the encoder's internal buffers.
@@ -75,6 +80,11 @@ fn main() {
     b.options.set("bframes", "0");
     for kv in &args[7..] {
         let (k, v) = kv.split_once('=').unwrap();
+        assert_ne!(
+            k, "bframes",
+            "bframes cannot be measured here: decoded frames arrive reordered, \
+             so the PSNR pairing below would attribute each frame to the wrong source"
+        );
         b.options.set(k, v);
     }
     let mut enc = HevcEncoder::new(&b).unwrap();

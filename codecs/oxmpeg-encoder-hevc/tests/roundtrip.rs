@@ -142,7 +142,8 @@ fn idr_pcm_single_ctb_roundtrips_losslessly() {
 
 #[test]
 fn idr_pcm_multi_ctb_roundtrips_losslessly() {
-    // 64x48 = 4x3 CTBs, with structured content in every plane.
+    // 64x48 = 2x2 CTBs at the default 32 px CTB size, with structured
+    // content in every plane.
     let frame = yuv420_frame(
         64,
         48,
@@ -158,8 +159,52 @@ fn idr_pcm_multi_ctb_roundtrips_losslessly() {
 }
 
 #[test]
+fn idr_pcm_ctu64_splits_to_sps_pcm_blocks() {
+    // H.265 7.4.3.2 caps the PCM coding block at Min(CtbLog2SizeY, 5), so a
+    // 64 CTB must code four 32x32 I_PCM CUs, never one 64x64 PCM block.
+    // Covers both forced-PCM entry points (`intra = pcm` and `qp = 0`).
+    for qp in [None, Some(0)] {
+        let frame = yuv420_frame(
+            64,
+            64,
+            |x, y| (x * 7 + y * 13) as u8,
+            |x, y| (x + y) as u8,
+            |x, y| (x * 3 + y) as u8,
+        );
+        let mut b = builder(64, 64);
+        match qp {
+            Some(qp) => {
+                b.options.set("qp", qp.to_string());
+            }
+            None => {
+                b.options.set("intra", "pcm");
+            }
+        }
+        b.options.set("ctu_size", "64");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode(&mut enc, &frame);
+        // The SPS must signal 32x32 PCM blocks (H.265 7.4.3.2), never 64x64.
+        let mut sps = None;
+        for nal in oxmpeg_codec_hevc_ps::annex_b_split(&data) {
+            let (header, ebsp) = oxmpeg_codec_hevc_ps::parse_nal_header(nal).unwrap();
+            if header.nal_unit_type == oxmpeg_codec_hevc_ps::NalUnitType::Sps {
+                let rbsp = oxmpeg_codec_hevc_ps::ebsp_to_rbsp(ebsp);
+                sps = Some(oxmpeg_codec_hevc_ps::parse_sps(&rbsp, header.nuh_layer_id).unwrap());
+            }
+        }
+        let sps = sps.expect("stream carries an SPS");
+        assert_eq!(sps.log2_ctb_size, 6);
+        assert_eq!(sps.pcm.log2_min_pcm_cb_size, 5);
+        assert_eq!(sps.pcm.log2_max_pcm_cb_size, 5);
+        let frames = decode(&data);
+        assert_eq!(frames.len(), 1, "qp = {qp:?}");
+        assert_planes_equal(&frame, &frames[0]);
+    }
+}
+
+#[test]
 fn idr_pcm_wide_picture_roundtrips_losslessly() {
-    // 176x144 (QCIF): 11x9 CTBs.
+    // 176x144 (QCIF): 6x5 CTBs at the default 32 px CTB size.
     let frame = yuv420_frame(
         176,
         144,
