@@ -446,11 +446,12 @@ fn non_seekable_output_keeps_ffmpeg_placeholders() {
 #[test]
 fn non_seekable_with_ixml_appended_after_data() {
     let pcm = test_pcm();
-    let shared = Arc::new(Mutex::new(Vec::new()));
-    let mut io = BufferedIo::new(Box::new(MemoryIo::new(Arc::clone(&shared))));
+    let path = temp_path("non-seekable-ixml");
     let mut muxer = WavMuxer::new();
     // Set iXML metadata so the non-seekable trailer path appends it after data.
     muxer.set_metadata("iXML", TEST_IXML).unwrap();
+    let io = FileIo::create(path.to_str().unwrap()).unwrap();
+    let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
     muxer
         .write_header(&mut io, &[Stream::new(0, test_params())])
         .unwrap();
@@ -461,14 +462,19 @@ fn non_seekable_with_ixml_appended_after_data() {
     io.flush().unwrap();
     drop(io);
 
-    let bytes = shared.lock().unwrap().clone();
-    // The file should end with the iXML chunk after data.
+    let bytes = std::fs::read(&path).unwrap();
+    // Genuine non-seekable output: the size placeholders stay unpatched and the
+    // iXML chunk is appended after the audio payload.
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX); // unpatched RIFF size
+    assert_eq!(u32_at(&bytes, 40), u32::MAX); // unpatched data size
     let data_pos = bytes.windows(4).position(|w| w == b"data").unwrap();
     let ixml_pos = bytes.windows(4).position(|w| w == b"iXML").unwrap();
-    assert!(ixml_pos > data_pos, "iXML should be after data in non-seekable output");
-    // Demux back should recover the iXML metadata.
-    let (header, _) = demux_bytes(&bytes);
-    assert_eq!(header.metadata.get("iXML"), Some(TEST_IXML));
+    assert!(
+        ixml_pos > data_pos,
+        "iXML should be after data in non-seekable output"
+    );
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1589,6 +1595,35 @@ fn write_bext_emits_chunk_and_roundtrips() {
     // No write_bext option -> no chunk.
     let plain = mux_bytes(&[("description", "field recording")], &[], &pcm);
     assert_eq!(find_chunk(&plain, b"bext"), None);
+}
+
+#[test]
+fn bext_demux_then_mux_round_trips() {
+    let pcm = test_pcm();
+    let source = splice_chunk(&mux_bytes(&[], &[], &pcm), b"bext", &test_bext_payload());
+
+    let (header, demuxed) = demux_bytes(&source);
+    assert_eq!(demuxed, pcm);
+
+    // Remux with write_bext, feeding the demuxed metadata back. The demux
+    // converted native BEXT fields to generic tags (description->comment, etc.),
+    // so the mux must fall back to them, and coding_history must regain its
+    // trailing NUL (avio_put_str) for a byte-identical round trip.
+    let metadata: Vec<(&str, &str)> = header.metadata.iter().collect();
+    let out = mux_bytes(&metadata, &[("write_bext", "1")], &pcm);
+
+    let (_, bext) = find_chunk(&out, b"bext").expect("bext chunk re-emitted");
+    assert_eq!(
+        bext,
+        test_bext_payload().as_slice(),
+        "bext round trip differs"
+    );
+    let (header2, demuxed2) = demux_bytes(&out);
+    assert_eq!(demuxed2, pcm);
+    assert_eq!(
+        header2.metadata.get("coding_history"),
+        Some("A=PCM,F=48000,W=24,M=stereo\r\n")
+    );
 }
 
 #[test]

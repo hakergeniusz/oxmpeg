@@ -258,8 +258,17 @@ fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> 
 /// `bwf_write_bext_chunk()` from libavformat/wavenc.c: the Broadcast Wave
 /// extension built from the same metadata keys FFmpeg's demuxer produces.
 fn write_bext_payload(metadata: &Metadata) -> Vec<u8> {
-    fn push_string(out: &mut Vec<u8>, metadata: &Metadata, key: &str, maxlen: usize) {
-        let value = metadata.get(key).unwrap_or("");
+    fn push_string(
+        out: &mut Vec<u8>,
+        metadata: &Metadata,
+        key: &str,
+        fallback: &str,
+        maxlen: usize,
+    ) {
+        let value = metadata
+            .get(key)
+            .or_else(|| metadata.get(fallback))
+            .unwrap_or("");
         let bytes = value.as_bytes();
         let len = bytes.len().min(maxlen);
         out.extend_from_slice(&bytes[..len]);
@@ -267,11 +276,11 @@ fn write_bext_payload(metadata: &Metadata) -> Vec<u8> {
     }
 
     let mut out = Vec::new();
-    push_string(&mut out, metadata, "description", 256);
-    push_string(&mut out, metadata, "originator", 32);
-    push_string(&mut out, metadata, "originator_reference", 32);
-    push_string(&mut out, metadata, "origination_date", 10);
-    push_string(&mut out, metadata, "origination_time", 8);
+    push_string(&mut out, metadata, "description", "comment", 256);
+    push_string(&mut out, metadata, "originator", "encoded_by", 32);
+    push_string(&mut out, metadata, "originator_reference", "", 32);
+    push_string(&mut out, metadata, "origination_date", "date", 10);
+    push_string(&mut out, metadata, "origination_time", "creation_time", 8);
 
     let time_reference = metadata
         .get("time_reference")
