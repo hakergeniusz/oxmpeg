@@ -878,6 +878,9 @@ fn parse_moov(
             b"udta" => {
                 parse_udta(io, box_end, chapters, metadata)?;
             }
+            // QuickTime files (and FFmpeg's mdta output in some layouts) put
+            // the metadata list directly under moov.
+            b"meta" => parse_meta(io, box_end, metadata)?,
             b"mvex" => {
                 // Presence of mvex marks a fragmented file.
                 *fragmented = true;
@@ -1016,17 +1019,33 @@ fn parse_udta_string(
     Ok(())
 }
 
-/// Parse an iTunes `meta` box inside `udta`. `meta` is a full box in ISO
-/// BMFF but a plain container in QuickTime, so scan for the `hdlr` child and
-/// parse boxes from there, like mov_read_meta().
+/// Parse a `meta` box. `meta` is a full box in ISO BMFF but a plain container
+/// in QuickTime, so scan for the `hdlr` child and parse boxes from there, like
+/// mov_read_meta(). The `hdlr` handler type selects the metadata variant:
+/// `mdta` means the QuickTime keys/ilst layout, anything else the iTunes one.
 fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
     let mut word_pos = io.tell()?;
     while word_pos + 8 <= end_pos {
         io.seek(word_pos)?;
         let word = io.read_u32be()?;
         if &word.to_be_bytes() == b"hdlr" {
-            // Rewind to the size field of the hdlr box and parse children.
+            // Rewind to the size field of the hdlr box and read its handler.
             io.seek(word_pos.saturating_sub(4))?;
+            let header = boxes::read_box_header(io)?;
+            let box_end = io
+                .tell()?
+                .saturating_sub(header.header_size as u64)
+                .saturating_add(header.size)
+                .min(end_pos);
+            let payload_size = header.payload_size().unwrap_or(box_end - io.tell()?);
+            let hdlr = boxes::parse_hdlr(io, payload_size)?;
+            let current = io.tell()?;
+            if current < box_end {
+                io.skip(box_end - current)?;
+            }
+            if &hdlr.handler_type == b"mdta" {
+                return parse_meta_mdta(io, end_pos, metadata);
+            }
             return parse_meta_children(io, end_pos, metadata);
         }
         word_pos += 4;
@@ -1045,6 +1064,117 @@ fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadat
 
         if &header.box_type == b"ilst" {
             parse_ilst(io, box_end, metadata)?;
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse the QuickTime `mdta` metadata variant: the `keys` box holds a table
+/// of key strings and each `ilst` entry is indexed by number into it
+/// (mov_read_keys() and the mdta branch of mov_read_udta_string()).
+fn parse_meta_mdta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+    let start = io.tell()?;
+
+    // FFmpeg resolves indices while reading sequentially, so `keys` must
+    // precede `ilst`. Scan the whole meta payload for `keys` first anyway so
+    // the order of the two boxes cannot silently drop every tag.
+    let mut keys: Vec<Option<String>> = Vec::new();
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+        if &header.box_type == b"keys" {
+            parse_keys(io, box_end, &mut keys)?;
+        }
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+
+    io.seek(start)?;
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+        if &header.box_type == b"ilst" {
+            parse_ilst_mdta(io, box_end, &keys, metadata)?;
+        }
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a QuickTime `keys` box into the 1-based key table used by `ilst`
+/// indices: a full-box header, an entry count, then one `(size, type, key)`
+/// record per entry. Entries whose type is not `mdta` resolve to `None`.
+fn parse_keys(io: &mut BufferedIo, end_pos: u64, keys: &mut Vec<Option<String>>) -> Result<()> {
+    if end_pos.saturating_sub(io.tell()?) < 8 {
+        return Ok(());
+    }
+    io.skip(4)?; // version + flags
+    let count = io.read_u32be()?;
+    for _ in 0..count {
+        if end_pos.saturating_sub(io.tell()?) < 8 {
+            break;
+        }
+        let key_size = io.read_u32be()? as u64;
+        let mut key_type = [0u8; 4];
+        io.read_exact(&mut key_type)?;
+        if key_size < 8 {
+            break;
+        }
+        let key_len = key_size - 8;
+        if key_len > end_pos.saturating_sub(io.tell()?) {
+            break;
+        }
+        if &key_type == b"mdta" {
+            let bytes = io.read_bytes(key_len as usize)?;
+            let key = String::from_utf8_lossy(&bytes);
+            let key = key.trim_end_matches('\0');
+            keys.push((!key.is_empty()).then(|| key.to_string()));
+        } else {
+            io.skip(key_len)?;
+            keys.push(None);
+        }
+    }
+    Ok(())
+}
+
+/// Parse an `mdta` `ilst`: each entry atom type is a big-endian 1-based index
+/// into the `keys` table, and its `data` payload is interpreted like an
+/// iTunes text tag.
+fn parse_ilst_mdta(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    keys: &[Option<String>],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+
+        let index = u32::from_be_bytes(header.box_type) as usize;
+        if let Some(Some(key)) = index.checked_sub(1).and_then(|i| keys.get(i)) {
+            parse_ilst_data(io, box_end, key, TagKind::Text, metadata)?;
         }
 
         let current = io.tell()?;
@@ -1088,6 +1218,18 @@ fn parse_ilst_tag(
     let Some((key, kind)) = tag_info(atom) else {
         return Ok(());
     };
+    parse_ilst_data(io, end_pos, key, kind, metadata)
+}
+
+/// Read the `data` boxes of one `ilst` entry and store their payloads under
+/// `key`. Shared by the iTunes (4CC atom) and QuickTime (`mdta` index) paths.
+fn parse_ilst_data(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    key: &str,
+    kind: TagKind,
+    metadata: &mut Metadata,
+) -> Result<()> {
     loop {
         let remaining = end_pos.saturating_sub(io.tell()?);
         if remaining < 8 {
@@ -2764,6 +2906,165 @@ mod tests {
         std::fs::remove_file(path).ok();
 
         assert_eq!(metadata.get("title"), Some("QuickTime Title"));
+    }
+
+    /// QuickTime `mdta` metadata: the `keys` table names the tags and `ilst`
+    /// entries are indexed by their 1-based position instead of a 4CC.
+    #[test]
+    fn test_mdta_keys_roundtrip() {
+        let path = "/tmp/oxmpeg_test_mp4_mdta.mp4";
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        muxer.set_option("movflags", "use_metadata_tags").unwrap();
+        muxer
+            .set_metadata("com.apple.quicktime.creationdate", "2024-01-02T03:04:05Z")
+            .unwrap();
+        muxer
+            .set_metadata("com.apple.quicktime.location.ISO6709", "+12.3456-012.3456/")
+            .unwrap();
+        muxer.set_metadata("title", "Mdta Title").unwrap();
+
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&[0xAA; 100]);
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 1;
+        pkt.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        // The file must carry an mdta handler and a keys box.
+        let data = std::fs::read(path).expect("read file");
+        assert!(data.windows(4).any(|w| w == b"mdta"));
+        assert!(data.windows(4).any(|w| w == b"keys"));
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(
+            header.metadata.get("com.apple.quicktime.creationdate"),
+            Some("2024-01-02T03:04:05Z")
+        );
+        assert_eq!(
+            header.metadata.get("com.apple.quicktime.location.ISO6709"),
+            Some("+12.3456-012.3456/")
+        );
+        assert_eq!(header.metadata.get("title"), Some("Mdta Title"));
+    }
+
+    /// An FFmpeg-made `mdta` file (`-movflags use_metadata_tags`) demuxes
+    /// under the key strings from its `keys` box.
+    #[test]
+    fn test_mdta_ffmpeg_file() {
+        let path = "/tmp/oxmpeg_test_mp4_mdta_ffmpeg.m4a";
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.1",
+                "-c:a",
+                "aac",
+                "-metadata",
+                "com.apple.quicktime.creationdate=2024-01-02T03:04:05Z",
+                "-metadata",
+                "com.apple.quicktime.location.ISO6709=+12.3456-012.3456/",
+                "-movflags",
+                "use_metadata_tags",
+                path,
+            ])
+            .output();
+        let Ok(output) = output else {
+            return; // ffmpeg not installed
+        };
+        if !output.status.success() {
+            return;
+        }
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(
+            header.metadata.get("com.apple.quicktime.creationdate"),
+            Some("2024-01-02T03:04:05Z")
+        );
+        assert_eq!(
+            header.metadata.get("com.apple.quicktime.location.ISO6709"),
+            Some("+12.3456-012.3456/")
+        );
+        assert!(
+            header
+                .metadata
+                .get("encoder")
+                .unwrap_or_default()
+                .starts_with("Lavf")
+        );
+
+        // Remux with use_metadata_tags: every demuxed key must survive.
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        let stream = Stream::new(0, params);
+        let mut muxer = Mp4Muxer::new();
+        muxer.set_option("movflags", "use_metadata_tags").unwrap();
+        for (key, value) in header.metadata.iter() {
+            muxer.set_metadata(key, value).unwrap();
+        }
+        let remux_path = "/tmp/oxmpeg_test_mp4_mdta_remux.m4a";
+        let file_io = FileIo::create(remux_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&[0xAA; 100]);
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 1;
+        pkt.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(remux_path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let remuxed = demuxer.read_header(&mut io).unwrap();
+        std::fs::remove_file(remux_path).ok();
+        assert_eq!(
+            remuxed.metadata.get("com.apple.quicktime.creationdate"),
+            Some("2024-01-02T03:04:05Z")
+        );
+        assert_eq!(
+            remuxed.metadata.get("com.apple.quicktime.location.ISO6709"),
+            Some("+12.3456-012.3456/")
+        );
+        assert_eq!(
+            remuxed.metadata.get("encoder"),
+            header.metadata.get("encoder")
+        );
     }
 
     #[test]
