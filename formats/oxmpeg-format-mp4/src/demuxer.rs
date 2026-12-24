@@ -77,9 +77,10 @@ struct SampleTables<'a> {
 
 /// DTS shift implied by negative composition offsets.
 ///
-/// FFmpeg's mov_read_ctts() calls mov_update_dts_shift() for every run except
-/// the last two; the largest negative offset moves the whole DTS timeline back
-/// so that DTS stays <= PTS.
+/// FFmpeg's mov_read_ctts() calls mov_update_dts_shift(sc, duration) only when
+/// `i + 2 < entries`, so the last two ctts *runs* (not samples) are excluded.
+/// The shift is `max(-duration)` over those runs and moves the whole DTS
+/// timeline back so that DTS stays <= PTS (libavformat/mov.c).
 fn ctts_dts_shift(ctts: &[(u32, i32)]) -> i64 {
     let mut shift = 0i64;
     for (i, &(_, offset)) in ctts.iter().enumerate() {
@@ -95,7 +96,9 @@ fn ctts_dts_shift(ctts: &[(u32, i32)]) -> i64 {
 /// Combines stts (time-to-sample), stsc (sample-to-chunk), stsz (sample sizes),
 /// stco/co64 (chunk offsets), stss (sync samples), ctts (composition offsets)
 /// and sdtp (sample dependencies) into a single Vec<SampleEntry>.
-fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
+/// `cslg` is passed so that a positive composition-to-dts shift is applied
+/// once, by apply_cslg_shift(), rather than twice.
+fn build_sample_index(tables: &SampleTables, cslg: Option<&boxes::Cslg>) -> Vec<SampleEntry> {
     let SampleTables {
         stts,
         stsc,
@@ -135,18 +138,30 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
-    // Step 2: Expand ctts → composition time offsets. The DTS shift for
-    // negative offsets is added back into the offset, so PTS is unchanged:
-    // FFmpeg's mov_finalize_packet() computes pts = dts + dts_shift + ctts.
-    // Samples past the ctts runs get no offset and keep a PTS equal to their
-    // shifted DTS, exactly like FFmpeg.
-    let dts_shift = ctts_dts_shift(ctts);
+    // Step 2: Expand ctts → composition time offsets. FFmpeg's
+    // mov_build_index() applies `current_dts -= sc->dts_shift` to all samples,
+    // and mov_finalize_packet() computes
+    // `pts = dts + sc->dts_shift + ctts.offset`, so adding the shift back to
+    // each ctts offset leaves PTS unchanged. Samples past the ctts runs get no
+    // offset and keep a PTS equal to their shifted DTS, exactly like FFmpeg.
+    //
+    // When cslg carries a positive composition_to_dts_shift, apply_cslg_shift()
+    // applies that baseline shift to the whole timeline. Deriving the shift
+    // from ctts as well would double-shift DTS (libavformat/mov.c).
+    let cslg_shift = cslg.map(|c| c.composition_to_dts_shift).unwrap_or(0);
+    let dts_shift = if cslg_shift > 0 {
+        0
+    } else {
+        ctts_dts_shift(ctts)
+    };
+    // mov_update_dts_shift() clamps the shift for INT_MIN offsets to INT_MAX.
+    let dts_shift_i32 = i32::try_from(dts_shift).unwrap_or(i32::MAX);
     if !ctts.is_empty() {
         let mut sample_idx = 0;
         for &(count, offset) in ctts {
             for _ in 0..count {
                 if sample_idx < samples.len() {
-                    samples[sample_idx].cts_offset = offset.saturating_add(dts_shift as i32);
+                    samples[sample_idx].cts_offset = offset.saturating_add(dts_shift_i32);
                     sample_idx += 1;
                 }
             }
@@ -549,7 +564,7 @@ impl Demuxer for Mp4Demuxer {
                 - 1;
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
-            let mut samples = build_sample_index(&tps.sample_tables());
+            let mut samples = build_sample_index(&tps.sample_tables(), tps.cslg.as_ref());
             apply_cslg_shift(&mut samples, tps.cslg.as_ref());
             samples.extend_from_slice(&tps.frag_samples);
 
@@ -1988,7 +2003,7 @@ fn read_qt_chapters(
         if tps.is_video() {
             continue;
         }
-        let samples = build_sample_index(&tps.sample_tables());
+        let samples = build_sample_index(&tps.sample_tables(), None);
         if samples.is_empty() {
             continue;
         }
@@ -2418,16 +2433,19 @@ mod tests {
         let stsc = [(1u32, 2u32, 1u32), (2, 2, 2)];
         let sizes = [10u32, 20, 30, 40];
         let chunks = [100u64, 200];
-        let samples = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &[],
-            ctts: &[],
-            sdtp: &[],
-        });
+        let samples = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &[],
+                ctts: &[],
+                sdtp: &[],
+            },
+            None,
+        );
 
         assert_eq!(samples.len(), 4);
         assert_eq!(samples[0].stsd_index, 1);
@@ -2449,16 +2467,19 @@ mod tests {
         let chunks = [100u64];
         let sync = [1u32];
         let sdtp = [0x20u8, 0x10, 0x18];
-        let samples = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &sync,
-            ctts: &[],
-            sdtp: &sdtp,
-        });
+        let samples = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &sync,
+                ctts: &[],
+                sdtp: &sdtp,
+            },
+            None,
+        );
 
         assert!(samples[0].is_keyframe);
         assert!(!samples[0].is_disposable);
@@ -2468,16 +2489,19 @@ mod tests {
         assert!(samples[2].is_disposable);
 
         // A short sdtp table leaves the uncovered samples non-disposable.
-        let short = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &sync,
-            ctts: &[],
-            sdtp: &[0x20],
-        });
+        let short = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &sync,
+                ctts: &[],
+                sdtp: &[0x20],
+            },
+            None,
+        );
         assert!(short.iter().all(|s| !s.is_disposable));
     }
 
@@ -2489,32 +2513,38 @@ mod tests {
         let sizes = [10u32; 5];
         let chunks = [100u64];
         let sync = [1u32, 4];
-        let samples = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &sync,
-            ctts: &[],
-            sdtp: &[],
-        });
+        let samples = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &sync,
+                ctts: &[],
+                sdtp: &[],
+            },
+            None,
+        );
         assert_eq!(
             samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
             [true, false, false, true, false]
         );
 
         // Absent stss: every sample is a sync sample.
-        let absent = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &[],
-            ctts: &[],
-            sdtp: &[],
-        });
+        let absent = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &[],
+                ctts: &[],
+                sdtp: &[],
+            },
+            None,
+        );
         assert!(absent.iter().all(|s| s.is_keyframe));
     }
 
@@ -2525,16 +2555,19 @@ mod tests {
         let sizes = [10u32; 5];
         let chunks = [100u64];
         let build = |sync: &[u32]| {
-            build_sample_index(&SampleTables {
-                stts: &stts,
-                stsc: &stsc,
-                fixed_sample_size: 0,
-                sample_sizes: &sizes,
-                chunk_offsets: &chunks,
-                sync_samples: sync,
-                ctts: &[],
-                sdtp: &[],
-            })
+            build_sample_index(
+                &SampleTables {
+                    stts: &stts,
+                    stsc: &stsc,
+                    fixed_sample_size: 0,
+                    sample_sizes: &sizes,
+                    chunk_offsets: &chunks,
+                    sync_samples: sync,
+                    ctts: &[],
+                    sdtp: &[],
+                },
+                None,
+            )
             .iter()
             .map(|s| s.is_keyframe)
             .collect::<Vec<_>>()
@@ -2557,16 +2590,19 @@ mod tests {
         let sizes = [10u32, 20, 30, 40];
         let chunks = [100u64];
         let ctts = [(1u32, 0i32), (1, -1024), (1, 0), (1, 0)];
-        let samples = build_sample_index(&SampleTables {
-            stts: &stts,
-            stsc: &stsc,
-            fixed_sample_size: 0,
-            sample_sizes: &sizes,
-            chunk_offsets: &chunks,
-            sync_samples: &[],
-            ctts: &ctts,
-            sdtp: &[],
-        });
+        let samples = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &[],
+                ctts: &ctts,
+                sdtp: &[],
+            },
+            None,
+        );
         let dts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
         assert_eq!(dts, vec![-1024, 0, 1024, 2048]);
         // Only DTS moves: PTS keeps its original values.
@@ -2575,6 +2611,114 @@ mod tests {
             .map(|s| s.dts + s.cts_offset as i64)
             .collect();
         assert_eq!(pts, vec![0, 0, 2048, 3072]);
+    }
+
+    #[test]
+    fn test_ctts_dts_shift_skips_last_two_entries() {
+        // FFmpeg's mov_read_ctts() calls mov_update_dts_shift(sc, duration)
+        // only when `i + 2 < entries`, so the last two ctts *runs* (not
+        // samples) are excluded from sc->dts_shift (libavformat/mov.c).
+        // With two runs, no shift is derived and DTS starts at 0.
+        let stts = [(100u32, 1u32)];
+        let stsc = [(1u32, 100u32, 1u32)];
+        let sizes = vec![1u32; 100];
+        let chunks = [100u64];
+        fn tables<'a>(
+            stts: &'a [(u32, u32)],
+            stsc: &'a [(u32, u32, u32)],
+            sizes: &'a [u32],
+            chunks: &'a [u64],
+            ctts: &'a [(u32, i32)],
+        ) -> SampleTables<'a> {
+            SampleTables {
+                stts,
+                stsc,
+                fixed_sample_size: 0,
+                sample_sizes: sizes,
+                chunk_offsets: chunks,
+                sync_samples: &[],
+                ctts,
+                sdtp: &[],
+            }
+        }
+        let ctts = [(50u32, -512i32), (50, 0)];
+        let samples = build_sample_index(&tables(&stts, &stsc, &sizes, &chunks, &ctts), None);
+        assert_eq!(samples.len(), 100);
+        assert_eq!(samples[0].dts, 0);
+        assert_eq!(samples[99].dts, 99);
+        assert_eq!(samples[0].cts_offset, -512);
+        assert_eq!(samples[49].cts_offset, -512);
+        assert_eq!(samples[50].cts_offset, 0);
+        let pts: Vec<i64> = samples
+            .iter()
+            .map(|s| s.dts + i64::from(s.cts_offset))
+            .collect();
+        assert_eq!(pts[0], -512);
+        assert_eq!(pts[49], -463);
+        assert_eq!(pts[50], 50);
+        assert_eq!(pts[99], 99);
+
+        // A third run puts the -512 run outside the last two, so
+        // mov_update_dts_shift() yields 512. mov_build_index() then shifts
+        // every sample's DTS back by 512 while mov_finalize_packet() adds
+        // sc->dts_shift to the raw ctts offset, preserving PTS.
+        let ctts3 = [(50u32, -512i32), (49, 0), (1, 0)];
+        let shifted = build_sample_index(&tables(&stts, &stsc, &sizes, &chunks, &ctts3), None);
+        assert_eq!(shifted[0].dts, -512);
+        assert_eq!(shifted[99].dts, -413);
+        assert_eq!(shifted[0].cts_offset, 0);
+        assert_eq!(shifted[50].cts_offset, 512);
+        let pts3: Vec<i64> = shifted
+            .iter()
+            .map(|s| s.dts + i64::from(s.cts_offset))
+            .collect();
+        assert_eq!(pts3[0], -512);
+        assert_eq!(pts3[49], -463);
+        assert_eq!(pts3[50], 50);
+        assert_eq!(pts3[99], 99);
+    }
+
+    #[test]
+    fn test_sample_index_cslg_does_not_double_shift_negative_ctts() {
+        // When cslg carries a positive composition_to_dts_shift,
+        // apply_cslg_shift() applies that shift once to the whole sample
+        // timeline. The ctts path in build_sample_index() must not apply a
+        // second shift (libavformat/mov.c: mov_read_ctts(), mov_build_index(),
+        // mov_finalize_packet()).
+        let stts = [(4u32, 1u32)];
+        let stsc = [(1u32, 4u32, 1u32)];
+        let sizes = [10u32, 20, 30, 40];
+        let chunks = [100u64];
+        let ctts = [(1u32, 1i32), (1, -1), (1, 1), (1, -1)];
+        let cslg = boxes::Cslg {
+            composition_to_dts_shift: 1,
+            least_decode_to_display_delta: -1,
+            greatest_decode_to_display_delta: 1,
+            composition_start_time: 0,
+            composition_end_time: 4,
+        };
+        let mut samples = build_sample_index(
+            &SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: &[],
+                ctts: &ctts,
+                sdtp: &[],
+            },
+            Some(&cslg),
+        );
+        apply_cslg_shift(&mut samples, Some(&cslg));
+        let dts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
+        let pts: Vec<i64> = samples
+            .iter()
+            .map(|s| s.dts + i64::from(s.cts_offset))
+            .collect();
+        // DTS shifted back once, PTS unchanged, matching ffprobe.
+        assert_eq!(dts, vec![-1, 0, 1, 2]);
+        assert_eq!(pts, vec![1, 0, 3, 2]);
     }
 
     fn sample(dts: i64, duration: u32) -> SampleEntry {
@@ -3085,7 +3229,9 @@ mod tests {
         // The cslg shift (1, from the -1 ctts entry) moves the decode
         // baseline back: DTS starts at -1 and stays monotonic, while the
         // composition offsets are raised by 1 and PTS is unchanged. This
-        // mirrors FFmpeg's dts_shift handling of negative ctts.
+        // mirrors FFmpeg's sc->dts_shift in mov_build_index() and
+        // mov_finalize_packet() (libavformat/mov.c); cslg shifts the timeline
+        // only once instead of stacking a second ctts-derived shift.
         for (i, pkt) in read_pkts.iter().enumerate() {
             assert_eq!(pkt.dts, i as i64 - 1, "dts mismatch at {i}");
         }
