@@ -50,6 +50,7 @@ SUITE_PREFIXES = (
     "tests/fate/",
     "test_suites/",
     ".github/workflows/",
+    ".github/actions/",
 )
 SUITE_FILES = {
     "Cargo.toml",
@@ -58,6 +59,7 @@ SUITE_FILES = {
     "nextest.toml",
     "scripts/suite_runner.py",
     "scripts/fetch_jvt.py",
+    "scripts/ci_plan.py",
 }
 
 # Root build inputs: a change here can affect every crate.

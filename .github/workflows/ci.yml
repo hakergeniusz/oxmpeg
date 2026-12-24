@@ -46,10 +46,10 @@ jobs:
             # that one commit shallowly avoids a full-history clone.
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             git diff --name-only FETCH_HEAD HEAD > "$RUNNER_TEMP/changed-files.txt"
-            python3 scripts/ci_plan.py --files-from "$RUNNER_TEMP/changed-files.txt" --github-output
+            python3 scripts/ci_plan.py --files-from "$RUNNER_TEMP/changed-files.txt" --github-output >> "$GITHUB_OUTPUT"
           else
             # Pushes to main and manual runs exercise everything.
-            python3 scripts/ci_plan.py --all --github-output
+            python3 scripts/ci_plan.py --all --github-output >> "$GITHUB_OUTPUT"
           fi
       - name: Summarize plan
         run: |
