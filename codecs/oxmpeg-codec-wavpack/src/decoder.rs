@@ -220,22 +220,27 @@ fn update_error_limit(ctx: &mut FrameContext) -> bool {
         sl[i] = level_decay(ch.slow_level);
     }
     if ctx.stereo_in && ctx.hybrid_bitrate {
-        let balance = (sl[1] - sl[0] + br[1] + 1) >> 1;
+        let balance = (sl[1]
+            .wrapping_sub(sl[0])
+            .wrapping_add(br[1])
+            .wrapping_add(1))
+            >> 1;
         if balance > br[0] {
-            br[1] = br[0] * 2;
+            br[1] = br[0].wrapping_mul(2);
             br[0] = 0;
-        } else if -balance > br[0] {
-            br[0] *= 2;
+        } else if balance.wrapping_neg() > br[0] {
+            br[0] = br[0].wrapping_mul(2);
             br[1] = 0;
         } else {
-            br[1] = br[0] + balance;
-            br[0] -= balance;
+            br[1] = br[0].wrapping_add(balance);
+            br[0] = br[0].wrapping_sub(balance);
         }
     }
     for i in 0..=usize::from(ctx.stereo_in) {
         if ctx.hybrid_bitrate {
-            ctx.ch[i].error_limit = if sl[i] - br[i] > -0x100 {
-                wp_exp2((sl[i] - br[i] + 0x100) as i16)
+            let diff = sl[i].wrapping_sub(br[i]);
+            ctx.ch[i].error_limit = if diff > -0x100 {
+                wp_exp2(diff.wrapping_add(0x100) as i16)
             } else {
                 0
             };
@@ -1072,9 +1077,23 @@ fn init_ptable(table: &mut [i32; PTABLE_BINS], rate_i: u8, rate_s: u8) {
 /// `wv_dsd_silence()` from `wavpack.c`: fill a block's CRC-failed output.
 fn dsd_silence(dst: &mut [u8], samples: usize, stride: usize, stereo: bool) {
     for i in 0..samples {
-        dst[i * stride] = DSD_SILENCE;
+        let Some(left) = i.checked_mul(stride) else {
+            return;
+        };
+        if let Some(slot) = dst.get_mut(left) {
+            *slot = DSD_SILENCE;
+        } else {
+            return;
+        }
         if stereo {
-            dst[i * stride + 1] = DSD_SILENCE;
+            let Some(right) = left.checked_add(1) else {
+                return;
+            };
+            if let Some(slot) = dst.get_mut(right) {
+                *slot = DSD_SILENCE;
+            } else {
+                return;
+            }
         }
     }
 }
@@ -1090,6 +1109,14 @@ fn wv_unpack_dsd_high(
     stereo: bool,
 ) -> bool {
     let total_samples = ctx.samples;
+    let needed = total_samples
+        .checked_sub(1)
+        .and_then(|s| s.checked_mul(stride))
+        .and_then(|v| v.checked_add(usize::from(stereo)))
+        .map_or(0, |v| v + 1);
+    if dst.len() < needed {
+        return false;
+    }
     let mut filters = [DsdFilters::default(); 2];
     let mut ptable = [0i32; PTABLE_BINS];
     let mut checksum: u32 = 0xFFFF_FFFF;
@@ -1257,6 +1284,15 @@ fn wv_unpack_dsd_fast(
     stride: usize,
     stereo: bool,
 ) -> bool {
+    let needed = ctx
+        .samples
+        .checked_sub(1)
+        .and_then(|s| s.checked_mul(stride))
+        .and_then(|v| v.checked_add(usize::from(stereo)))
+        .map_or(0, |v| v + 1);
+    if dst.len() < needed {
+        return false;
+    }
     let mut probabilities = [[0u8; 256]; MAX_HISTORY_BINS];
     let mut summed_probabilities = [[0u16; 256]; MAX_HISTORY_BINS];
     let mut value_lookup = [0usize; MAX_HISTORY_BINS];
@@ -1441,6 +1477,14 @@ fn wv_unpack_dsd_copy(
     stereo: bool,
 ) -> bool {
     let total_samples = ctx.samples;
+    let needed = total_samples
+        .checked_sub(1)
+        .and_then(|s| s.checked_mul(stride))
+        .and_then(|v| v.checked_add(usize::from(stereo)))
+        .map_or(0, |v| v + 1);
+    if dst.len() < needed {
+        return false;
+    }
     let mut checksum: u32 = 0xFFFF_FFFF;
 
     if gbyte.bytes_left() != total_samples * if stereo { 2 } else { 1 } {
@@ -2029,7 +2073,13 @@ impl WavpackDecoder {
             self.channels = self.channel_layout.nb_channels.max(0) as u32;
         }
 
-        if ch_offset + u32::from(stereo) >= self.channels {
+        let block_channels = 1u32
+            .checked_add(u32::from(stereo))
+            .ok_or(Error::InvalidData)?;
+        let end_channel = ch_offset
+            .checked_add(block_channels)
+            .ok_or(Error::InvalidData)?;
+        if end_channel > self.channels {
             warn!("wavpack: too many channels coded in a packet");
             if ch_offset == 0 {
                 return Err(Error::InvalidData);
@@ -2041,14 +2091,35 @@ impl WavpackDecoder {
         }
 
         if got_dsd {
-            if dsd_out.is_none() {
-                *dsd_out = Some(vec![0u8; samples as usize * self.channels as usize]);
+            let total = (samples as usize)
+                .checked_mul(self.channels as usize)
+                .ok_or(Error::InvalidData)?;
+            let dsd_buf = dsd_out.get_or_insert_with(|| vec![0u8; total]);
+            if dsd_buf.len() != total {
+                return Err(Error::InvalidData);
             }
             let Some(mut dsd_gb) = dsd_gb.take() else {
                 return Err(Error::InvalidData);
             };
             let stride = self.channels as usize;
-            let dst = &mut dsd_out.as_mut().unwrap()[ch_offset as usize..];
+            let offset = usize::try_from(ch_offset).map_err(|_| Error::InvalidData)?;
+            let channels_in_block = 1usize + usize::from(stereo);
+            // Guard should have ensured this, but keep bounds checked for malformed input.
+            let last_channel = offset
+                .checked_add(channels_in_block - 1)
+                .ok_or(Error::InvalidData)?;
+            if last_channel >= stride {
+                return Err(Error::InvalidData);
+            }
+            let last_sample_offset = (samples as usize)
+                .checked_sub(1)
+                .and_then(|s| s.checked_mul(stride))
+                .and_then(|v| v.checked_add(last_channel))
+                .ok_or(Error::InvalidData)?;
+            if last_sample_offset >= dsd_buf.len() {
+                return Err(Error::InvalidData);
+            }
+            let dst = &mut dsd_buf[offset..];
             let ok = match dsd_mode {
                 3 => wv_unpack_dsd_high(&ctx, &mut dsd_gb, dst, stride, stereo_in),
                 1 => wv_unpack_dsd_fast(&ctx, &mut dsd_gb, dst, stride, stereo_in),
@@ -2060,12 +2131,24 @@ impl WavpackDecoder {
             if !stereo_in && stereo {
                 // WV_FALSE_STEREO: the right channel repeats the left one.
                 for i in 0..samples as usize {
-                    dst[i * stride + 1] = dst[i * stride];
+                    let left = i
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(offset))
+                        .ok_or(Error::InvalidData)?;
+                    let right = left.checked_add(1).ok_or(Error::InvalidData)?;
+                    if right >= dsd_buf.len() {
+                        return Err(Error::InvalidData);
+                    }
+                    dsd_buf[right] = dsd_buf[left];
                 }
             }
+            let next_ch_offset = ch_offset
+                .checked_add(1)
+                .and_then(|v| v.checked_add(u32::from(stereo)))
+                .ok_or(Error::InvalidData)?;
             return Ok(BlockOutput {
                 planes: Vec::new(),
-                ch_offset: ch_offset + 1 + u32::from(stereo),
+                ch_offset: next_ch_offset,
             });
         }
 
@@ -2181,3 +2264,46 @@ impl DecoderFactory for WavpackDecoderFactory {
 }
 
 inventory::submit!(&WavpackDecoderFactory as &dyn DecoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_decoder(channels: u32) -> WavpackDecoder {
+        WavpackDecoder {
+            codec_descriptor: CodecDescriptor {
+                id: CodecId::WavPack,
+                media_type: MediaType::Audio,
+                name: "wavpack",
+                long_name: "WavPack",
+                properties: CodecProperties::LOSSLESS,
+                profiles: &[],
+            },
+            output_queue: VecDeque::new(),
+            draining: false,
+            channel_layout: ChannelLayout::stereo(),
+            channels,
+            sample_rate: 44100,
+            time_base: Rational::new(1, 44100),
+        }
+    }
+
+    #[test]
+    fn dsd_malformed_channel_offset_returns_error() {
+        // Malformed DSD input with a too-small output buffer must not panic.
+        let mut dec = make_decoder(2);
+        let block: Vec<u8> = vec![
+            1, 0, 0, 0, // samples
+            0x00, 0x00, 0x00, 0x80, // flags: WV_DSD_DATA, stereo
+            0, 0, 0, 0, // crc
+            0x0E, 0x02, // WP_ID_DSD_DATA, size=2 words (4 bytes)
+            0x00, // rate_x
+            0x00, // mode: copy
+            0x11, 0x22, // one stereo sample
+        ];
+        let mut out_fmt = SampleFormat::None;
+        let mut dsd_out = Some(Vec::new()); // intentionally too small
+        let res = dec.decode_block(&block, 0, 1, &mut out_fmt, true, &mut dsd_out);
+        assert!(res.is_err());
+    }
+}
