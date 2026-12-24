@@ -187,7 +187,7 @@ FFmpeg 10.6%, DEBUG 15.7%). Multi-threaded throughput is not measured here.
 | FFmpeg `ffmpeg_g` DEBUG no-opt/no-asm | 4.559 +/- 0.714 s |
 
 In this flagged run Oxmpeg took roughly 3.3x the wall time of system FFmpeg
-n9.1; the ratio is an artifact of the contaminated window. The `ffmpeg_g` DEBUG bar is
+n9.1; this ratio is an artifact of the contaminated window and must not be quoted as a result. The `ffmpeg_g` DEBUG bar is
 `--disable-optimizations --enable-debug=3 --disable-asm`; it is not
 representative of optimized FFmpeg releases, and beating it does not mean
 beating released FFmpeg.
