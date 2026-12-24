@@ -561,6 +561,12 @@ impl<'a> SliceCoder<'a> {
         1usize << self.sps.log2_ctb_size
     }
 
+    /// `log2` of the I_PCM coding block the SPS allows. H.265 7.4.3.2 caps it
+    /// at `Min(CtbLog2SizeY, 5)`: a 64x64 CTB codes PCM only at 32x32 nodes.
+    fn pcm_log2(&self) -> u32 {
+        self.sps.pcm.log2_max_pcm_cb_size
+    }
+
     fn new(setup: SliceSetup<'a>, ctb_count: u32) -> Self {
         let qp = setup.qp;
         let min_pu_width = setup.params.width as usize >> setup.sps.log2_min_pu_size;
@@ -1099,16 +1105,15 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// One coding tree block: forced PCM, or the recursive coding quadtree.
+    /// One coding tree block: the recursive coding quadtree.
     fn encode_ctb(&mut self, x0: usize, y0: usize) {
-        let log2 = self.ctb_log2();
-        if self.slice_type == SliceType::I && (self.force_pcm || self.qp <= 0) {
-            self.encode_pcm(x0, y0);
-            self.set_ct_depth(x0, y0, log2, 0);
-            self.tu_events.push((x0, y0, log2));
-            return;
-        }
-        self.encode_coding_tree(x0, y0, log2, 0);
+        self.encode_coding_tree(x0, y0, self.ctb_log2(), 0);
+    }
+
+    /// Whether this I-slice codes losslessly as I_PCM everywhere
+    /// (`intra = pcm` or `qp = 0`).
+    fn forced_pcm(&self) -> bool {
+        self.slice_type == SliceType::I && (self.force_pcm || self.qp <= 0)
     }
 
     /// Recursive coding quadtree (H.265 7.3.8.4) with a rate-distortion choice
@@ -1135,6 +1140,22 @@ impl<'a> SliceCoder<'a> {
             && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
         let split_ctx =
             ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize;
+        // Forced I_PCM still walks the quadtree: the SPS caps PCM at
+        // Min(CtbLog2SizeY, 5), so a 64x64 CTB codes 32x32 PCM nodes
+        // (H.265 7.4.3.2) instead of one non-conformant 64x64 PCM CU.
+        if self.forced_pcm() && log2 >= self.pcm_log2() {
+            let split = log2 > self.pcm_log2();
+            self.encode_bin(split_ctx, split);
+            if split {
+                let half = (1usize << log2) >> 1;
+                for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                    self.encode_coding_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+                }
+            } else {
+                self.encode_cu(x0, y0, log2, depth);
+            }
+            return;
+        }
         // The intra prediction and DSP kernels top out at 32x32, so a 64x64
         // node is always split (the split flag is still explicit).
         let must_split = log2 > MAX_CU_LOG2;
@@ -1196,21 +1217,22 @@ impl<'a> SliceCoder<'a> {
             self.encode_intra_min_cb(x0, y0, log2);
             return;
         }
-        let (luma_mode, luma) = self.choose_luma(x0, y0, log2);
-        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, log2, luma_mode);
-        // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
-        // residual's distortion and rate, at the picture's `lambda^2`
-        // (`rd_lambda2`).
-        if log2 == self.ctb_log2() && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr)
-        {
-            self.encode_pcm(x0, y0);
-            self.tu_events.push((x0, y0, log2));
+        // Forced I_PCM is decided at the SPS's PCM coding block size.
+        if log2 == self.pcm_log2() && self.forced_pcm() {
+            self.encode_pcm(x0, y0, log2);
             return;
         }
-
-        // coding_unit(): above the minimum CB size intra part_mode is inferred
-        // to PART_2Nx2N, so only pcm_flag follows.
-        if log2 == self.ctb_log2() {
+        let (luma_mode, luma) = self.choose_luma(x0, y0, log2);
+        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, log2, luma_mode);
+        // I_PCM fallback: raw samples at 8 bits each against the residual's
+        // distortion and rate, at the picture's `lambda^2` (`rd_lambda2`).
+        if log2 == self.pcm_log2() {
+            if self.pcm_fallback && self.prefer_pcm(x0, y0, log2, &luma, &cb, &cr) {
+                self.encode_pcm(x0, y0, log2);
+                return;
+            }
+            // pcm_flag (H.265 7.3.8.5): present for CU sizes the SPS range
+            // allows, which is exactly the PCM coding block size here.
             self.encode_terminate(false);
         }
 
@@ -1924,7 +1946,8 @@ impl<'a> SliceCoder<'a> {
             if log2 == self.sps.log2_min_cb_size {
                 self.encode_intra_min_cb(x0, y0, log2);
             } else {
-                if log2 == self.ctb_log2() {
+                if log2 == self.pcm_log2() {
+                    // CU size inside the SPS PCM range: pcm_flag is present.
                     self.encode_terminate(false); // pcm_flag
                 }
                 self.encode_intra_body(
@@ -2161,7 +2184,8 @@ impl<'a> SliceCoder<'a> {
             .then_some(self.pps.log2_max_transform_skip_block_size)
     }
 
-    /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
+    /// Rate-distortion choice of I_PCM over transform-coded intra for one
+    /// candidate PCM coding block.
     ///
     /// PCM costs 8 bits per sample and reconstructs exactly; the intra path
     /// costs its nonzero coefficients and leaves `sse` behind.
@@ -2169,6 +2193,7 @@ impl<'a> SliceCoder<'a> {
         &self,
         x0: usize,
         y0: usize,
+        log2: u32,
         luma: &CodedBlock,
         cb: &CodedBlock,
         cr: &CodedBlock,
@@ -2176,53 +2201,53 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
         let c = y0 / 2 * cstride + x0 / 2;
-        let ctb = self.ctb_size();
-        let chroma_ctb = ctb / 2;
+        let size = 1usize << log2;
+        let chroma_size = size / 2;
         let mut sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &luma.recon,
-            ctb,
-        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, chroma_ctb)
-            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, chroma_ctb);
+            size,
+        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, chroma_size)
+            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, chroma_size);
         sse = sse.max(1);
         let nz = |b: &CodedBlock| b.levels.iter().filter(|&&v| v != 0).count() as u64;
         let bits = 24 + 2 * (nz(luma) + nz(cb) + nz(cr));
         let lambda2 = rd_lambda2(self.qp);
-        // 8-bit samples of a 4:2:0 CTB (luma plus two half-size chroma
+        // 8-bit samples of a 4:2:0 PCM block (luma plus two half-size chroma
         // planes) plus the pcm_alignment_zero_bit run.
-        let samples = (ctb * ctb * 3 / 2) as f64;
+        let samples = (size * size * 3 / 2) as f64;
         let pcm_cost = lambda2 * (8.0 * samples + 16.0);
         let intra_cost = sse as f64 + lambda2 * bits as f64;
         pcm_cost < intra_cost
     }
 
-    /// I_PCM fallback (H.265 7.3.8.7): no prediction, no transform.
-    fn encode_pcm(&mut self, x0: usize, y0: usize) {
-        let ctb = self.ctb_size();
-        let chroma_ctb = ctb / 2;
-        self.encode_bin(ctx::PART_MODE_OFFSET, true);
+    /// I_PCM (H.265 7.3.8.7): no prediction, no transform. `log2` is the PCM
+    /// coding block size from the SPS, `pcm_flag` has already been coded.
+    fn encode_pcm(&mut self, x0: usize, y0: usize, log2: u32) {
+        let size = 1usize << log2;
+        let chroma_size = size / 2;
         self.encode_terminate(true);
         self.bw.byte_align_zero();
-        self.put_pcm_samples(x0, y0);
+        self.put_pcm_samples(x0, y0, log2);
         // The decoder derives boundary strengths for the PCM CU in
         // hls_pcm_sample() (hls_transform_tree never runs for it).
-        self.tu_events.push((x0, y0, self.ctb_log2()));
+        self.tu_events.push((x0, y0, log2));
         // The PCM samples were raw bytes; re-arm the engine.
         self.cabac = CabacEncoder::new();
         // hls_pcm_sample(): the CU's samples are the source; the mode map is
         // reset to DC by intra_defaults().
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..ctb {
-            for x in 0..ctb {
+        for y in 0..size {
+            for x in 0..size {
                 let v = self.planes.luma[(y0 + y) * luma_stride + x0 + x];
                 self.pic.set_sample(0, x0 + x, y0 + y, u16::from(v));
             }
         }
         for (c_idx, plane) in [(1usize, &self.planes.cb), (2usize, &self.planes.cr)] {
-            for y in 0..chroma_ctb {
-                for x in 0..chroma_ctb {
+            for y in 0..chroma_size {
+                for x in 0..chroma_size {
                     let v = plane[(y0 / 2 + y) * chroma_stride + x0 / 2 + x];
                     self.pic
                         .set_sample(c_idx, x0 / 2 + x, y0 / 2 + y, u16::from(v));
@@ -2233,8 +2258,8 @@ impl<'a> SliceCoder<'a> {
         // pcm_loop_filter_disabled, so deblock and SAO leave it untouched.
         if self.sps.pcm.pcm_loop_filter_disabled {
             let log2_min_pu = self.sps.log2_min_pu_size;
-            for y in 0..ctb {
-                for x in 0..ctb {
+            for y in 0..size {
+                for x in 0..size {
                     let px = (x0 + x) >> log2_min_pu;
                     let py = (y0 + y) >> log2_min_pu;
                     if let Some(v) = self.is_pcm.get_mut(py * self.min_pu_width + px) {
@@ -2244,7 +2269,7 @@ impl<'a> SliceCoder<'a> {
             }
         }
         let min_pu = self.sps.log2_min_pu_size;
-        let n = ctb >> min_pu;
+        let n = size >> min_pu;
         for j in 0..n {
             for i in 0..n {
                 let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
@@ -2256,21 +2281,21 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// `pcm_sample()` (H.265 7.3.8.7): luma block, then Cb and Cr blocks.
-    fn put_pcm_samples(&mut self, x0: usize, y0: usize) {
-        let ctb = self.ctb_size();
-        let chroma_ctb = ctb / 2;
+    fn put_pcm_samples(&mut self, x0: usize, y0: usize, log2: u32) {
+        let size = 1usize << log2;
+        let chroma_size = size / 2;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..ctb {
+        for y in 0..size {
             let row = (y0 + y) * luma_stride + x0;
-            for &sample in &self.planes.luma[row..row + ctb] {
+            for &sample in &self.planes.luma[row..row + size] {
                 self.bw.put_bits(u32::from(sample), 8);
             }
         }
         for plane in [&self.planes.cb, &self.planes.cr] {
-            for y in 0..chroma_ctb {
+            for y in 0..chroma_size {
                 let row = (y0 / 2 + y) * chroma_stride + x0 / 2;
-                for &sample in &plane[row..row + chroma_ctb] {
+                for &sample in &plane[row..row + chroma_size] {
                     self.bw.put_bits(u32::from(sample), 8);
                 }
             }
@@ -4856,7 +4881,7 @@ mod tests {
     /// encoder's prediction loop bit-identical with the decoder.
     #[test]
     fn ctu_size_reconstruction_matches_decoder() {
-        for ctu in [32u32, 64] {
+        for ctu in [16u32, 32, 64] {
             for (w, h) in [(64u32, 64u32), (128, 96), (48, 40)] {
                 for depth in ["0", "1", "9"] {
                     let f = frame(w, h, |x, y| ((x * 7 + y * 13) % 256) as u8);
@@ -4870,6 +4895,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The `ctu_size` and `max_cu_depth` knobs must be observable in the
+    /// bitstream (a no-op option would fail here): each CTB size codes a
+    /// different coding tree, and a capped split search cannot reach the
+    /// partitions chosen by the RD search for this checkerboard (with
+    /// `pcm_fallback` off, so the root CTB is not swallowed by I_PCM).
+    /// Note the depth assertions use 32/64: a 16 CTB never wins by splitting
+    /// this content (the whole-CU RD cost is lower), so the cap is not
+    /// observable there.
+    #[test]
+    fn ctu_size_and_depth_change_the_coding_tree() {
+        // 8x8 checkerboard: 32x32 and 64x64 blocks split into 8x8 children
+        // that predict well, so the full split search partitions them while
+        // the depth-capped search cannot.
+        let noise = |x: u32, y: u32| if (x / 8 + y / 8).is_multiple_of(2) { 32 } else { 224 };
+        let encode = |ctu: u32, depth: &str| {
+            let f = frame(64, 64, noise);
+            let mut b = builder(64, 64, 26);
+            b.options.set("ctu_size", ctu.to_string());
+            b.options.set("max_cu_depth", depth);
+            // PCM fallback would soak up the whole CU at any CTB size; the
+            // depth cap is only observable when the RD split search runs.
+            b.options.set("pcm_fallback", "0");
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            encode_packet(&mut enc, &f)
+        };
+        let d16 = encode(16, "9");
+        let d32 = encode(32, "9");
+        let d64 = encode(64, "9");
+        assert_ne!(d16, d32);
+        assert_ne!(d32, d64);
+        assert_ne!(encode(32, "0"), d32);
+        assert_ne!(encode(64, "0"), d64);
     }
 
     /// Full-RD intra mode decision must keep the prediction loop bit-exact.
