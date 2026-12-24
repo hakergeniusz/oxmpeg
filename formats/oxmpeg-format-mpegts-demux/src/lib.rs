@@ -925,11 +925,6 @@ fn stream_type_to_codec(
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
         stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
         stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
-        // Caption service descriptor (0x86) on PRIVATE_DATA stream type:
-        // derive codec from the descriptor rather than defaulting to None.
-        stream_type::PRIVATE_DATA if reg_desc == u32::from(descriptor::CAPTION_SERVICE) => {
-            (CodecId::SubSrt, MediaType::Subtitle)
-        }
         _ => (CodecId::None, MediaType::Data),
     }
 }
@@ -1374,8 +1369,7 @@ mod tests {
         for &(st, pid) in entries {
             body.push(st);
             body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
-            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
-            body.extend_from_slice(desc);
+            body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
         }
         section(constants::PMT_TID, 1, &body)
     }
