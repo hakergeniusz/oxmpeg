@@ -9,13 +9,13 @@ This codebase is derived from two upstream projects:
 - [FFmpeg](https://github.com/FFmpeg/FFmpeg): its C source is read first and translated module by module into safe Rust. No bindgen, no c2rust, no FFI.
 - [the original wedeo project](https://github.com/sharifhsn/wedeo): the workspace layout, core traits, registry pattern, and verification harness came from there. This fork lives at [hakergeniusz/oxmpeg](https://github.com/hakergeniusz/oxmpeg).
 
-Essentially all code in this fork was written by **OpenCode**, without any human code written (except dependencies, which probably have some human code).
+Essentially all code in this fork was written by **OpenCode**, with no human-written code (third-party dependencies may contain some).
 
 See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state and links to the detailed gap docs. The current release is v0.3.0 (tag `v0.3.0` -> `099b389` peeled; workspace version 0.3.0).
 
 ## Highlights
 
-- **Bit-exact verification:** 281/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT). The two remaining CAVLC FMO vectors are a reference limitation: FFmpeg cannot decode FMO, while Oxmpeg matches the ITU/JM MD5s; see `H264.md` for details.
+- **Bit-exact verification:** 281/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT). The two remaining are FMO vectors FFmpeg cannot decode; Oxmpeg matches the ITU/JM MD5s, so this is a reference limitation (see `H264.md`).
 - **Native decoders:** H.264 (281/283 four-suite vectors bit-exact), VP9 (226/226 vectors bit-exact), and HEVC (222/227 vectors bit-exact against FFmpeg; of the 5 remaining, 3 are vectors the reference itself cannot decode and 2 are damaged streams with thread-dependent reference output), plus VP8 (partial; see Limitations), MPEG-1/2 video, baseline MJPEG/JPEG, still-image WebP (VP8 + VP8L), and FLAC audio.
 - **Encoders:** native H.264, HEVC, VP9, AAC-LC, and lossless WebP still-image encoders, plus AV1 encoding via the rav1e adapter and Opus encoding via the rusty-opus adapter.
 - **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM (including H.264/HEVC tracks and subtitle tracks), MPEG-TS, HLS (HTTP Live Streaming playlists over file/http), Ogg, FLV, AVI, FLAC, MP3, AIFF, AU, VOC, AC3, MXF (OP1a/OP-Atom), raw H.264/HEVC/MJPEG, and registered rawvideo. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM (including subtitle tracks), MPEG-TS, FLV, AVI, ADTS, MP3, FLAC, AIFF, AU, VOC, AC3, WebP, and rawvideo. The complete registry is in the generated [support matrix](#support-matrix).
@@ -187,8 +187,7 @@ FFmpeg 10.6%, DEBUG 15.7%). Multi-threaded throughput is not measured here.
 | FFmpeg `ffmpeg_g` DEBUG no-opt/no-asm | 4.559 +/- 0.714 s |
 
 In this flagged run Oxmpeg took roughly 3.3x the wall time of system FFmpeg
-n9.1; that ratio is an artifact of the contaminated window and must not be
-quoted as a result. The `ffmpeg_g` DEBUG bar is
+n9.1; the ratio is an artifact of the contaminated window. The `ffmpeg_g` DEBUG bar is
 `--disable-optimizations --enable-debug=3 --disable-asm`; it is not
 representative of optimized FFmpeg releases, and beating it does not mean
 beating released FFmpeg.

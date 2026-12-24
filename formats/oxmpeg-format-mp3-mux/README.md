@@ -12,6 +12,10 @@ header is enabled (`write_xing` defaults to 1).
 The Xing frame carries the frame count, the stream byte size, a seek TOC, the VBR
 quality field and the LAME extension (encoder string, encoder delay/padding, music
 length and CRCs), so players can probe the duration and seek without scanning the whole
+stream. FFmpeg reserves the frame at header time and rewrites it in the trailer
+by seeking back; this muxer does the same when the output is seekable, and
+buffers the audio until the trailer when it is not, because the Xing frame has
+to precede the audio.
 
 ## API
 

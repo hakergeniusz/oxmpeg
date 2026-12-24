@@ -83,7 +83,7 @@ filter based on the old p7 hypothesis.
 
 ## Staged implementation plan and completed stage 1
 
-# VP9 10/12-bit support: staged design
+### VP9 10/12-bit support: staged design
 
 ## Measured root cause
 
@@ -92,7 +92,7 @@ filter based on the old p7 hypothesis.
 8-bit-sized planes and wrong sample values: the entire reconstruction path
 (`FrameBuffer`, IDCT, intra prediction, motion compensation, loop filter) stores
 and clamps `u8`, while FFmpeg writes 9-16-bit planar samples in 16-bit
-containers. See `VP9_GAPS.md`.
+containers.
 
 ## Stage 1 (implemented and verified)
 
@@ -160,7 +160,7 @@ bit-exact on FATE high-depth vectors may the early return be removed.
 
 ## Other 8-bit failures: segkey_adpq and 210x198 (2026-11-27)
 
-# VP9 8-bit non-210x202 ground-truth triage (2026-11-27)
+### VP9 8-bit non-210x202 ground-truth triage (2026-11-27)
 
 Worktree: `<worktree>/vp9-other8`
 Base commit: `5e47eb4` (clean tree, no patch committed).
@@ -252,7 +252,7 @@ This section records the four differences enumerated at base `d86b9d2`. At
 HEAD `58d2c0c`, `vp91-2-04-yuv444.webm` is exact after `1486b7d` and `9153d35`,
 leaving three CRC differences; see `STATUS.md`.
 
-# VP9 remaining 8-bit differences: ground truth (2026-11-27)
+### VP9 remaining 8-bit differences: ground truth (2026-11-27)
 
 Worktree: `<worktree>/vp9-remaining`
 Base: `d86b9d2` (clean; all experiments were reverted, no commit).
@@ -514,7 +514,7 @@ reconstruction and MC before removing the gate.
 
 ## Verified u16 wiring plan (2026-11-28, no patch)
 
-# VP9 high-depth U16 wiring: verification and implementation design
+### VP9 high-depth U16 wiring: verification and implementation design
 
 Scope: verification only. No source file was modified. Worktree
 `<worktree>/vp9-highdepth-verify`,

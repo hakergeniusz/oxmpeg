@@ -1,6 +1,6 @@
 # oxmpeg
 
-AI-generated Rust rewrite of FFmpeg — a pure-Rust multimedia framework for
+AI-generated Rust rewrite of FFmpeg, a pure-Rust multimedia framework for
 decoding, encoding, demuxing, and muxing audio and video.
 
 No bindgen, no c2rust, no FFI. Licensed under LGPL-2.1-or-later (same as
