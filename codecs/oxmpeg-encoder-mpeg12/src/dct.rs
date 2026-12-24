@@ -288,6 +288,11 @@ impl QuantCtx {
         for j in 0..64 {
             let level = i32::from(q[j]);
             if level != 0 {
+                // FFmpeg's mpeg2_decode_block_non_intra() and
+                // dct_unquantize_mpeg2_inter_c() use oddified multiplication:
+                // ((2*|level| + 1) * qscale * quant_matrix[j]) >> 5.
+                // The plain |level| * qscale2 * matrix >> 4 is a half-step too small
+                // and desynchronises the reference picture across P frames.
                 let mag = (((level.abs() << 1) + 1) * qscale2 * i32::from(matrix[j])) >> 5;
                 out[j] = if level < 0 { -mag } else { mag } as i16;
             }
