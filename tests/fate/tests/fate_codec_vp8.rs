@@ -427,7 +427,8 @@ fn vp8_upscale_hints_do_not_change_decoded_frames() {
 #[test]
 fn vp8_fate_conformance_framecrc_parity() {
     // (sample, [(frame index, adler32, frame size)])
-    let cases: &[(&str, &[(usize, &str, usize)])] = &[
+    type FrameCrcCases = [(usize, &'static str, usize)];
+    let cases: &[(&str, &FrameCrcCases)] = &[
         (
             "vp8-test-vectors-r1/vp80-00-comprehensive-005.ivf",
             &[(1, "0x561729d7", 38016)],
