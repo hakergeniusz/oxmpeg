@@ -12,10 +12,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// against: the CI Test job installs n9.1 (`.github/workflows/ci.yml`).
 const MIN_INTEROP_FFMPEG: (u32, u32) = (9, 1);
 
+/// Environment variable that turns a missing FFmpeg into a test failure.
+///
+/// The CI Test job sets it because the interop assertions skip when
+/// `ffmpeg`/`ffprobe` is absent - the failure mode that hid eight real
+/// failures before PR #7 (issue #40).
+pub const REQUIRE_FFMPEG_ENV: &str = "OXMPEG_REQUIRE_FFMPEG";
+
+/// Whether a missing FFmpeg must fail instead of skipping.
+pub fn ffmpeg_required() -> bool {
+    env_requires_ffmpeg(std::env::var_os(REQUIRE_FFMPEG_ENV).as_deref())
+}
+
+/// Non-empty values count as set, so `OXMPEG_REQUIRE_FFMPEG=` is opt-out.
+pub fn env_requires_ffmpeg(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
 /// Check that `bin` is an FFmpeg CLI new enough for the interop assertions.
 ///
-/// Returns `false` when the binary cannot be run at all, so callers keep
-/// skipping like before. Panics when it runs but reports an FFmpeg older than
+/// Returns `false` when the binary cannot be run at all, so local runs
+/// without FFmpeg keep skipping; with [`REQUIRE_FFMPEG_ENV`] set (CI) a
+/// missing binary panics instead. Panics when it runs but reports an FFmpeg older than
 /// [`MIN_INTEROP_FFMPEG`]: the assertions encode FFmpeg 9.1's behaviour, and
 /// older releases fail them in misleading ways (issue #40) - 8.0.1 writes no
 /// padding edit list and ignores the one Oxmpeg writes (45056 instead of 44100
@@ -25,13 +43,20 @@ const MIN_INTEROP_FFMPEG: (u32, u32) = (9, 1);
 /// differently.
 pub fn require_interop_ffmpeg(bin: &str) -> bool {
     let Ok(output) = Command::new(bin).arg("-version").output() else {
+        assert!(
+            !ffmpeg_required(),
+            "FFmpeg binary '{bin}' could not be run, but env var {} is set: the CI Test job installs \
+             FFmpeg n9.1, so the interop assertions must never skip (issue \
+             #40). Install FFmpeg or unset the variable.",
+            REQUIRE_FFMPEG_ENV,
+        );
         return false;
     };
     if let Some(version) = parse_ffmpeg_version(&output.stdout) {
         assert!(
             version >= MIN_INTEROP_FFMPEG,
-            "{bin} is FFmpeg {}.{}, but these interop assertions are calibrated \
-             against FFmpeg {}.{} (the CI Test job installs n9.1, see issue \
+            "FFmpeg {}.{} is too old for these interop assertions, which are \
+             calibrated against FFmpeg {}.{} (the CI Test job installs n9.1, see issue \
              #40). Install a matching FFmpeg or put one first on PATH.",
             version.0,
             version.1,
