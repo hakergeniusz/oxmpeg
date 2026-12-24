@@ -786,6 +786,107 @@ fn chapter_cue_offsets_are_samples() {
 }
 
 #[test]
+fn rifx_chapter_cue_round_trip() {
+    let path = temp_path("rifx-chapters");
+    let pcm = test_pcm();
+    let chapters = test_chapters();
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&chapters).unwrap();
+    mux_to_file_params(&mut muxer, &path, test_params_be(), &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFX");
+    // Every chunk size is big-endian, including cue and LIST adtl.
+    assert_eq!(u32_at_be(&bytes, 4) as u64, bytes.len() as u64 - 8);
+    let cue = bytes.windows(4).position(|w| w == b"cue ").unwrap();
+    assert_eq!(u32_at_be(&bytes, cue + 4), 4 + 24 * 2);
+    // Cue point payload fields stay little-endian.
+    assert_eq!(u32_at(&bytes, cue + 8), 2);
+    assert_eq!(u32_at(&bytes, cue + 12), 1);
+    assert_eq!(u32_at(&bytes, cue + 36), 2);
+    assert_eq!(u32_at(&bytes, cue + 56), 1000);
+
+    let list = bytes.windows(4).position(|w| w == b"LIST").unwrap();
+    assert_eq!(&bytes[list + 8..list + 12], b"adtl");
+    let labl = bytes.windows(4).position(|w| w == b"labl").unwrap();
+    let labl_size = u32_at_be(&bytes, labl + 4) as usize;
+    assert_eq!(labl_size, 4 + "Intro".len() + 1);
+    // The labl payload fields also stay little-endian.
+    assert_eq!(u32_at(&bytes, labl + 8), 1);
+    assert_eq!(&bytes[labl + 12..labl + 12 + 5], b"Intro");
+    let intro_sub = 8 + labl_size + (labl_size & 1);
+    let verse_labl_size = 4 + "Verse".len() + 1;
+    let verse_sub = 8 + verse_labl_size + (verse_labl_size & 1);
+    assert_eq!(
+        u32_at_be(&bytes, list + 4) as usize,
+        4 + intro_sub + verse_sub
+    );
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16be);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.chapters.len(), 2);
+    for (got, want) in header.chapters.iter().zip(&chapters) {
+        assert_eq!(got.start, want.start);
+        assert_eq!(got.time_base, want.time_base);
+        assert_eq!(got.title(), want.title());
+        assert_eq!(got.end, oxmpeg_core::timestamp::NOPTS_VALUE);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn titleless_chapter_gets_cue_but_no_labl() {
+    let path = temp_path("chapter-untitled");
+    let time_base = oxmpeg_core::rational::Rational::new(1, 48000);
+    let mut intro = Chapter::new(1, time_base, 0, oxmpeg_core::timestamp::NOPTS_VALUE);
+    intro.set_title("Intro");
+    let untitled = Chapter::new(2, time_base, 500, oxmpeg_core::timestamp::NOPTS_VALUE);
+    let chapters = vec![intro, untitled];
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&chapters).unwrap();
+    mux_to_file(&mut muxer, &path, &test_pcm());
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.windows(4).filter(|w| *w == b"labl").count(), 1);
+    let list = bytes.windows(4).position(|w| w == b"LIST").unwrap();
+    let sub_size = 4 + "Intro".len() + 1;
+    assert_eq!(
+        u32_at(&bytes, list + 4) as usize,
+        4 + 8 + sub_size + (sub_size & 1)
+    );
+
+    let (header, _) = demux_file(&path);
+    assert_eq!(header.chapters.len(), 2);
+    assert_eq!(header.chapters[0].title(), Some("Intro"));
+    assert_eq!(header.chapters[1].title(), None);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn all_titleless_chapters_omit_adtl_list() {
+    let path = temp_path("chapter-all-untitled");
+    let time_base = oxmpeg_core::rational::Rational::new(1, 48000);
+    let chapters = vec![
+        Chapter::new(1, time_base, 0, oxmpeg_core::timestamp::NOPTS_VALUE),
+        Chapter::new(2, time_base, 500, oxmpeg_core::timestamp::NOPTS_VALUE),
+    ];
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&chapters).unwrap();
+    mux_to_file(&mut muxer, &path, &test_pcm());
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"cue "));
+    assert!(!bytes.windows(4).any(|w| w == b"LIST"));
+    assert!(!bytes.windows(4).any(|w| w == b"labl"));
+
+    let (header, _) = demux_file(&path);
+    assert_eq!(header.chapters.len(), 2);
+    assert!(header.chapters.iter().all(|c| c.title().is_none()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn no_chapters_output_is_byte_identical() {
     let plain = temp_path("no-chapters-plain");
     let empty = temp_path("no-chapters-empty");

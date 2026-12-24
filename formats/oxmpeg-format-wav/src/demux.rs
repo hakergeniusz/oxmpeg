@@ -837,65 +837,73 @@ impl Demuxer for WavDemuxer {
                     }
                 }
             } else if kind == ChunkKind::List {
+                // wav_read_header(): a LIST chunk shorter than its 4-byte
+                // list type fails with AVERROR_INVALIDDATA.
+                if payload_size < 4 {
+                    return Err(Error::InvalidData);
+                }
                 // wav_read_header(): LIST adtl holds 'labl' labels keyed by
                 // cue point id; FFmpeg only applies them to chapters that the
                 // earlier cue chunk created.
-                if payload_size >= 4 {
-                    let list_type = io.read_u32le()?;
-                    if list_type == u32::from_le_bytes(*b"adtl") {
-                        let list_end = next_tag_ofs;
-                        loop {
-                            let pos = io.tell()?;
-                            if chapters.is_empty() || pos >= list_end {
-                                break;
-                            }
-                            let sub_tag = match io.read_u32le() {
-                                Ok(t) => t,
+                let list_type = io.read_u32le()?;
+                if list_type == u32::from_le_bytes(*b"adtl") {
+                    let list_end = next_tag_ofs;
+                    loop {
+                        let pos = io.tell()?;
+                        if chapters.is_empty() || pos >= list_end {
+                            break;
+                        }
+                        let sub_tag = match io.read_u32le() {
+                            Ok(t) => t,
+                            Err(_) => break,
+                        };
+                        if sub_tag != u32::from_le_bytes(*b"labl") {
+                            break;
+                        }
+                        let sub_size = match io.read_u32le() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        };
+                        if sub_size < 5 {
+                            break;
+                        }
+                        let id = match io.read_u32le() {
+                            Ok(id) => id,
+                            Err(_) => break,
+                        };
+                        // avio_get_str(): keep 511 chars, consume through
+                        // the NUL within the remaining sub-chunk bytes.
+                        let maxlen = sub_size - 4;
+                        let mut label = Vec::new();
+                        let mut read = 0;
+                        while read < maxlen {
+                            let c = match io.read_u8() {
+                                Ok(c) => c,
                                 Err(_) => break,
                             };
-                            if sub_tag != u32::from_le_bytes(*b"labl") {
+                            read += 1;
+                            if c == 0 {
                                 break;
                             }
-                            let sub_size = match io.read_u32le() {
-                                Ok(s) => s,
-                                Err(_) => break,
-                            };
-                            if sub_size < 5 {
+                            if label.len() < 511 {
+                                label.push(c);
+                            }
+                        }
+                        // FFmpeg stores the raw label bytes in the chapter
+                        // metadata dictionary; oxmpeg metadata values are
+                        // Rust Strings, so invalid UTF-8 is lossily replaced
+                        // with U+FFFD. Known divergence: non-UTF-8 labels do
+                        // not round-trip byte for byte.
+                        let title = String::from_utf8_lossy(&label).into_owned();
+                        for chapter in &mut chapters {
+                            if chapter.id == i64::from(id) {
+                                chapter.set_title(title);
                                 break;
                             }
-                            let id = match io.read_u32le() {
-                                Ok(id) => id,
-                                Err(_) => break,
-                            };
-                            // avio_get_str(): keep 511 chars, consume through
-                            // the NUL within the remaining sub-chunk bytes.
-                            let maxlen = sub_size - 4;
-                            let mut label = Vec::new();
-                            let mut read = 0;
-                            while read < maxlen {
-                                let c = match io.read_u8() {
-                                    Ok(c) => c,
-                                    Err(_) => break,
-                                };
-                                read += 1;
-                                if c == 0 {
-                                    break;
-                                }
-                                if label.len() < 511 {
-                                    label.push(c);
-                                }
-                            }
-                            let title = String::from_utf8_lossy(&label).into_owned();
-                            for chapter in &mut chapters {
-                                if chapter.id == i64::from(id) {
-                                    chapter.set_title(title);
-                                    break;
-                                }
-                            }
-                            // avio_skip(pb, avio_tell(pb) & 1): word alignment.
-                            if io.tell()? & 1 == 1 {
-                                io.skip(1)?;
-                            }
+                        }
+                        // avio_skip(pb, avio_tell(pb) & 1): word alignment.
+                        if io.tell()? & 1 == 1 {
+                            io.skip(1)?;
                         }
                     }
                 }
@@ -1220,6 +1228,46 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         (header, packets)
+    }
+
+    /// Like [`demux_bytes`] but returns the header result without unwrapping.
+    fn demux_header_result(bytes: &[u8]) -> Result<DemuxerHeader> {
+        use oxmpeg_format::io::FileIo;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_wav_demux_result_{}_{}.wav",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let mut io = BufferedIo::new(Box::new(FileIo::open(path.to_str().unwrap()).unwrap()));
+        let mut demuxer = WavDemuxer::new();
+        let result = demuxer.read_header(&mut io);
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn too_short_list_chunk_is_rejected() {
+        // wav_read_header(): a LIST chunk whose size is under 4 bytes fails
+        // with AVERROR_INVALIDDATA instead of being skipped.
+        let fmt = pcm_fmt(2, 48000, 16, 0);
+        let wav = make_wav(&fmt, None, &[0u8; 16]);
+        let mut body = wav[12..].to_vec();
+        body.extend_from_slice(b"LIST");
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 4]); // 3-byte payload plus word padding
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(&body);
+        assert!(matches!(
+            demux_header_result(&bytes),
+            Err(Error::InvalidData)
+        ));
     }
 
     fn pcm_fmt(channels: u16, sample_rate: u32, bits: u16, extra: usize) -> Vec<u8> {

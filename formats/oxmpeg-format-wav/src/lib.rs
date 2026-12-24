@@ -231,15 +231,32 @@ impl WavMuxer {
         samples.clamp(0, i64::from(u32::MAX)) as u32
     }
 
+    /// Write a chunk size in the file's byte order. RIFX chunk sizes are
+    /// big-endian; payload fields keep their own fixed layout.
+    fn write_chunk_size(&self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let size = u32::try_from(size).map_err(|_| Error::InvalidArgument)?;
+        if self.big_endian {
+            io.write_u32be(size)
+        } else {
+            io.write_u32le(size)
+        }
+    }
+
     /// Write the `cue ` chunk: one 24-byte cue point per chapter, named by
     /// its 1-based index (the `labl` labels in the `adtl` list use the same
-    /// ids).
+    /// ids). The chunk size follows the file byte order; cue point fields are
+    /// always little-endian.
     fn write_cue_chunk(&self, io: &mut BufferedIo, sample_rate: u32) -> Result<()> {
+        let nb_cues = u32::try_from(self.chapters.len()).map_err(|_| Error::InvalidArgument)?;
+        let payload_size = 4u64
+            .checked_add(24 * u64::from(nb_cues))
+            .ok_or(Error::InvalidArgument)?;
         io.write_bytes(b"cue ")?;
-        io.write_u32le(4 + 24 * self.chapters.len() as u32)?;
-        io.write_u32le(self.chapters.len() as u32)?;
+        self.write_chunk_size(io, payload_size)?;
+        io.write_u32le(nb_cues)?;
         for (i, chapter) in self.chapters.iter().enumerate() {
-            io.write_u32le(i as u32 + 1)?; // dwName (cue point id)
+            let id = u32::try_from(i + 1).map_err(|_| Error::InvalidArgument)?;
+            io.write_u32le(id)?; // dwName (cue point id)
             io.write_u32le(0)?; // dwPosition (play order; unused by FFmpeg)
             io.write_bytes(b"data")?; // fccChunk
             io.write_u32le(0)?; // dwChunkStart (0 for WAV)
@@ -249,26 +266,45 @@ impl WavMuxer {
         Ok(())
     }
 
-    /// Write the `LIST adtl` chunk with one `labl` title per chapter.
+    /// Write the `LIST adtl` chunk with one `labl` title per titled chapter.
+    /// Chapters without a title keep their cue point but get no `labl` entry;
+    /// the LIST chunk is omitted when no chapter has a title.
     fn write_adtl_chunk(&self, io: &mut BufferedIo) -> Result<()> {
-        let titles: Vec<&str> = self
-            .chapters
-            .iter()
-            .map(|chapter| chapter.title().unwrap_or(""))
-            .collect();
+        let mut labels: Vec<(u32, &str)> = Vec::new();
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            if let Some(title) = chapter.title()
+                && !title.is_empty()
+            {
+                let id = u32::try_from(i + 1).map_err(|_| Error::InvalidArgument)?;
+                labels.push((id, title));
+            }
+        }
+        if labels.is_empty() {
+            return Ok(());
+        }
         let mut list_size = 4u64; // "adtl"
-        for title in &titles {
-            let sub_size = 4 + title.len() as u64 + 1; // id + text + NUL
-            list_size += 8 + sub_size + (sub_size & 1);
+        let mut sub_sizes = Vec::with_capacity(labels.len());
+        for (_, title) in &labels {
+            let title_len = u64::try_from(title.len()).map_err(|_| Error::InvalidArgument)?;
+            let sub_size = 4u64
+                .checked_add(title_len)
+                .and_then(|v| v.checked_add(1)) // id + text + NUL
+                .ok_or(Error::InvalidArgument)?;
+            u32::try_from(sub_size).map_err(|_| Error::InvalidArgument)?;
+            list_size = list_size
+                .checked_add(8)
+                .and_then(|v| v.checked_add(sub_size))
+                .and_then(|v| v.checked_add(sub_size & 1))
+                .ok_or(Error::InvalidArgument)?;
+            sub_sizes.push(sub_size);
         }
         io.write_bytes(b"LIST")?;
-        io.write_u32le(list_size as u32)?;
+        self.write_chunk_size(io, list_size)?;
         io.write_bytes(b"adtl")?;
-        for (i, title) in titles.iter().enumerate() {
-            let sub_size = 4 + title.len() as u32 + 1;
+        for ((id, title), sub_size) in labels.iter().zip(&sub_sizes) {
             io.write_bytes(b"labl")?;
-            io.write_u32le(sub_size)?;
-            io.write_u32le(i as u32 + 1)?;
+            self.write_chunk_size(io, *sub_size)?;
+            io.write_u32le(*id)?;
             io.write_bytes(title.as_bytes())?;
             io.write_u8(0)?;
             if sub_size & 1 == 1 {
@@ -280,9 +316,14 @@ impl WavMuxer {
 }
 
 /// Write a RIFF chunk: fourcc, 32-bit payload size, payload, word padding.
-fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> {
+fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8], big_endian: bool) -> Result<()> {
+    let size = u32::try_from(payload.len()).map_err(|_| Error::InvalidArgument)?;
     io.write_bytes(id)?;
-    io.write_u32le(payload.len() as u32)?;
+    if big_endian {
+        io.write_u32be(size)?;
+    } else {
+        io.write_u32le(size)?;
+    }
     io.write_bytes(payload)?;
     if !payload.len().is_multiple_of(2) {
         io.write_u8(0)?;
@@ -377,7 +418,7 @@ impl Muxer for WavMuxer {
         // oxmpeg-only passthrough; it goes before data like other header
         // chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(disp) = &self.disp {
-            write_chunk(io, b"DISP", disp)?;
+            write_chunk(io, b"DISP", disp, self.big_endian)?;
         }
 
         // Instrument chunk (MIDI note/velocity mapping), captured from the
@@ -385,7 +426,7 @@ impl Muxer for WavMuxer {
         // this is an oxmpeg-only passthrough; it goes before data like other
         // header chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(inst) = &self.inst {
-            write_chunk(io, b"inst", inst)?;
+            write_chunk(io, b"inst", inst, self.big_endian)?;
         }
 
         // data chunk header
