@@ -4910,7 +4910,13 @@ mod tests {
         // 8x8 checkerboard: 32x32 and 64x64 blocks split into 8x8 children
         // that predict well, so the full split search partitions them while
         // the depth-capped search cannot.
-        let noise = |x: u32, y: u32| if (x / 8 + y / 8).is_multiple_of(2) { 32 } else { 224 };
+        let noise = |x: u32, y: u32| {
+            if (x / 8 + y / 8).is_multiple_of(2) {
+                32
+            } else {
+                224
+            }
+        };
         let encode = |ctu: u32, depth: &str| {
             let f = frame(64, 64, noise);
             let mut b = builder(64, 64, 26);
