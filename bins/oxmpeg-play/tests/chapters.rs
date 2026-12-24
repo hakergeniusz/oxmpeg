@@ -132,6 +132,10 @@ fn next_chapter_seek_lands_on_the_chapter_start() {
     ]);
     assert!(ok, "seek-test to chapter 1 failed: {stderr}");
     assert!(
+        stderr.contains("seek-test: PASS (2 epochs)"),
+        "expected the start and chapter[1] epochs: {stderr}"
+    );
+    assert!(
         stderr.contains("seek-test: case=chapter[1]"),
         "missing chapter epoch report: {stderr}"
     );
