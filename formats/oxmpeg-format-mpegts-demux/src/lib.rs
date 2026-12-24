@@ -18,7 +18,7 @@ mod eit;
 mod pes;
 mod section;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
@@ -253,7 +253,14 @@ impl MpegTsDemuxer {
         {
             return;
         }
-        let crc = u32::from_be_bytes(section[section.len() - 4..].try_into().unwrap());
+        let Some(tail) = section
+            .len()
+            .checked_sub(4)
+            .and_then(|i| section.get(i..i + 4))
+        else {
+            return;
+        };
+        let crc = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
         if filter.skip_identical(h.version, crc) {
             return;
         }
@@ -266,7 +273,7 @@ impl MpegTsDemuxer {
                     SectionKind::Pat => self.handle_pat_table(&table),
                     SectionKind::Pmt => self.handle_pmt_table(&table),
                     SectionKind::Sdt | SectionKind::Eit => {
-                        unreachable!("only PAT and PMT are reassembled")
+                        debug!(?kind, pid, "unexpected reassembled PSI table kind");
                     }
                 }
             }
@@ -341,6 +348,18 @@ impl MpegTsDemuxer {
         }
 
         if table.version_changed {
+            let new_pmt_pids: HashSet<u16> = entries.iter().map(|&(_, pid)| pid).collect();
+            let stale_pmt_pids: HashSet<u16> = self
+                .pmt_pids
+                .iter()
+                .copied()
+                .filter(|pid| !new_pmt_pids.contains(pid))
+                .collect();
+            // Drop PMT filters/tables for PIDs no longer advertised by the PAT.
+            self.sections.retain(|pid, filter| {
+                !(filter.kind == SectionKind::Pmt && stale_pmt_pids.contains(pid))
+            });
+            self.tables.retain(|pid, _| !stale_pmt_pids.contains(pid));
             self.pmt_pids.clear();
             for program in &mut self.programs {
                 if !entries.iter().any(|&(sid, _)| u32::from(sid) == program.id) {
@@ -1791,6 +1810,48 @@ mod tests {
         assert_eq!(p.stream_indices.len(), 1);
         let idx = p.stream_indices[0];
         assert_eq!(demuxer.stream_to_pid[idx], 0x102);
+    }
+
+    /// A PAT version bump that drops a program also drops the stale PMT PID's
+    /// filter and reassembly state.
+    #[test]
+    fn pat_version_change_drops_stale_pmt_pid() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1000), (2, 0x1010)], 0, 0, 0),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1000,
+            &pmt_section(1, &[(0x1b, 0x100)], 0, 0, 0),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1010,
+            &pmt_section(2, &[(0x0f, 0x101)], 0, 0, 0),
+            0,
+        ));
+        // Version 1 drops program 2 (and its PMT PID 0x1010).
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1000)], 1, 0, 0),
+            1,
+        ));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        assert!(demuxer.sections.contains_key(&0x1000));
+        assert!(!demuxer.sections.contains_key(&0x1010));
+        assert!(!demuxer.tables.contains_key(&0x1010));
+        assert!(demuxer.pmt_pids.contains(&0x1000));
+        assert!(!demuxer.pmt_pids.contains(&0x1010));
+        let p1 = demuxer.programs.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(p1.pmt_pid, 0x1000);
+        let p2 = demuxer.programs.iter().find(|p| p.id == 2).unwrap();
+        assert!(p2.stream_indices.is_empty());
     }
 
     #[test]
