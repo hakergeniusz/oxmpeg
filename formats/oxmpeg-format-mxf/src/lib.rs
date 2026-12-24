@@ -1175,7 +1175,12 @@ impl MxfDemuxer {
                 .map(|k| k.length)
                 .unwrap_or(0);
             let edit_unit_byte_count = if media_type == MediaType::Audio && is_pcm_codec(codec_id) {
-                u32::try_from(bytes_per_unit).unwrap_or(0)
+                // bytes_per_unit is an i64; only positive values that fit in
+                // u32 are usable as an edit unit byte count.
+                match u32::try_from(bytes_per_unit) {
+                    Ok(v) if v > 0 => v,
+                    _ => 0,
+                }
             } else if stream_duration > 0
                 && first_essence_length > 0
                 && first_essence_length % stream_duration as u64 == 0
