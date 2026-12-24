@@ -1034,6 +1034,11 @@ fn check_d10_file(ffmpeg: &str, ffprobe: &str, path: &str, bits: u32, pcm_format
         ])
         .output()
         .unwrap();
+    assert!(
+        pcm.status.success(),
+        "ffmpeg -c copy failed: {}",
+        String::from_utf8_lossy(&pcm.stderr)
+    );
     let reference_pcm = pcm.stdout;
 
     let mut input = InputContext::open(path).unwrap();
@@ -1050,12 +1055,13 @@ fn check_d10_file(ffmpeg: &str, ffprobe: &str, path: &str, bits: u32, pcm_format
         .map(|p| (p.stream_index, p.pts, p.dts, p.duration, p.data.size()))
         .collect();
     // FFmpeg leaves the DTS of intra-only video unset and its generic layer
-    // derives one from has_b_frames, which our demuxer API does not have; the
-    // audio stream (the D-10 essence this test covers) must match exactly.
+    // derives one from has_b_frames, which our demuxer API does not have, so
+    // video drops dts; the audio stream (the D-10 essence this test covers)
+    // must match exactly.
     let video = |l: &[(usize, i64, i64, i64, usize)]| {
         l.iter()
             .filter(|p| p.0 == 0)
-            .map(|p| (p.0, p.1, p.4))
+            .map(|p| (p.0, p.1, p.3, p.4))
             .collect::<Vec<_>>()
     };
     let audio = |l: &[(usize, i64, i64, i64, usize)]| {
@@ -1082,7 +1088,7 @@ fn ffmpeg_generated_d10_aes3_packets_match_ffprobe() {
     };
     for (codec, bits, pcm_format) in [("pcm_s24le", 24u32, "s24le"), ("pcm_s16le", 16, "s16le")] {
         let path = tmp_path(&format!("oxmpeg_mxf_d10_{bits}.mxf"));
-        let status = std::process::Command::new(&ffmpeg)
+        let mux = std::process::Command::new(&ffmpeg)
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -1120,12 +1126,13 @@ fn ffmpeg_generated_d10_aes3_packets_match_ffprobe() {
                 "mxf_d10",
                 path.as_str(),
             ])
-            .status()
+            .output()
             .unwrap();
-        if !status.success() {
-            eprintln!("SKIP: ffmpeg could not write a D-10 MXF ({codec})");
-            continue;
-        }
+        assert!(
+            mux.status.success(),
+            "ffmpeg could not write a D-10 MXF ({codec}): {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
         check_d10_file(&ffmpeg, &ffprobe, &path, bits, pcm_format);
     }
 }

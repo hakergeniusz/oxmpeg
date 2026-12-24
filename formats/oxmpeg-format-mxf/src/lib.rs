@@ -556,8 +556,11 @@ fn unpack_d10_aes3(data: &[u8], channels: u32, bits: u32) -> Result<Vec<u8>> {
     }
     let channels = channels as usize;
     let out_sample = if bits == 24 { 3 } else { 2 };
-    let groups = data.len().saturating_sub(4) / 32;
-    let mut out = Vec::with_capacity(groups * channels * out_sample);
+    // Exact iteration count: one per full 32-byte group plus one for a
+    // trailing partial group that still holds `channels` words.
+    let payload = data.len().saturating_sub(4);
+    let iterations = payload / 32 + usize::from(payload % 32 >= channels * 4);
+    let mut out = Vec::with_capacity(iterations * channels * out_sample);
     let mut src = data.get(4..).unwrap_or(&[]);
     while src.len() >= channels * 4 {
         for _ in 0..channels {
@@ -2267,11 +2270,23 @@ impl Demuxer for MxfDemuxer {
                     Self::seek_forward(io, klv.next)?;
                     continue;
                 };
+                if klv.length == 0 {
+                    // FFmpeg's av_get_packet(..., 0) succeeds and returns an
+                    // empty packet; keep demuxing instead of erroring.
+                    return Ok(self.make_packet(stream_index, Vec::new(), klv.offset as i64));
+                }
                 let track = &self.tracks[stream_index];
+                // D-10 AES3 elements skip the clip-wrapped fast path: the raw
+                // words are not PCM, so they go through the unpacker below
+                // (FFmpeg checks the AES3 key after the wrapping adjustment;
+                // without an index we cannot split a multi-frame element into
+                // frames, so an oversized element fails with InvalidData
+                // instead of emitting garbage).
                 if track.wrapping == Wrapping::Clip
                     && track.media_type == MediaType::Audio
-                    && is_pcm_codec(track.codec_id)
                     && track.bytes_per_unit > 0
+                    && is_pcm_codec(track.codec_id)
+                    && !is_d10_aes3_key(&klv.key)
                 {
                     self.current_klv_remaining = klv.length;
                     self.current_klv_stream = Some(stream_index);
