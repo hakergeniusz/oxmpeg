@@ -2499,8 +2499,7 @@ impl Demuxer for WebmDemuxer {
         for attachment in &self.attachments {
             let stream_index = streams.len();
             if let Some(codec_id) = image_codec_from_mime(&attachment.mime) {
-                let mut params = CodecParameters::new(codec_id, MediaType::Video);
-                params.time_base = Rational::new(1, 90_000);
+                let params = CodecParameters::new(codec_id, MediaType::Video);
                 let mut stream = Stream::new(stream_index, params);
                 // Attached pictures have no timing; FFmpeg leaves them on the
                 // default 1/90000 stream time base.

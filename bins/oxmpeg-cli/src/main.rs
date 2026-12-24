@@ -1374,8 +1374,7 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             }
 
             // Stream-qualified codec options: -c:v:1, -c:a:0, -c:s:2 ...
-            other if parse_stream_codec_spec(other).is_some() => {
-                let (media_type, index) = parse_stream_codec_spec(other).unwrap();
+            other if let Some((media_type, index)) = parse_stream_codec_spec(other) => {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
                 opts.stream_codecs.push((media_type, index, value));
