@@ -723,17 +723,22 @@ impl Mpeg12Decoder {
         }
         self.start_picture()?;
         let field_pic = self.picture_structure != PICT_FRAME;
-        let mut mb_y = usize::from(slice_code - 1) << usize::from(field_pic);
+        let mut mb_y = usize::from(slice_code - 1);
+        let mut gb = BitReader::new(payload);
+        if self.is_mpeg2() && self.mb_height > 2800 / 16 {
+            // slice_vertical_position_extension (3 bits): bits 9-7 of the
+            // macroblock row.  The start code carries the low 7 bits.  Matches
+            // FFmpeg mpeg12dec.c (mb_y += (*buf_ptr&0xE0)<<2) and
+            // mpeg_decode_slice() which consumes the same 3 bits.
+            let ext = gb.read_bits(3)? as usize;
+            mb_y += ext << 7;
+        }
+        mb_y <<= usize::from(field_pic);
         if self.picture_structure == PICT_BOTTOM_FIELD {
             mb_y += 1;
         }
         if mb_y >= self.mb_height {
             return Ok(());
-        }
-
-        let mut gb = BitReader::new(payload);
-        if self.is_mpeg2() && self.mb_height > 2800 / 16 {
-            gb.skip_bits(3);
         }
         self.qscale = mpeg_get_qscale(&mut gb, self.q_scale_type)?;
         if self.qscale == 0 {
