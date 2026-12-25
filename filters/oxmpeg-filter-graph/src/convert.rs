@@ -405,7 +405,12 @@ fn scale_packed_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame>
     if video.planes.is_empty() || src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
         return Err(Error::InvalidData);
     }
-    let src = video.planes[0].buffer.data();
+    let data = video.planes[0].buffer.data();
+    let offset = video.planes[0].offset;
+    if offset >= data.len() {
+        return Err(Error::InvalidData);
+    }
+    let src = &data[offset..];
     let stride = video.planes[0].linesize;
     let min_len = (src_h - 1) * stride + src_w * bytes_per_pixel;
     if stride < src_w * bytes_per_pixel || src.len() < min_len {
