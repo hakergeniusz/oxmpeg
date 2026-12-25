@@ -96,6 +96,10 @@ pub enum CodecId {
     SubHdmvText = 0x17017, // AV_CODEC_ID_HDMV_TEXT_SUBTITLE
     SubTtml = 0x17018,     // AV_CODEC_ID_TTML
 
+    // Data codecs for metadata carrying streams.
+    /// ID3v2 timed metadata, as carried in an MPEG-TS metadata PID.
+    TimedId3 = 0x18009, // AV_CODEC_ID_TIMED_ID3 (0x18000 + 9)
+
     // Dummy codec for streams carrying only metadata (ffmetadata demuxer).
     Ffmetadata = 0x21000, // AV_CODEC_ID_FFMETADATA
     DvdNav = 0x1701b,     // AV_CODEC_ID_DVD_NAV
@@ -187,6 +191,7 @@ impl CodecId {
             CodecId::SubWebvtt => "webvtt",
             CodecId::SubHdmvText => "hdmv_text_subtitle",
             CodecId::SubTtml => "ttml",
+            CodecId::TimedId3 => "timed_id3",
             CodecId::Ffmetadata => "ffmetadata",
             CodecId::DvdNav => "dvd_nav",
         }
@@ -280,6 +285,7 @@ impl CodecId {
             "webvtt" => Self::SubWebvtt,
             "hdmv_text_subtitle" | "hdmv_text" => Self::SubHdmvText,
             "ttml" => Self::SubTtml,
+            "timed_id3" => Self::TimedId3,
             "ffmetadata" => Self::Ffmetadata,
             "dvd_nav" => Self::DvdNav,
             _ => return None,
@@ -378,6 +384,7 @@ mod tests {
             CodecId::SubWebvtt,
             CodecId::SubHdmvText,
             CodecId::SubTtml,
+            CodecId::TimedId3,
             CodecId::Ffmetadata,
             CodecId::DvdNav,
         ];
@@ -485,5 +492,14 @@ mod tests {
             CodecId::from_name("hdmv_pgs_subtitle"),
             Some(CodecId::SubPgs)
         );
+    }
+
+    #[test]
+    fn timed_id3_matches_ffmpeg_avcodec_id() {
+        // The AV_CODEC_ID_FIRST_UNKNOWN block starts at 0x18000 with TTF;
+        // TIMED_ID3 is the ninth entry after it (libavcodec/codec_id.h).
+        assert_eq!(CodecId::TimedId3 as u32, 0x18009);
+        assert_eq!(CodecId::TimedId3.name(), "timed_id3");
+        assert_eq!(CodecId::from_name("timed_id3"), Some(CodecId::TimedId3));
     }
 }

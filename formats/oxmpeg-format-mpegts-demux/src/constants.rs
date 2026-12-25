@@ -118,6 +118,7 @@ pub mod stream_id {
 pub mod descriptor {
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0a;
+    pub const METADATA: u8 = 0x26;
     pub const SERVICE: u8 = 0x48;
     /// DVB AC-3 descriptor (ETSI EN 300 468).
     pub const AC3: u8 = 0x6a;
