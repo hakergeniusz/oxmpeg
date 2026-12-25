@@ -31,8 +31,13 @@ tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz && install -m755 bin/oxmpeg-* ~/.local/
 ```sh
 git clone https://github.com/hakergeniusz/oxmpeg.git
 cd oxmpeg
-cargo build --release   # target/release/oxmpeg-cli, target/release/oxmpeg-play
+cargo build --release   # oxmpeg-cli and oxmpeg-play (headless default)
 ```
+
+The default workspace build excludes `oxmpeg-gui`. To build the GUI, install the
+system libraries it needs on Debian/Ubuntu
+(`libfontconfig1-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`)
+and run `cargo build -p oxmpeg-gui --release` (or `cargo build --workspace --release`).
 
 ## 🎬 Quick start
 
