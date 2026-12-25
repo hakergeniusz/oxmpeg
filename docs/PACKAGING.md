@@ -20,8 +20,8 @@ Both packages ship three binaries built from the workspace:
   Rust 1.95.0 toolchain during the build.
 - **`nasm`** on x86_64 (required by the `rav1d` AV1 adapter).
 - **Linux build libraries**: `libasound2-dev`, `pkg-config`, `cmake`, plus for
-  the GPUI UI `libwayland-dev`, `libxkbcommon-dev`, `libvulkan-dev`,
-  `libfontconfig1-dev`, `libfreetype-dev`, `libx11-dev`, `libxcb1-dev`.
+  the GPUI UI `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`,
+  `libvulkan-dev`, `libfontconfig1-dev`, `libx11-dev`, `libxcb1-dev`.
 - **Runtime libraries**: `libwayland-client`, `libxkbcommon`, `libasound`,
   `libvulkan1` and a Vulkan ICD (Mesa / `mesa-vulkan-drivers`, including
   lavapipe for software rendering on Xvfb or headless sessions).
@@ -116,3 +116,10 @@ python3 -c 'import xml.etree.ElementTree as ET; ET.parse("flatpak/io.github.hake
 desktop-file-validate flatpak/io.github.hakergeniusz.Oxmpeg.desktop
 flatpak-builder --show-manifest flatpak/io.github.hakergeniusz.Oxmpeg.yml >/dev/null
 ```
+
+### GPUI system deps & workspace builds
+
+The `libxkbcommon-x11-dev` dependency listed above is required when building the
+GPUI-based `oxmpeg-gui` binary. Bare workspace builds that exclude the `gpui`
+crate (i.e., building only `bins/oxmpeg-cli` and `bins/oxmpeg-play`) are covered
+by PR #444 and do not need this dependency.

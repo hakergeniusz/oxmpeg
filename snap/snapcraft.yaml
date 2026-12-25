@@ -74,6 +74,7 @@ parts:
       - libwayland-dev
       - libx11-dev
       - libxkbcommon-dev
+      - libxkbcommon-x11-dev
       - libxcb1-dev
       - nasm
       - pkg-config
@@ -85,6 +86,7 @@ parts:
       - libwayland-client0
       - libx11-6
       - libxkbcommon0
+      - libxkbcommon-x11-0
       - libxcb1
     override-build: |
       set -eux
