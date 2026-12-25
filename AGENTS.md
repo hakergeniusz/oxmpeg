@@ -22,7 +22,7 @@ Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
 
 Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, 1236 workspace tests.
+`cargo clippy --workspace --all-targets -- -D warnings`; workspace test count not re-measured at HEAD; `rg '#\[test\]' --glob '*.rs' --glob '!target/**' --glob '!FFmpeg/**' --glob '!vendor/**' --glob '!agent/**'` reports 3,879 occurrences (upper bound, not a nextest pass count).
 
 ## Philosophy
 
