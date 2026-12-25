@@ -75,12 +75,12 @@ EOF
 #!/usr/bin/env bash
 if [ "${MOCK_LDD_MODE:-gnu}" = "musl" ]; then
   if [ "${1:-}" = "--version" ]; then
-    echo "musl libc (x86_64)"
-    echo "Version 1.2.5"
-    exit 0
+    echo "musl libc (x86_64)" >&2
+    echo "Version 1.2.4-git" >&2
+    exit 1
   fi
-  echo "ldd (musl libc)"
-  exit 0
+  echo "ldd (musl libc)" >&2
+  exit 1
 fi
 if [ "${1:-}" = "--version" ]; then
   echo "ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39"
@@ -140,6 +140,17 @@ run_install() {
     OXMPEG_DRY_RUN=1 \
     "$@" \
     sh "$INSTALL_SH" --dry-run 2>&1
+}
+
+run_install_bash() {
+  local mockdir=$1; shift
+  local home_dir="$TMP/home"
+  mkdir -p "$home_dir/.local/bin"
+  env PATH="$mockdir:$PATH" \
+    HOME="$home_dir" \
+    OXMPEG_DRY_RUN=1 \
+    "$@" \
+    bash "$INSTALL_SH" --dry-run 2>&1
 }
 
 # --- syntax checks (required by task) ---
@@ -212,6 +223,24 @@ out=$(run_install "$mock" MOCK_LDD_MODE=gnu) && rc=0 || rc=$?
 assert_exit "macOS arm64 exits 0" 0 "$rc"
 assert_contains "macOS arm64 selects macos asset" "$out" "asset: oxmpeg-0.5.0-macos-aarch64.tar.gz"
 assert_not_contains "macOS does not mention linux" "$out" "linux-"
+
+# --- x86_64 musl with real musl ldd mock -> musl asset (sh invocation) ---
+echo "== x86_64 musl (real mock, sh) =="
+mock="$TMP/mock-x64-musl-real-sh"
+write_mock_bin "$mock" Linux x86_64 musl
+out=$(run_install "$mock" MOCK_LDD_MODE=musl) && rc=0 || rc=$?
+assert_exit "x86_64 musl (sh) exits 0" 0 "$rc"
+assert_contains "x86_64 musl (sh) selects musl asset" "$out" "asset: oxmpeg-0.5.0-linux-x86_64-musl.tar.gz"
+assert_contains "x86_64 musl (sh) reports musl libc" "$out" "(musl)"
+
+# --- x86_64 musl with real musl ldd mock -> musl asset (bash invocation) ---
+echo "== x86_64 musl (real mock, bash) =="
+mock="$TMP/mock-x64-musl-real-bash"
+write_mock_bin "$mock" Linux x86_64 musl
+out=$(run_install_bash "$mock" MOCK_LDD_MODE=musl) && rc=0 || rc=$?
+assert_exit "x86_64 musl (bash) exits 0" 0 "$rc"
+assert_contains "x86_64 musl (bash) selects musl asset" "$out" "asset: oxmpeg-0.5.0-linux-x86_64-musl.tar.gz"
+assert_contains "x86_64 musl (bash) reports musl libc" "$out" "(musl)"
 
 echo ""
 echo "results: $passes passed, $fails failed"
