@@ -583,6 +583,204 @@ fn write_extended_content(io: &mut BufferedIo, metadata: &Metadata) -> Result<()
     end_header(io, hpos)
 }
 
+/// Parse a `creation_time` metadata value into microseconds since the Unix
+/// epoch.
+///
+/// Accepts the ISO-8601 form FFmpeg writes (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`,
+/// optionally with a numeric timezone) and a Unix timestamp in seconds
+/// (integer or decimal). Returns `None` when the value cannot be parsed.
+fn parse_creation_time_us(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    // ISO-8601: starts with a year and has '-' date separators.
+    if value.len() >= 19 && value.as_bytes().get(4) == Some(&b'-') {
+        return parse_iso8601_us(value);
+    }
+    parse_unix_timestamp_us(value)
+}
+
+fn parse_unix_timestamp_us(value: &str) -> Option<i64> {
+    let (sign, digits) = match value.as_bytes().first() {
+        Some(b'-') => (-1i64, &value[1..]),
+        Some(b'+') => (1i64, &value[1..]),
+        _ => (1i64, value),
+    };
+    let (whole, frac) = match digits.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (digits, None),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: i64 = whole.parse().ok()?;
+    let mut us_frac: i64 = 0;
+    if let Some(frac) = frac {
+        if !frac.is_empty() && !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut frac_digits = frac.as_bytes().iter().copied();
+        for _ in 0..6 {
+            let d = i64::from(frac_digits.next().unwrap_or(b'0') - b'0');
+            us_frac = us_frac * 10 + d;
+        }
+        // Round half-up from the 7th fractional digit, matching common
+        // metadata formatting precision.
+        if let Some(d7) = frac_digits.next()
+            && (b'5'..=b'9').contains(&d7)
+        {
+            us_frac += 1;
+        }
+        if us_frac == 1_000_000 {
+            let total_secs = secs.checked_add(1)?;
+            return total_secs.checked_mul(1_000_000)?.checked_mul(sign);
+        }
+    }
+    let total = secs.checked_mul(1_000_000)?.checked_add(us_frac)?;
+    total.checked_mul(sign)
+}
+
+/// Parse `YYYY-MM-DDTHH:MM:SS[.frac][Z|(+|-)HH[:MM[:SS]]]` to microseconds
+/// since the Unix epoch.
+fn parse_iso8601_us(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    if bytes.get(4) != Some(&b'-') {
+        return None;
+    }
+    let month: i64 = value.get(5..7)?.parse().ok()?;
+    if bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let day: i64 = value.get(8..10)?.parse().ok()?;
+    let sep = *bytes.get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour: i64 = value.get(11..13)?.parse().ok()?;
+    if bytes.get(13) != Some(&b':') {
+        return None;
+    }
+    let minute: i64 = value.get(14..16)?.parse().ok()?;
+    if bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let second: i64 = value.get(17..19)?.parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    let mut us_frac: i64 = 0;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        let frac = &value[start..pos];
+        if frac.is_empty() {
+            return None;
+        }
+        let mut frac_digits = frac.as_bytes().iter().copied();
+        for _ in 0..6 {
+            let d = i64::from(frac_digits.next().unwrap_or(b'0') - b'0');
+            us_frac = us_frac * 10 + d;
+        }
+    }
+
+    let mut tz_offset_secs: i64 = 0;
+    if let Some(&b) = bytes.get(pos) {
+        match b {
+            b'Z' | b'z' => {
+                pos += 1;
+            }
+            b'+' | b'-' => {
+                let sign: i64 = if b == b'-' { -1 } else { 1 };
+                pos += 1;
+                let (tz_h, tz_m, consumed) = parse_tz_hm(&value[pos..])?;
+                tz_offset_secs = sign * (tz_h * 3600 + tz_m * 60);
+                pos += consumed;
+            }
+            _ if b.is_ascii_whitespace() => {}
+            _ => return None,
+        }
+    }
+    if !value[pos..].trim().is_empty() {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let day_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    let utc_secs = day_secs.checked_sub(tz_offset_secs)?;
+    utc_secs.checked_mul(1_000_000)?.checked_add(us_frac)
+}
+
+fn parse_tz_hm(tz: &str) -> Option<(i64, i64, usize)> {
+    let tz = tz.trim_end();
+    let bytes = tz.as_bytes();
+    let (h, m, consumed) = if bytes.len() >= 5 && bytes[2] == b':' {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        let m: i64 = tz.get(3..5)?.parse().ok()?;
+        let consumed =
+            if bytes.len() >= 8 && bytes[5] == b':' && bytes[6..8].iter().all(u8::is_ascii_digit) {
+                8
+            } else {
+                5
+            };
+        (h, m, consumed)
+    } else if bytes.len() >= 4 && bytes[0..4].iter().all(u8::is_ascii_digit) {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        let m: i64 = tz.get(2..4)?.parse().ok()?;
+        (h, m, 4)
+    } else if bytes.len() >= 2 && bytes[0..2].iter().all(u8::is_ascii_digit) {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        (h, 0, 2)
+    } else {
+        return None;
+    };
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some((h, m, consumed))
+}
+
+/// Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Convert `creation_time` metadata to a Windows FILETIME (100-ns intervals
+/// since 1601-01-01), falling back to [`FILETIME_EPOCH`] when absent or not
+/// parseable.
+fn creation_time_filetime(metadata: &Metadata) -> u64 {
+    metadata
+        .get("creation_time")
+        .and_then(parse_creation_time_us)
+        .and_then(|us| {
+            let ft = i128::from(us) * 10 + i128::from(FILETIME_EPOCH);
+            u64::try_from(ft).ok()
+        })
+        .unwrap_or(FILETIME_EPOCH)
+}
+
 // ---------------------------------------------------------------------------
 // Header writing
 // ---------------------------------------------------------------------------
@@ -622,7 +820,7 @@ impl AsfMuxer {
         let hpos = put_header(io, &ASF_FILE_HEADER)?;
         io.write_bytes(&ASF_MY_GUID)?; // file id
         io.write_u64le(file_size)?;
-        io.write_u64le(FILETIME_EPOCH)?; // creation time
+        io.write_u64le(creation_time_filetime(&self.metadata))?; // creation time
         io.write_u64le(self.nb_packets)?; // number of packets
         io.write_u64le(duration as u64)?; // end timestamp (100ns)
         io.write_u64le(self.duration as u64)?; // duration (100ns)
