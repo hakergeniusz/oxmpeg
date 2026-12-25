@@ -439,3 +439,24 @@ jobs:
             echo "No results: the regression step produced no output (outcome: ${{ steps.regression.outcome }}). Check the failing step above." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: macOS build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - name: Install native dependencies
+        run: brew list nasm >/dev/null 2>&1 || brew install nasm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-build
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Build CLI and player
+        run: cargo build --release --bin oxmpeg-cli --bin oxmpeg-play
