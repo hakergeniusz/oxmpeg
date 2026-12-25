@@ -2,7 +2,7 @@
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
+use oxmpeg_core::packet::{Packet, PacketSideDataType};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::Stream;
@@ -11,7 +11,7 @@ use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
 use tracing::warn;
 
-use crate::{MS_TIME_BASE, rescale_duration, rescale_ts};
+use crate::{MS_TIME_BASE, read_i32, rescale_duration, rescale_ts, side_data};
 
 /// SubRip muxer, a port of FFmpeg's `SRTContext`.
 #[derive(Debug)]
@@ -36,18 +36,6 @@ impl Default for SrtMuxer {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// First side data entry of `kind`, mirroring `av_packet_get_side_data()`.
-fn side_data(packet: &Packet, kind: PacketSideDataType) -> Option<&PacketSideData> {
-    packet.side_data.iter().find(|sd| sd.data_type == kind)
-}
-
-/// Read one little-endian `int` from a 16-byte position side data blob.
-fn read_i32(data: &[u8], offset: usize) -> i32 {
-    let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(&data[offset..offset + 4]);
-    i32::from_le_bytes(bytes)
 }
 
 impl Muxer for SrtMuxer {

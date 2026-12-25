@@ -515,6 +515,21 @@ Whole `PG`-framed packets are also accepted directly as a superset of the
 raw-segment packet form. Segment errors are logged and ignored by default
 and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
+## WebVTT subtitles
+
+**FFmpeg**: `libavformat/webvttdec.c` drops `STYLE` and `REGION` blocks, and
+`webvttenc.c` writes only the `WEBVTT` header plus one cue per packet, so a
+WebVTT to WebVTT remux loses the styling. Cue text is written verbatim.
+
+**Oxmpeg**: `oxmpeg-format-subtitle-demux` keeps `STYLE` block contents as
+`webvtt_style` stream metadata (multiple blocks joined by a newline) and
+`oxmpeg-format-subtitle-mux` writes each block back as its own `STYLE`
+block, so styling survives a remux. Cue settings are carried as side data
+both ways, and when position rectangle side data meets a known canvas the
+muxer derives `align`/`line`/`position` settings. A raw `-->` inside cue
+text is escaped as `--&gt;`, since a WebVTT cue payload must not contain
+that sequence.
+
 ## ASF (WMV/WMA) demuxer
 
 ### Stream aspect ratio

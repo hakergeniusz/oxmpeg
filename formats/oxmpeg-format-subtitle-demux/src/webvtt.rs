@@ -22,12 +22,16 @@ use crate::text::{chunks, decode_file, has_extension, parse_vtt_timestamp, read_
 /// WebVTT demuxer, a port of FFmpeg's `WebVTTContext`.
 pub struct WebVttDemuxer {
     queue: SubtitleQueue,
+    /// `STYLE` block contents, exposed as `webvtt_style` stream metadata so
+    /// a WebVTT to WebVTT remux keeps the styling. FFmpeg drops them.
+    styles: Vec<String>,
 }
 
 impl WebVttDemuxer {
     pub fn new() -> Self {
         Self {
             queue: SubtitleQueue::from_events(Vec::new(), false),
+            styles: Vec::new(),
         }
     }
 
@@ -38,6 +42,7 @@ impl WebVttDemuxer {
 
     /// Parse a decoded WebVTT document (`webvtt_read_header()`).
     fn parse(&mut self, text: &str) {
+        self.styles.clear();
         let mut events = Vec::new();
         // The X-TIMESTAMP-MAP option (and its 90 kHz time base) is not
         // exposed; with the default timestamp_map=0 the offset is zero.
@@ -56,7 +61,24 @@ impl WebVttDemuxer {
             {
                 continue;
             }
-            if cue.starts_with("STYLE") || cue.starts_with("REGION") || cue.starts_with("NOTE") {
+            // The keyword is the whole first line (plus optional trailing
+            // spaces/tabs): a cue identifier like "STYLE1" is not a STYLE
+            // block.
+            if cue
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim_end_matches([' ', '\t']) == "STYLE")
+            {
+                // Keep the CSS after the "STYLE" keyword line, preserving
+                // indentation on its first line.
+                if let Some(style) = cue.split_once('\n').map(|(_, rest)| rest.trim_end())
+                    && !style.is_empty()
+                {
+                    self.styles.push(style.to_string());
+                }
+                continue;
+            }
+            if cue.starts_with("REGION") || cue.starts_with("NOTE") {
                 continue;
             }
 
@@ -159,6 +181,15 @@ impl Demuxer for WebVttDemuxer {
         let params = CodecParameters::new(CodecId::SubWebvtt, MediaType::Subtitle);
         let mut stream = Stream::new(0, params);
         stream.time_base = MS_TIME_BASE;
+        if !self.styles.is_empty() {
+            // Join with a blank line, which ends a WebVTT block and therefore
+            // cannot occur inside a `STYLE` block's CSS. Single newlines in
+            // multi-line CSS stay intact, and the muxer splits on the blank
+            // line to emit one `STYLE` block per original block.
+            stream
+                .metadata
+                .set("webvtt_style", self.styles.join("\n\n"));
+        }
 
         Ok(DemuxerHeader {
             streams: vec![stream],
@@ -329,12 +360,50 @@ mod tests {
     }
 
     #[test]
-    fn style_region_and_header_chunks_are_skipped() {
+    fn style_blocks_become_metadata_and_region_chunks_are_skipped() {
         let data = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
                      REGION\nid:r1\n\n00:01.000 --> 00:02.000\nx\n";
-        let (_, packets) = demux(data);
+        let (streams, packets) = demux(data);
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(
+            streams[0].metadata.get("webvtt_style"),
+            Some("::cue { color: red }")
+        );
+    }
+
+    #[test]
+    fn style_keyword_accepts_trailing_spaces_and_tabs() {
+        let data = b"WEBVTT\n\nSTYLE \t\n::cue { color: red }\n\n\
+                     00:01.000 --> 00:02.000\nx\n\n\
+                     00:03.000 --> 00:04.000\ny\n";
+        let (streams, packets) = demux(data);
+        assert_eq!(
+            streams[0].metadata.get("webvtt_style"),
+            Some("::cue { color: red }")
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(packets[1].data.data(), b"y");
+    }
+
+    #[test]
+    fn cue_identifier_starting_with_style_is_not_a_style_block() {
+        let data = b"WEBVTT\n\nSTYLE1\n00:01.000 --> 00:02.000\nx\n";
+        let (streams, packets) = demux(data);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(packets[0].side_data[0].data, b"STYLE1");
+        assert!(streams[0].metadata.get("webvtt_style").is_none());
+    }
+
+    #[test]
+    fn reparsing_does_not_accumulate_styles() {
+        let mut dmx = WebVttDemuxer::new();
+        dmx.parse("WEBVTT\n\nSTYLE\n::cue { color: red }\n\n00:01.000 --> 00:02.000\nx\n");
+        assert_eq!(dmx.styles, ["::cue { color: red }"]);
+        dmx.parse("WEBVTT\n\n00:03.000 --> 00:04.000\ny\n");
+        assert!(dmx.styles.is_empty());
     }
 
     #[test]

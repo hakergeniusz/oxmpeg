@@ -30,6 +30,7 @@ pub use srt::SrtMuxer;
 pub use ttml::TtmlMuxer;
 pub use webvtt::WebVttMuxer;
 
+use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 
@@ -57,6 +58,18 @@ pub(crate) fn rescale_duration(duration: i64, src: Rational, dst: Rational) -> i
     } else {
         duration
     }
+}
+
+/// First side data entry of `kind`, mirroring `av_packet_get_side_data()`.
+pub(crate) fn side_data(packet: &Packet, kind: PacketSideDataType) -> Option<&PacketSideData> {
+    packet.side_data.iter().find(|sd| sd.data_type == kind)
+}
+
+/// Read one little-endian `int` at `offset` of a side data blob.
+pub(crate) fn read_i32(data: &[u8], offset: usize) -> i32 {
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&data[offset..offset + 4]);
+    i32::from_le_bytes(bytes)
 }
 
 #[cfg(test)]

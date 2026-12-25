@@ -7,8 +7,11 @@
 use std::io::SeekFrom;
 use std::sync::{Arc, Mutex};
 
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::packet::Packet;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketSideDataType};
 use oxmpeg_format::demuxer::{Demuxer, Stream};
 use oxmpeg_format::io::{BufferedIo, IoContext};
 use oxmpeg_format::muxer::Muxer;
@@ -193,6 +196,160 @@ fn ttml_demux_mux_demux_roundtrip() {
     let (streams2, packets2) = demux(&mut TtmlDemuxer::new(), &muxed);
     assert_eq!(streams2[0].time_base, streams[0].time_base);
     assert_eq!(cues(&packets2), cues(&packets));
+}
+
+/// A WebVTT file with a STYLE block: the styling must survive a remux.
+const WEBVTT_STYLE: &[u8] = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
+00:00:01.000 --> 00:00:02.000\nHello\n";
+
+#[test]
+fn webvtt_style_blocks_survive_remux() {
+    let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_STYLE);
+    assert_eq!(
+        streams[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }")
+    );
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert!(
+        String::from_utf8_lossy(&muxed).starts_with("WEBVTT\n\nSTYLE\n::cue { color: red }\n"),
+        "{}",
+        String::from_utf8_lossy(&muxed)
+    );
+
+    let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(
+        streams2[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }")
+    );
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
+/// Two STYLE blocks: the demuxer joins them into one metadata string with a
+/// blank line, so the muxer must split them back into separate blocks. A
+/// single joined block would contain a blank line, which terminates it on
+/// re-demux and makes the second half swallow the following cues.
+const WEBVTT_TWO_STYLES: &[u8] = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
+STYLE\n::cue(b) { font-weight: bold }\n\n\
+00:00:01.000 --> 00:00:02.000\nHello\n\n\
+00:00:03.000 --> 00:00:04.000\nWorld\n";
+
+#[test]
+fn webvtt_multiple_style_blocks_survive_remux() {
+    let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_TWO_STYLES);
+    assert_eq!(
+        streams[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+    );
+    assert_eq!(packets.len(), 2);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\nSTYLE\n::cue { color: red }\n\nSTYLE\n::cue(b) { font-weight: bold }\n\
+         \n00:01.000 --> 00:02.000\nHello\n\n00:03.000 --> 00:04.000\nWorld\n"
+    );
+
+    let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(
+        streams2[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+    );
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
+/// A multi-line CSS rule inside a single STYLE block, followed by another
+/// STYLE block and cues: single newlines inside CSS must not be treated as
+/// block separators (splitting them corrupted rules and dedup dropped braces).
+const WEBVTT_MULTILINE_STYLE: &[u8] = concat!(
+    "WEBVTT\n\nSTYLE \n",
+    "::cue {\n  color: red;\n  background: black;\n}\n\n",
+    "STYLE\n::cue(b) { font-weight: bold }\n\n",
+    "00:00:01.000 --> 00:00:02.000\nHello\n\n",
+    "00:00:03.000 --> 00:00:04.000\nWorld\n"
+)
+.as_bytes();
+
+#[test]
+fn webvtt_multiline_css_style_survives_remux() {
+    const STYLE_METADATA: &str =
+        "::cue {\n  color: red;\n  background: black;\n}\n\n::cue(b) { font-weight: bold }";
+    let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_MULTILINE_STYLE);
+    assert_eq!(
+        streams[0].metadata.get("webvtt_style"),
+        Some(STYLE_METADATA)
+    );
+    assert_eq!(packets.len(), 2);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\nSTYLE\n::cue {\n  color: red;\n  background: black;\n}\n\n\
+         STYLE\n::cue(b) { font-weight: bold }\n\
+         \n00:01.000 --> 00:02.000\nHello\n\n00:03.000 --> 00:04.000\nWorld\n"
+    );
+
+    let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(
+        streams2[0].metadata.get("webvtt_style"),
+        Some(STYLE_METADATA)
+    );
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
+/// SubRip with FFmpeg's `X1:.. X2:.. Y1:.. Y2:..` position trailer.
+const SRT_POSITION: &[u8] =
+    b"1\n00:00:01,000 --> 00:00:03,000  X1:100 X2:500 Y1:600 Y2:700\nBoxed\n";
+
+#[test]
+fn srt_positions_become_webvtt_cue_settings() {
+    let (mut streams, packets) = demux(&mut SrtDemuxer::new(), SRT_POSITION);
+    assert_eq!(
+        packets[0].side_data[0].data_type,
+        PacketSideDataType::SubtitlePosition
+    );
+
+    // The position rectangle is in pixels, so mapping it to WebVTT
+    // percentages needs the reference canvas (normally the video size).
+    streams[0].codec_params.width = 1000;
+    streams[0].codec_params.height = 1000;
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\n00:01.000 --> 00:03.000 align:start line:60% position:10%\nBoxed\n"
+    );
+
+    // Parse the settings back from the remuxed WebVTT.
+    let (_, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(packets2[0].side_data.len(), 1);
+    assert_eq!(
+        packets2[0].side_data[0].data_type,
+        PacketSideDataType::WebvttSettings
+    );
+    assert_eq!(
+        packets2[0].side_data[0].data,
+        b"align:start line:60% position:10%"
+    );
+}
+
+#[test]
+fn srt_positions_use_a_canvas_from_a_later_stream() {
+    let (mut streams, packets) = demux(&mut SrtDemuxer::new(), SRT_POSITION);
+    assert_eq!(streams[0].codec_params.width, 0);
+
+    // Subtitle streams rarely carry dimensions, so the canvas has to come
+    // from the first stream that has one (normally the video stream).
+    let mut video = Stream::new(1, CodecParameters::new(CodecId::H264, MediaType::Video));
+    video.codec_params.width = 1000;
+    video.codec_params.height = 1000;
+    streams.push(video);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\n00:01.000 --> 00:03.000 align:start line:60% position:10%\nBoxed\n"
+    );
 }
 
 const ASS: &[u8] = b"[Script Info]\nTitle: Roundtrip\nScriptType: v4.00+\n\n\
