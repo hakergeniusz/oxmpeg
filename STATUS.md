@@ -6,8 +6,8 @@ rows stating an SNR. The HEVC sweep uses the reference flags
 `-reinit_filter 0 -noautorotate -an`. Research appendices keep their original
 dates and commits; the numbers below are the current ones.
 
-Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
-0.3.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
+Release: **v0.5.0** (tag `v0.5.0` -> `b90f764` peeled, 2026-12-23); workspace version
+0.5.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
 crate inventory, branch ancestry (`git merge-base --is-ancestor` /
 `git cherry`) and `wc -l` counts; the suite counts below are the
 2026-12-12 measurements and were not re-run for this audit. Rechecked
@@ -25,7 +25,7 @@ are marked "re-measure pending".
 | JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD, PAFF I field pairs and P field references (`15b92b9`, `88c732c`), CRF/VBV rate control (`6d22ba9`, PR #26), Main-profile and field-aware VUI signalling for PAFF (`84f277a`, PR #71) | `codecs/oxmpeg-encoder-h264` |
-| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output. Inter MC and SAO CTB filtering perf landed (PR #17): -46.9% MC and -16.5% SAO instructions on 8 samples, 389.7G -> 175.02G cumulative (~-55%), sweep unchanged at 222/227; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC, native port | **222/227** (97.8%) native-only (`OXMPEG_DECODER=hevc`) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output. `oxmpeg-framecrc` links both HEVC decoders (native `hevc` priority 100, oxideav adapter `hevc_oxideav` priority 110, so the adapter wins by default); the default shipped adapter sweep measured 190/227 at `3492364c` (see [HEVC_GAPS.md](HEVC_GAPS.md)). Inter MC and SAO CTB filtering perf landed (PR #17): -46.9% MC and -16.5% SAO instructions on 8 samples, 389.7G -> 175.02G cumulative (~-55%), native sweep unchanged at 222/227; [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping, hierarchical B QP allocation and anchor prioritisation (`1cd3812`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-hevc` |
 | VP9 encoder (native) | Through M6 probability adaptation and golden reference (PR #55); measured BD-rate -4.80% (adaptation) and -1.17% (GOLDEN g4) on ba1_176 | `codecs/oxmpeg-encoder-vp9` |
 | AAC encoder (native) | AAC-LC encoder; stereo PNS gated on inter-channel coherence (PR #14, audiogen CMP stddev 3507.24 ungated -> 2986.81 gated, 2993.46 PNS off) | `codecs/oxmpeg-encoder-aac` |
@@ -120,11 +120,8 @@ noted, `git cherry main <branch>` (`+` = no patch-equivalent in main).
 - AV1 decode 30-clip corpus pass: `agent/av1-dec-corpus` (tip `d63e9bd`,
   commits `d24b95f` + `d63e9bd`) - unmerged; the main/v0.3.0 claim is the
   4/4 FATE row above.
-- GIF (`agent/gif-m1` `3c461c3`), PNM/BMP (`agent/pnm-bmp` `c2e48d4`) and
+- PNM (`agent/pnm-bmp` `c2e48d4`, PNM portion only; BMP is in main) and
   TGA/PCX (`agent/tga-pcx` `09b0433`): committed on those branches only.
-- VP8 encoder M1, keyframe-only (`agent/issue37-vp8enc` `9010c40`).
-- FLAC encoder M1 (`agent/flac-enc` `d2c5014`); FLAC demux/mux is in main
-  (above), encoding is not.
 - Fragmented MP4 output (`agent/mp4frag-rebase` `40ee3ac`) and the SVT-AV1
   encoder adapter (`agent/svt-m1` `d5ff229`, behind an `svtav1` feature).
 - Dedicated PGS bitmap-subtitle work (`agent/issue34-pgs` `510a03d`); PGS
