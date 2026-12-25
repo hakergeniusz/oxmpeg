@@ -18,7 +18,7 @@ mod eit;
 mod pes;
 mod section;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
@@ -41,7 +41,7 @@ use constants::{
 };
 use eit::parse_eit_section;
 use pes::PesContext;
-use section::{SectionFilter, SectionKind, parse_section_header};
+use section::{SectionFilter, SectionKind, Table, TableAssembler, parse_section_header};
 
 /// FFmpeg's `MpegTSContext::max_packet_size` default (204800).
 const MAX_PACKET_SIZE: usize = 204800;
@@ -77,6 +77,8 @@ struct MpegTsDemuxer {
     program_events: Vec<ProgramEvent>,
     pes: HashMap<u16, PesContext>,
     sections: HashMap<u16, SectionFilter>,
+    /// Multi-section PAT/PMT tables being reassembled, per PSI PID.
+    tables: HashMap<u16, TableAssembler>,
     pending_packets: VecDeque<Packet>,
     last_cc: [i8; constants::NB_PID_MAX],
     /// PCR PID advertised by the PMT (`0x1fff` means none). `-1` accepts a
@@ -98,6 +100,7 @@ impl MpegTsDemuxer {
             program_events: Vec::new(),
             pes: HashMap::new(),
             sections: HashMap::new(),
+            tables: HashMap::new(),
             pending_packets: VecDeque::new(),
             last_cc: [-1; constants::NB_PID_MAX],
             pcr_pid: -1,
@@ -222,23 +225,74 @@ impl MpegTsDemuxer {
     }
 
     /// Route a complete PSI section to the PAT, PMT or SDT callback.
+    ///
+    /// Like FFmpeg's `pat_cb()`/`pmt_cb()`/`sdt_cb()`, the table id and
+    /// `current_next_indicator` are checked before `skip_identical()`. PAT and
+    /// PMT sections are not applied on their own: they are first reassembled
+    /// into a complete table (ISO/IEC 13818-1 2.4.4) so a table split over
+    /// several sections is handled as a whole and a version change is
+    /// noticed.
     fn dispatch_section(&mut self, pid: u16, section: Vec<u8>) {
         let Some(h) = parse_section_header(&section) else {
             return;
         };
-        let crc = u32::from_be_bytes(section[section.len() - 4..].try_into().unwrap());
         let Some(filter) = self.sections.get_mut(&pid) else {
             return;
         };
+        let kind = filter.kind;
+        // EIT spans a range of table ids (0x4e..=0x6f) and validates its own
+        // header in handle_eit(), so only the single-tid kinds are gated here.
+        let expected_tid = match kind {
+            SectionKind::Pat => Some(constants::PAT_TID),
+            SectionKind::Pmt => Some(constants::PMT_TID),
+            SectionKind::Sdt => Some(constants::SDT_TID),
+            SectionKind::Eit => None,
+        };
+        if let Some(tid) = expected_tid
+            && (h.tid != tid || h.current_next == 0)
+        {
+            return;
+        }
+        let Some(tail) = section
+            .len()
+            .checked_sub(4)
+            .and_then(|i| section.get(i..i + 4))
+        else {
+            return;
+        };
+        let crc = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
         if filter.skip_identical(h.version, crc) {
             return;
         }
-        match filter.kind {
-            SectionKind::Pat => self.handle_pat(&h, &section),
-            SectionKind::Pmt => self.handle_pmt(&h, &section, pid),
+        match kind {
+            SectionKind::Pat | SectionKind::Pmt => {
+                let Some(table) = self.tables.entry(pid).or_default().push(&h, &section) else {
+                    return;
+                };
+                match kind {
+                    SectionKind::Pat => self.handle_pat_table(&table),
+                    SectionKind::Pmt => self.handle_pmt_table(&table),
+                    SectionKind::Sdt | SectionKind::Eit => {
+                        debug!(?kind, pid, "unexpected reassembled PSI table kind");
+                    }
+                }
+            }
             SectionKind::Sdt => self.handle_sdt(&h, &section),
             SectionKind::Eit => self.handle_eit(&h, &section),
         }
+    }
+
+    /// Forget PSI state after a seek: FFmpeg's `handle_packets()` resets the
+    /// last section version of every filter and the continuity counters, and
+    /// a partially reassembled multi-section table is no longer trustworthy.
+    fn reset_psi(&mut self) {
+        for filter in self.sections.values_mut() {
+            filter.reset();
+        }
+        for table in self.tables.values_mut() {
+            table.reset();
+        }
+        self.last_cc = [-1; constants::NB_PID_MAX];
     }
 
     /// The program with the given service id, created on first sight like
@@ -259,25 +313,62 @@ impl MpegTsDemuxer {
         self.programs.last_mut().unwrap()
     }
 
-    /// `pat_cb()` in FFmpeg `mpegts.c`.
-    fn handle_pat(&mut self, h: &section::SectionHeader, section: &[u8]) {
+    /// `pat_cb()` in FFmpeg `mpegts.c`, applied once per complete PAT table.
+    ///
+    /// All sections of a multi-section table contribute program entries. A
+    /// `version_number` change is authoritative: the PMT PID list is rebuilt
+    /// and programs the new version no longer advertises lose their stream
+    /// indices (FFmpeg's `clear_avprogram()`), so a remapped service does not
+    /// keep the old PMT's streams.
+    fn handle_pat_table(&mut self, table: &Table) {
+        let Some(h) = parse_section_header(&table.sections[0]) else {
+            return;
+        };
         if h.tid != constants::PAT_TID || h.current_next == 0 {
             return;
         }
-        let end = section.len() - 4;
-        let mut p = 8usize;
-        while p + 4 <= end {
-            let sid = u16::from_be_bytes([section[p], section[p + 1]]);
-            let pmt_pid = u16::from_be_bytes([section[p + 2], section[p + 3]]) & 0x1fff;
-            p += 4;
-            if pmt_pid <= 0x000f || pmt_pid == constants::NULL_PID {
-                warn!(sid, pmt_pid, "Ignoring invalid PAT entry");
-                continue;
+        let mut entries: Vec<(u16, u16)> = Vec::new();
+        for section in &table.sections {
+            let end = section.len() - 4;
+            let mut p = 8usize;
+            while p + 4 <= end {
+                let sid = u16::from_be_bytes([section[p], section[p + 1]]);
+                let pmt_pid = u16::from_be_bytes([section[p + 2], section[p + 3]]) & 0x1fff;
+                p += 4;
+                if pmt_pid <= 0x000f || pmt_pid == constants::NULL_PID {
+                    warn!(sid, pmt_pid, "Ignoring invalid PAT entry");
+                    continue;
+                }
+                if sid == 0x0000 {
+                    /* NIT info */
+                    continue;
+                }
+                entries.push((sid, pmt_pid));
             }
-            if sid == 0x0000 {
-                /* NIT info */
-                continue;
+        }
+
+        if table.version_changed {
+            let new_pmt_pids: HashSet<u16> = entries.iter().map(|&(_, pid)| pid).collect();
+            let stale_pmt_pids: HashSet<u16> = self
+                .pmt_pids
+                .iter()
+                .copied()
+                .filter(|pid| !new_pmt_pids.contains(pid))
+                .collect();
+            // Drop PMT filters/tables for PIDs no longer advertised by the PAT.
+            self.sections.retain(|pid, filter| {
+                !(filter.kind == SectionKind::Pmt && stale_pmt_pids.contains(pid))
+            });
+            self.tables.retain(|pid, _| !stale_pmt_pids.contains(pid));
+            self.pmt_pids.clear();
+            for program in &mut self.programs {
+                if !entries.iter().any(|&(sid, _)| u32::from(sid) == program.id) {
+                    program.stream_indices.clear();
+                }
             }
+        }
+
+        for (sid, pmt_pid) in entries {
             trace!(sid, pmt_pid, "PAT entry");
             // FFmpeg's av_new_program(): one AVProgram per PAT program number.
             let program = self.program_mut(sid);
@@ -292,129 +383,87 @@ impl MpegTsDemuxer {
         }
     }
 
-    /// `pmt_cb()` in FFmpeg `mpegts.c`.
-    fn handle_pmt(&mut self, h: &section::SectionHeader, section: &[u8], _pid: u16) {
+    /// `pmt_cb()` in FFmpeg `mpegts.c`, applied once per complete PMT table.
+    ///
+    /// Section 0 carries the PCR PID and the program descriptors; the
+    /// elementary stream loop may span every section. A `version_number`
+    /// change drops the program's previous stream list first (FFmpeg's
+    /// `clear_program()`), so removed streams do not linger in the program.
+    fn handle_pmt_table(&mut self, table: &Table) {
+        let Some(h) = parse_section_header(&table.sections[0]) else {
+            return;
+        };
         if h.tid != constants::PMT_TID || h.current_next == 0 {
             return;
         }
-        let end = section.len() - 4;
-        let mut p = 8usize;
-        if p + 2 > end {
+        let Some((pcr_pid, prog_reg_desc)) = pmt_program_info(&table.sections[0]) else {
             return;
-        }
-        let pcr_pid = u16::from_be_bytes([section[p], section[p + 1]]) & 0x1fff;
-        p += 2;
-        // FFmpeg's update_av_program_info(): the program was created by the PAT.
+        };
+        // FFmpeg's update_av_program_info() + clear_avprogram() +
+        // clear_program(): the program was created by the PAT, and every PMT
+        // application rebuilds its stream list from scratch. Reassembling the
+        // whole table first keeps the list complete for multi-section PMTs.
         if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id)) {
             program.pcr_pid = pcr_pid;
+            program.stream_indices.clear();
         }
         // 0x1fff means "no PCR in this program"; keep the previous PID then.
         if pcr_pid != constants::NULL_PID {
             self.pcr_pid = i32::from(pcr_pid);
         }
-        if p + 2 > end {
-            return;
-        }
-        let program_info_length = u16::from_be_bytes([section[p], section[p + 1]]) as usize & 0xfff;
-        p += 2;
-        let program_desc_end = (p + program_info_length).min(end);
-        let mut prog_reg_desc = 0u32;
-        while p + 2 <= program_desc_end {
-            let tag = section[p];
-            let len = section[p + 1] as usize;
-            p += 2;
-            if p + len > program_desc_end {
-                break;
-            }
-            if tag == descriptor::REGISTRATION && len >= 4 {
-                prog_reg_desc = u32::from_le_bytes(section[p..p + 4].try_into().unwrap());
-            }
-            p += len;
-        }
-        p = program_desc_end;
-
-        while p + 5 <= end {
-            let stream_type = section[p];
-            let es_pid = u16::from_be_bytes([section[p + 1], section[p + 2]]) & 0x1fff;
-            let es_info_len = u16::from_be_bytes([section[p + 3], section[p + 4]]) as usize & 0xfff;
-            p += 5;
-            let desc_end = (p + es_info_len).min(end);
-            let mut es_reg_desc = 0u32;
-            let mut language = None;
-            let mut desc_codec = None;
-            let mut dp = p;
-            while dp + 2 <= desc_end {
-                let tag = section[dp];
-                let len = section[dp + 1] as usize;
-                dp += 2;
-                if dp + len > desc_end {
-                    break;
-                }
-                if tag == descriptor::REGISTRATION && len >= 4 {
-                    es_reg_desc = u32::from_le_bytes(section[dp..dp + 4].try_into().unwrap());
-                } else if tag == descriptor::ISO_639_LANGUAGE && len >= 3 {
-                    language = Some(
-                        section[dp..dp + 3]
-                            .iter()
-                            .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
-                            .collect::<String>(),
-                    );
-                } else if let Some(codec) = descriptor_codec(tag) {
-                    desc_codec = Some(codec);
-                }
-                dp += len;
-            }
-            p = desc_end;
-
-            let (mut codec_id, mut media_type) =
-                stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
-            // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
-            // descriptor table only while the stream type left it unknown.
-            if codec_id == CodecId::None
-                && let Some((desc_codec_id, desc_media_type)) = desc_codec
+        for section in &table.sections {
+            for (stream_type, es_pid, es_reg_desc, language, desc_codec) in pmt_es_entries(section)
             {
-                codec_id = desc_codec_id;
-                media_type = desc_media_type;
-            }
-            if codec_id == CodecId::None {
-                trace!(stream_type, es_pid, "skipping unknown stream type");
-                continue;
-            }
+                let (mut codec_id, mut media_type) =
+                    stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
+                // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
+                // descriptor table only while the stream type left it unknown.
+                if codec_id == CodecId::None
+                    && let Some((desc_codec_id, desc_media_type)) = desc_codec
+                {
+                    codec_id = desc_codec_id;
+                    media_type = desc_media_type;
+                }
+                if codec_id == CodecId::None {
+                    trace!(stream_type, es_pid, "skipping unknown stream type");
+                    continue;
+                }
 
-            // Re-visiting a PMT (the header scan and then normal playback
-            // both read it) must not duplicate streams.
-            let stream_index = if let Some(&idx) = self.pid_to_stream.get(&es_pid) {
-                idx
-            } else {
-                let mut params = CodecParameters::new(codec_id, media_type);
-                params.codec_tag = u32::from(stream_type);
-                params.time_base = Rational::new(1, 90000);
-                if media_type == MediaType::Video {
-                    params.pixel_format = PixelFormat::Yuv420p;
+                // Re-visiting a PMT (the header scan and then normal playback
+                // both read it) must not duplicate streams.
+                let stream_index = if let Some(&idx) = self.pid_to_stream.get(&es_pid) {
+                    idx
+                } else {
+                    let mut params = CodecParameters::new(codec_id, media_type);
+                    params.codec_tag = u32::from(stream_type);
+                    params.time_base = Rational::new(1, 90000);
+                    if media_type == MediaType::Video {
+                        params.pixel_format = PixelFormat::Yuv420p;
+                    }
+                    let mut stream = Stream::new(self.streams.len(), params);
+                    stream.time_base = Rational::new(1, 90000);
+                    if let Some(lang) = language {
+                        stream.metadata.set("language", lang);
+                    }
+                    let idx = self.streams.len();
+                    self.streams.push(stream);
+                    self.pid_to_stream.insert(es_pid, idx);
+                    self.stream_to_pid.push(es_pid);
+                    self.pes.insert(es_pid, PesContext::new(Some(idx)));
+                    debug!(es_pid, idx, ?codec_id, "new MPEG-TS stream");
+                    idx
+                };
+                // A PMT version change can update the stream type of an existing PID.
+                if let Some(stream) = self.streams.get_mut(stream_index) {
+                    stream.codec_params.codec_id = codec_id;
+                    stream.codec_params.media_type = media_type;
                 }
-                let mut stream = Stream::new(self.streams.len(), params);
-                stream.time_base = Rational::new(1, 90000);
-                if let Some(lang) = language {
-                    stream.metadata.set("language", lang);
+                // FFmpeg's av_program_add_stream_index().
+                if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id))
+                    && !program.stream_indices.contains(&stream_index)
+                {
+                    program.stream_indices.push(stream_index);
                 }
-                let idx = self.streams.len();
-                self.streams.push(stream);
-                self.pid_to_stream.insert(es_pid, idx);
-                self.stream_to_pid.push(es_pid);
-                self.pes.insert(es_pid, PesContext::new(Some(idx)));
-                debug!(es_pid, idx, ?codec_id, "new MPEG-TS stream");
-                idx
-            };
-            // A PMT version change can update the stream type of an existing PID.
-            if let Some(stream) = self.streams.get_mut(stream_index) {
-                stream.codec_params.codec_id = codec_id;
-                stream.codec_params.media_type = media_type;
-            }
-            // FFmpeg's av_program_add_stream_index().
-            if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id))
-                && !program.stream_indices.contains(&stream_index)
-            {
-                program.stream_indices.push(stream_index);
             }
         }
     }
@@ -768,10 +817,7 @@ impl MpegTsDemuxer {
     fn reset_after_seek(&mut self, io: &mut BufferedIo) -> Result<()> {
         self.flush_pes();
         self.pending_packets.clear();
-        self.last_cc = [-1; constants::NB_PID_MAX];
-        for filter in self.sections.values_mut() {
-            filter.reset();
-        }
+        self.reset_psi();
         self.last_pos = io.tell()?;
         Ok(())
     }
@@ -847,6 +893,100 @@ fn decode_dvb_string(bytes: &[u8]) -> String {
         }
         _ => bytes.iter().map(|&b| char::from(b)).collect(),
     }
+}
+
+/// Program-level fields of a PMT section: `(PCR PID, program registration
+/// descriptor)`. `section` includes the trailing CRC.
+fn pmt_program_info(section: &[u8]) -> Option<(u16, u32)> {
+    let end = section.len().checked_sub(4)?;
+    let mut p = 8usize;
+    if p + 2 > end {
+        return None;
+    }
+    let pcr_pid = u16::from_be_bytes([section[p], section[p + 1]]) & 0x1fff;
+    p += 2;
+    if p + 2 > end {
+        return None;
+    }
+    let program_info_length = u16::from_be_bytes([section[p], section[p + 1]]) as usize & 0xfff;
+    p += 2;
+    let program_desc_end = (p + program_info_length).min(end);
+    let mut prog_reg_desc = 0u32;
+    while p + 2 <= program_desc_end {
+        let tag = section[p];
+        let len = section[p + 1] as usize;
+        p += 2;
+        if p + len > program_desc_end {
+            break;
+        }
+        if tag == descriptor::REGISTRATION && len >= 4 {
+            prog_reg_desc = u32::from_le_bytes(section[p..p + 4].try_into().unwrap());
+        }
+        p += len;
+    }
+    Some((pcr_pid, prog_reg_desc))
+}
+
+/// One entry of a PMT elementary stream loop: `(stream_type, ES PID, ES
+/// registration descriptor, language, descriptor-derived codec)`.
+type PmtEsEntry = (u8, u16, u32, Option<String>, Option<(CodecId, MediaType)>);
+
+/// The elementary stream loop of one PMT section, as `(stream_type, ES PID,
+/// ES registration descriptor, language)`. Every PMT section repeats the
+/// PCR PID and program descriptor fields; they are skipped here because only
+/// section 0 carries meaningful values (`pmt_program_info`).
+fn pmt_es_entries(section: &[u8]) -> Vec<PmtEsEntry> {
+    let Some(end) = section.len().checked_sub(4) else {
+        return Vec::new();
+    };
+    let mut p = 8usize;
+    if p + 2 > end {
+        return Vec::new();
+    }
+    p += 2; // PCR PID
+    if p + 2 > end {
+        return Vec::new();
+    }
+    let program_info_length = u16::from_be_bytes([section[p], section[p + 1]]) as usize & 0xfff;
+    p += 2;
+    p = (p + program_info_length).min(end);
+
+    let mut entries = Vec::new();
+    while p + 5 <= end {
+        let stream_type = section[p];
+        let es_pid = u16::from_be_bytes([section[p + 1], section[p + 2]]) & 0x1fff;
+        let es_info_len = u16::from_be_bytes([section[p + 3], section[p + 4]]) as usize & 0xfff;
+        p += 5;
+        let desc_end = (p + es_info_len).min(end);
+        let mut es_reg_desc = 0u32;
+        let mut language = None;
+        let mut desc_codec = None;
+        let mut dp = p;
+        while dp + 2 <= desc_end {
+            let tag = section[dp];
+            let len = section[dp + 1] as usize;
+            dp += 2;
+            if dp + len > desc_end {
+                break;
+            }
+            if tag == descriptor::REGISTRATION && len >= 4 {
+                es_reg_desc = u32::from_le_bytes(section[dp..dp + 4].try_into().unwrap());
+            } else if tag == descriptor::ISO_639_LANGUAGE && len >= 3 {
+                language = Some(
+                    section[dp..dp + 3]
+                        .iter()
+                        .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+                        .collect::<String>(),
+                );
+            } else if let Some(codec) = descriptor_codec(tag) {
+                desc_codec = Some(codec);
+            }
+            dp += len;
+        }
+        p = desc_end;
+        entries.push((stream_type, es_pid, es_reg_desc, language, desc_codec));
+    }
+    entries
 }
 
 /// `mpegts_find_stream_type()` / `mpegts_set_stream_info()` in FFmpeg
@@ -1025,6 +1165,7 @@ impl Demuxer for MpegTsDemuxer {
         if io.tell()? != self.last_pos {
             trace!("seek detected, flushing PES buffers");
             self.flush_pes();
+            self.reset_psi();
         }
 
         loop {
@@ -1140,6 +1281,7 @@ impl Demuxer for MpegTsDemuxer {
         self.flush_pes();
         self.pes.clear();
         self.sections.clear();
+        self.tables.clear();
         self.pending_packets.clear();
         self.pmt_pids.clear();
         self.header_read = false;
@@ -1308,6 +1450,64 @@ mod tests {
         section(constants::PMT_TID, 1, &body)
     }
 
+    /// Build a section with an explicit version and section numbering.
+    fn section_full(
+        tid: u8,
+        id: u16,
+        version: u8,
+        sec_num: u8,
+        last_sec_num: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(tid);
+        let len = 5 + body.len() + 4; // section_syntax bytes + body + CRC
+        s.push(0xb0 | ((len >> 8) as u8 & 0x0f));
+        s.push(len as u8);
+        s.extend_from_slice(&id.to_be_bytes());
+        s.extend_from_slice(&[0xc1 | (version << 1), sec_num, last_sec_num]);
+        s.extend_from_slice(body);
+        let crc = section::crc32(&s);
+        s.extend_from_slice(&crc.to_be_bytes());
+        s
+    }
+
+    /// One PAT section advertising `(program_number, PMT PID)` entries.
+    fn pat_section(programs: &[(u16, u16)], version: u8, sec_num: u8, last_sec_num: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &(sid, pmt_pid) in programs {
+            body.extend_from_slice(&sid.to_be_bytes());
+            body.extend_from_slice(&(0xe000u16 | pmt_pid).to_be_bytes());
+        }
+        section_full(constants::PAT_TID, 1, version, sec_num, last_sec_num, &body)
+    }
+
+    /// One PMT section for `program_number` carrying `entries`.
+    fn pmt_section(
+        program_number: u16,
+        entries: &[(u8, u16)],
+        version: u8,
+        sec_num: u8,
+        last_sec_num: u8,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
+        }
+        section_full(
+            constants::PMT_TID,
+            program_number,
+            version,
+            sec_num,
+            last_sec_num,
+            &body,
+        )
+    }
+
     /// PMT whose stream entries carry raw ES descriptors.
     fn pmt_with_es_info(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
@@ -1372,9 +1572,15 @@ mod tests {
     }
 
     fn ts_with_section(pid: u16, sec: &[u8]) -> Vec<u8> {
+        ts_with_section_cc(pid, sec, 0)
+    }
+
+    /// Like `ts_with_section` with an explicit continuity counter: consecutive
+    /// packets on one PID must increment it or the demuxer drops them.
+    fn ts_with_section_cc(pid: u16, sec: &[u8], cc: u8) -> Vec<u8> {
         let mut payload = vec![0u8]; // pointer_field
         payload.extend_from_slice(sec);
-        ts_packet(pid, true, 0, &payload)
+        ts_packet(pid, true, cc, &payload)
     }
 
     /// Length-prefixed ASCII DVB string.
@@ -1485,6 +1691,167 @@ mod tests {
         assert_eq!(packets[0].dts, 90000);
         assert_eq!(packets[1].stream_index, 1);
         assert_eq!(packets[1].data.data(), b"mp3 audio");
+    }
+
+    /// A PAT split over two sections: both programs are demuxed, their PMT
+    /// filters opened, and a two-section PMT contributes streams from every
+    /// section to one program.
+    #[test]
+    fn multi_section_pat_and_pmt_are_reassembled() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1000)], 0, 0, 1),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(2, 0x1010)], 0, 1, 1),
+            1,
+        ));
+        // PMT for program 1 split over two sections: video in section 0,
+        // audio in section 1.
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1000,
+            &pmt_section(1, &[(0x1b, 0x100)], 0, 0, 1),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1000,
+            &pmt_section(1, &[(0x03, 0x101)], 0, 1, 1),
+            1,
+        ));
+        // Program 2 has a single-section PMT.
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1010,
+            &pmt_section(2, &[(0x0f, 0x102)], 0, 0, 0),
+            0,
+        ));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+
+        let mut pids: Vec<u16> = demuxer.pid_to_stream.keys().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![0x100, 0x101, 0x102]);
+        let p1 = header.programs.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(p1.pmt_pid, 0x1000);
+        assert_eq!(p1.stream_indices.len(), 2);
+        let p2 = header.programs.iter().find(|p| p.id == 2).unwrap();
+        assert_eq!(p2.pmt_pid, 0x1010);
+        assert_eq!(p2.stream_indices.len(), 1);
+    }
+
+    /// A multi-section table is only applied once every section arrived: a
+    /// lone section 0 of a two-section PAT must not create program 1.
+    #[test]
+    fn incomplete_multi_section_table_is_not_applied() {
+        let data = ts_with_section_cc(constants::PAT_PID, &pat_section(&[(1, 0x1000)], 0, 0, 1), 0);
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert!(header.programs.is_empty());
+        assert!(!demuxer.sections.contains_key(&0x1000));
+    }
+
+    /// Sections whose CRC does not check out are dropped before any PAT/PMT
+    /// parsing: a corrupt PAT opens no PMT filter, a corrupt PMT no stream.
+    #[test]
+    fn corrupt_crc_sections_are_rejected() {
+        let mut bad_pat = pat(0x1000);
+        let last = bad_pat.len() - 1;
+        bad_pat[last] ^= 0xff;
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &bad_pat));
+        data.extend_from_slice(&ts_with_section(0x1000, &pmt(&[(0x1b, 0x100)])));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert!(header.programs.is_empty());
+        assert!(header.streams.is_empty());
+        assert!(!demuxer.sections.contains_key(&0x1000));
+
+        let mut bad_pmt = pmt(&[(0x1b, 0x100)]);
+        let last = bad_pmt.len() - 1;
+        bad_pmt[last] ^= 0xff;
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(0x1000, &bad_pmt));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert!(header.streams.is_empty());
+    }
+
+    /// A PAT version_number change is re-parsed: the program follows the new
+    /// PMT PID and its stream list is rebuilt from the new PMT.
+    #[test]
+    fn pat_version_change_reparses_programs() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section_cc(constants::PAT_PID, &pat(0x1000), 0));
+        data.extend_from_slice(&ts_with_section_cc(0x1000, &pmt(&[(0x1b, 0x100)]), 0));
+        // Version 1 remaps program 1 to PMT PID 0x1010 with an AAC stream.
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1010)], 1, 0, 0),
+            1,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1010,
+            &pmt_section(1, &[(0x0f, 0x102)], 1, 0, 0),
+            0,
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        let p = header.programs.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(p.pmt_pid, 0x1010);
+        assert_eq!(p.stream_indices.len(), 1);
+        let idx = p.stream_indices[0];
+        assert_eq!(demuxer.stream_to_pid[idx], 0x102);
+    }
+
+    /// A PAT version bump that drops a program also drops the stale PMT PID's
+    /// filter and reassembly state.
+    #[test]
+    fn pat_version_change_drops_stale_pmt_pid() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1000), (2, 0x1010)], 0, 0, 0),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1000,
+            &pmt_section(1, &[(0x1b, 0x100)], 0, 0, 0),
+            0,
+        ));
+        data.extend_from_slice(&ts_with_section_cc(
+            0x1010,
+            &pmt_section(2, &[(0x0f, 0x101)], 0, 0, 0),
+            0,
+        ));
+        // Version 1 drops program 2 (and its PMT PID 0x1010).
+        data.extend_from_slice(&ts_with_section_cc(
+            constants::PAT_PID,
+            &pat_section(&[(1, 0x1000)], 1, 0, 0),
+            1,
+        ));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        assert!(demuxer.sections.contains_key(&0x1000));
+        assert!(!demuxer.sections.contains_key(&0x1010));
+        assert!(!demuxer.tables.contains_key(&0x1010));
+        assert!(demuxer.pmt_pids.contains(&0x1000));
+        assert!(!demuxer.pmt_pids.contains(&0x1010));
+        let p1 = demuxer.programs.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(p1.pmt_pid, 0x1000);
+        let p2 = demuxer.programs.iter().find(|p| p.id == 2).unwrap();
+        assert!(p2.stream_indices.is_empty());
     }
 
     #[test]
