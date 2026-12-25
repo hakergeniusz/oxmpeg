@@ -51,7 +51,14 @@ modules:
       - cargo --offline build --release --locked --bins
       - install -Dm755 target/release/oxmpeg-cli /app/bin/oxmpeg-cli
       - install -Dm755 target/release/oxmpeg-play /app/bin/oxmpeg-play
-      - install -Dm755 target/release/oxmpeg-gui /app/bin/oxmpeg-gui
+      - |
+        if [ -x target/release/oxmpeg-gui ]; then
+          install -Dm755 target/release/oxmpeg-gui /app/bin/oxmpeg-gui
+        else
+          install -d /app/bin
+          printf '%s\n' '#!/bin/sh' 'exec /app/bin/oxmpeg-play "$@"' > /app/bin/oxmpeg-gui
+          chmod 0755 /app/bin/oxmpeg-gui
+        fi
       - install -Dm644 flatpak/io.github.hakergeniusz.Oxmpeg.desktop /app/share/applications/io.github.hakergeniusz.Oxmpeg.desktop
       - install -Dm644 flatpak/io.github.hakergeniusz.Oxmpeg.metainfo.xml /app/share/metainfo/io.github.hakergeniusz.Oxmpeg.metainfo.xml
       - install -Dm644 logo.webp /app/share/icons/hicolor/scalable/apps/io.github.hakergeniusz.Oxmpeg.webp
