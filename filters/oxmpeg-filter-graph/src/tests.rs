@@ -2,6 +2,7 @@
 //! implementation (concurrent filter crates are not visible from this
 //! worktree).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -204,6 +205,87 @@ static DUMMY_A1O0: FilterDescriptor = FilterDescriptor {
     outputs: &[],
     flags: FilterFlags::empty(),
 };
+static DUMMY_V2O1: FilterDescriptor = FilterDescriptor {
+    name: "dummy_pair",
+    description: "Two video inputs, one video output",
+    inputs: &[
+        pad("main", MediaType::Video, FilterPadDirection::Input),
+        pad("overlay", MediaType::Video, FilterPadDirection::Input),
+    ],
+    outputs: &[pad("out", MediaType::Video, FilterPadDirection::Output)],
+    flags: FilterFlags::empty(),
+};
+
+/// Two-input filter pairing one frame per pad, like a minimal `overlay`:
+/// the output frame carries the main frame's pts tagged with the overlay
+/// pts it was paired with, so the per-pad pairing is observable.
+struct PairingFilter {
+    mains: VecDeque<Frame>,
+    overlays: VecDeque<Frame>,
+}
+
+impl PairingFilter {
+    fn new() -> Self {
+        Self {
+            mains: VecDeque::new(),
+            overlays: VecDeque::new(),
+        }
+    }
+
+    fn drain_pairs(&mut self) -> Vec<Frame> {
+        let mut out = Vec::new();
+        while !self.mains.is_empty() && !self.overlays.is_empty() {
+            let mut main = self.mains.pop_front().unwrap();
+            let overlay = self.overlays.pop_front().unwrap();
+            main.pts = main.pts * 1000 + overlay.pts;
+            out.push(main);
+        }
+        out
+    }
+}
+
+impl oxmpeg_filter::Filter for PairingFilter {
+    fn descriptor(&self) -> &oxmpeg_filter::FilterDescriptor {
+        &DUMMY_V2O1
+    }
+
+    fn activate(&mut self) -> oxmpeg_core::error::Result<()> {
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> oxmpeg_core::error::Result<Vec<Frame>> {
+        // Single-input use buffers the frame on pad 0, like `overlay`.
+        self.mains.push_back(frame);
+        Ok(self.drain_pairs())
+    }
+
+    fn filter_frames(
+        &mut self,
+        frames: &mut [Option<Frame>],
+    ) -> oxmpeg_core::error::Result<Vec<Frame>> {
+        // Multi-input buffering: take what each pad offers this round, pair
+        // what is complete, keep the rest queued (framesync dualinput).
+        if let Some(frame) = frames.first_mut().and_then(Option::take) {
+            self.mains.push_back(frame);
+        }
+        if let Some(frame) = frames.get_mut(1).and_then(Option::take) {
+            self.overlays.push_back(frame);
+        }
+        Ok(self.drain_pairs())
+    }
+
+    fn flush(&mut self) -> oxmpeg_core::error::Result<Vec<Frame>> {
+        // Tail: main frames that never paired go out tagged with -1.
+        Ok(self
+            .mains
+            .drain(..)
+            .map(|mut frame| {
+                frame.pts = frame.pts * 1000 - 1;
+                frame
+            })
+            .collect())
+    }
+}
 const VIDEO_CFG: FilterLinkConfig = FilterLinkConfig {
     media_type: MediaType::Video,
     time_base: Rational::new(1, 25),
@@ -1650,4 +1732,74 @@ fn scale_factory_parses_format_option() {
     );
     assert!(factory.create_with_options(&[("format", "bogus")]).is_err());
     assert!(factory.create_with_options(&[("bogus", "1")]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Multi-input graphs
+// ---------------------------------------------------------------------------
+
+/// Two buffer sources, a two-input pairing filter and a sink: the shape of
+/// the CLI's overlay graph (`src` -> pad 0, `src2` -> pad 1).
+fn pair_graph() -> (Graph, usize, usize, usize) {
+    let mut g = Graph::new();
+    let main_src = g
+        .add_node("src", Box::new(DummyFilter::new(&DUMMY_V0O1, "S")))
+        .unwrap();
+    let overlay_src = g
+        .add_node("src2", Box::new(DummyFilter::new(&DUMMY_V0O1, "S2")))
+        .unwrap();
+    let pair = g.add_node("pair", Box::new(PairingFilter::new())).unwrap();
+    let sink = g
+        .add_node("sink", Box::new(DummyFilter::new(&DUMMY_V1O0, "K")))
+        .unwrap();
+    g.link(main_src, 0, pair, 0, VIDEO_CFG).unwrap();
+    g.link(overlay_src, 0, pair, 1, VIDEO_CFG).unwrap();
+    g.link(pair, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+    (g, main_src, overlay_src, pair)
+}
+
+#[test]
+fn multi_input_graph_pairs_frames_per_pad() {
+    let (mut g, main_src, overlay_src, pair) = pair_graph();
+
+    // The second buffer source is wired into input pad 1, the main source
+    // into pad 0: take_input_frames fills one slot per input pad in pad
+    // order, whatever the run order.
+    let wiring: Vec<(usize, usize)> = g.nodes()[pair]
+        .input_links
+        .iter()
+        .map(|&id| (g.links()[id].src_node, g.links()[id].dst_pad))
+        .collect();
+    assert!(
+        wiring.contains(&(main_src, 0)),
+        "main source must feed pad 0: {wiring:?}"
+    );
+    assert!(
+        wiring.contains(&(overlay_src, 1)),
+        "src2 must feed pad 1: {wiring:?}"
+    );
+
+    // An overlay frame alone is buffered on pad 1 until a main frame pairs.
+    assert!(
+        g.process_at(overlay_src, video_frame(7))
+            .unwrap()
+            .is_empty()
+    );
+    let out = g.process_at(main_src, video_frame(1)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].pts, 1_007, "main 1 paired with overlay 7");
+
+    // A main frame without an overlay partner waits on pad 0.
+    assert!(g.process_at(main_src, video_frame(2)).unwrap().is_empty());
+    let out = g.process_at(overlay_src, video_frame(8)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].pts, 2_008, "main 2 paired with overlay 8");
+
+    // The last main frame has no overlay left: flush() at close() emits it
+    // unpaired and routes it to the graph sink.
+    assert!(g.process_at(main_src, video_frame(4)).unwrap().is_empty());
+    g.close().unwrap();
+    let tail: Vec<i64> = g.drain().iter().map(|frame| frame.pts).collect();
+    assert_eq!(tail, [3_999]);
 }

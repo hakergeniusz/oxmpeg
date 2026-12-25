@@ -533,6 +533,52 @@ fn complex_graph_follows_labels_across_chains() {
 }
 
 #[test]
+fn complex_graph_binds_two_inputs_to_a_multi_input_filter() {
+    // `[0:v][1:v]overlay=5:3`: main from input 0, overlay from input 1.
+    let graph = parse_filter_complex("[0:v][1:v]overlay=5:3").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[],
+        &input_infos(&[&[(0, MediaType::Video)], &[(0, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!((plan.source_file, plan.source_stream), (0, 0));
+    assert_eq!(plan.secondary_source, Some((1, 0)));
+    assert_eq!(plan.filters[0].name, "overlay");
+    assert_eq!(
+        plan.filters[0].args,
+        vec![
+            ("x".to_string(), "5".to_string()),
+            ("y".to_string(), "3".to_string())
+        ]
+    );
+
+    // Unlabeled multi-input chain: the first unbound video stream feeds the
+    // main pad and the next one feeds the overlay pad.
+    let graph = parse_filter_complex("overlay=5:3").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[],
+        &input_infos(&[&[(1, MediaType::Video)], &[(4, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!((plan.source_file, plan.source_stream), (0, 1));
+    assert_eq!(plan.secondary_source, Some((1, 4)));
+
+    // A one-input chain feeding a two-input filter: the second pad takes the
+    // next unbound stream.
+    let graph = parse_filter_complex("[1:v]overlay=0:0").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[],
+        &input_infos(&[&[(0, MediaType::Video)], &[(2, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!((plan.source_file, plan.source_stream), (1, 2));
+    assert_eq!(plan.secondary_source, Some((0, 0)));
+}
+
+#[test]
 fn complex_graph_rejects_unknown_labels_and_pad_mismatches() {
     let graph = parse_filter_complex("[0:v]hflip[v]").unwrap();
     let err = resolve_filter_complex(

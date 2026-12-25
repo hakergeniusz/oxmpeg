@@ -82,6 +82,7 @@ members = [
     "filters/oxmpeg-filter-setpts",
     "filters/oxmpeg-filter-scale",
     "filters/oxmpeg-filter-colorspace",
+    "filters/oxmpeg-filter-overlay",
     "formats/oxmpeg-format-ivf-mux",
     "formats/oxmpeg-format-flv-demux",
     "formats/oxmpeg-format-asf-demux",
@@ -270,6 +271,7 @@ oxmpeg-filter-crop = { path = "filters/oxmpeg-filter-crop", version = "0.5.0" }
 oxmpeg-filter-fade = { path = "filters/oxmpeg-filter-fade", version = "0.5.0" }
 oxmpeg-filter-hflip = { path = "filters/oxmpeg-filter-hflip", version = "0.5.0" }
 oxmpeg-filter-hue = { path = "filters/oxmpeg-filter-hue", version = "0.5.0" }
+oxmpeg-filter-overlay = { path = "filters/oxmpeg-filter-overlay", version = "0.5.0" }
 oxmpeg-filter-vflip = { path = "filters/oxmpeg-filter-vflip", version = "0.5.0" }
 oxmpeg-filter-pad = { path = "filters/oxmpeg-filter-pad", version = "0.5.0" }
 oxmpeg-filter-transpose = { path = "filters/oxmpeg-filter-transpose", version = "0.5.0" }
