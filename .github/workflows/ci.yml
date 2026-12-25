@@ -29,7 +29,16 @@ jobs:
         id: filter
         with:
           filters: |
-            code: '**/*.rs'
+            code: |
+              **/*.rs
+              **/*.toml
+              **/Cargo.toml
+              Cargo.lock
+              deny.toml
+              .github/**
+              scripts/**
+              rust-toolchain*
+              **/*.yml
             docs: docs/**/*
             issue_template: .github/ISSUE_TEMPLATE/**
       - name: Set code output
@@ -329,6 +338,7 @@ jobs:
       # New failures on tests not in the baseline are allowed.
       - name: Check for regressions
         id: regression
+        if: needs.changes.outputs.code == 'true'
         run: |
           set -o pipefail
           python3 scripts/suite_runner.py \
@@ -416,6 +426,10 @@ jobs:
           restore-keys: |
             jvt-vectors-v2-
 
+      - name: Build oxmpeg-framecrc
+        if: needs.changes.outputs.code == 'true'
+        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
+
       - name: Download JVT vectors
         if: needs.changes.outputs.code == 'true'
         timeout-minutes: 30
@@ -432,6 +446,7 @@ jobs:
       # Regression check: compare against committed baselines.
       - name: Check for regressions
         id: regression
+        if: needs.changes.outputs.code == 'true'
         run: |
           set -o pipefail
           python3 scripts/suite_runner.py \
