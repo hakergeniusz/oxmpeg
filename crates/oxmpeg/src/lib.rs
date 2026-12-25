@@ -63,7 +63,7 @@
 //! | `subtitle-mux`, `subtitle-demux` | Raw subtitle muxers and demuxers |
 //! | `flv-demux`, `flv-mux`, `avi-demux`, `avi-mux`, `mpegts-demux`, `mpegts-mux`, `matroska-mux`, `rawvideo` | FLV, AVI, MPEG-TS, Matroska and raw video containers |
 //! | `filter-graph`, `filter-copy`, `filter-format`, `filter-crop`, `filter-hflip`, `filter-vflip`, `filter-pad`, `filter-transpose`, `filter-fps`, `filter-scale` | Filter implementations |
-//! | `bsf-h264-mp4toannexb`, `bsf-hevc-mp4toannexb`, `bsf-aac-adtstoasc`, `bsf-vp9-superframe`, `bsf-vp9-superframe-split` | Bitstream filters |
+//! | `bsf-aac-adtstoasc`, `bsf-extract-extradata`, `bsf-h264-mp4toannexb`, `bsf-hevc-mp4toannexb`, `bsf-vp9-superframe`, `bsf-vp9-superframe-split` | Bitstream filters |
 //! | `nvcodec`, `vkvideo` | NVDEC and Vulkan video adapters (the adapter's hardware backend stays opt-in) |
 //! | `full` | Every feature above |
 //!
@@ -168,6 +168,8 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_png as _;
 #[cfg(feature = "full")]
 use oxmpeg_codec_theora as _;
+#[cfg(feature = "tta")]
+use oxmpeg_codec_tta as _;
 #[cfg(feature = "vc1")]
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
@@ -180,8 +182,12 @@ use oxmpeg_codec_webp as _;
 use oxmpeg_ffv1_oxideav as _;
 #[cfg(feature = "au")]
 use oxmpeg_format_au as _;
+#[cfg(feature = "full")]
+use oxmpeg_format_mpegps as _;
 #[cfg(feature = "tiff")]
 use oxmpeg_format_tiff as _;
+#[cfg(feature = "tta")]
+use oxmpeg_format_tta as _;
 #[cfg(feature = "voc")]
 use oxmpeg_format_voc as _;
 #[cfg(feature = "wavpack")]
@@ -214,6 +220,8 @@ use oxmpeg_symphonia as _;
 // Bitstream filters.
 #[cfg(feature = "bsf-aac-adtstoasc")]
 use oxmpeg_bsf_aac_adtstoasc as _;
+#[cfg(feature = "bsf-extract-extradata")]
+use oxmpeg_bsf_extract_extradata as _;
 #[cfg(feature = "bsf-h264-mp4toannexb")]
 use oxmpeg_bsf_h264_mp4toannexb as _;
 #[cfg(feature = "bsf-hevc-mp4toannexb")]
