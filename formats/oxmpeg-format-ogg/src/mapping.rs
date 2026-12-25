@@ -8,6 +8,7 @@ use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::Chapter;
 
@@ -1032,6 +1033,19 @@ impl OggStream {
         }
         let gpshift = gb.bits(5);
         let gpmask = (1u64 << gpshift) - 1;
+        if version >= 0x0003_0200 {
+            // Pixel format (PF, 2 bits, Theora 3.2.0+): 0 = 4:2:0,
+            // 2 = 4:2:2, 3 = 4:4:4 (1 is reserved). FFmpeg's oggparsetheora
+            // leaves this to the decoder, but Oxmpeg has no stream-info probe,
+            // so the CLI needs it on the stream parameters to negotiate
+            // filters. The decoder still refines it from extradata.
+            self.params.pixel_format = match gb.bits(2) {
+                0 => PixelFormat::Yuv420p,
+                2 => PixelFormat::Yuv422p,
+                3 => PixelFormat::Yuv444p,
+                _ => PixelFormat::None,
+            };
+        }
 
         self.params.codec_id = CodecId::Theora;
         self.params.media_type = MediaType::Video;

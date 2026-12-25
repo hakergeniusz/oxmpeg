@@ -339,10 +339,12 @@ impl OggDemuxer {
         let byte = self.streams[idx].buf[pstart];
         let invalid = match codec {
             Some(CodecKind::Theora) => {
-                self.streams[idx].pflags.contains(PacketFlags::KEY) != (byte & 0x40 != 0)
+                // Bit 0x40 is set on predicted frames, clear on keyframes.
+                self.streams[idx].pflags.contains(PacketFlags::KEY) != (byte & 0x40 == 0)
             }
             Some(CodecKind::Vp8) => {
-                self.streams[idx].pflags.contains(PacketFlags::KEY) != (byte & 1 != 0)
+                // Bit 0 is set on inter frames, clear on keyframes.
+                self.streams[idx].pflags.contains(PacketFlags::KEY) != (byte & 1 == 0)
             }
             _ => false,
         };

@@ -2704,6 +2704,7 @@ dependencies = [
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
  "oxmpeg-codec-speex",
+ "oxmpeg-codec-theora",
  "oxmpeg-codec-tiff",
  "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
@@ -3047,6 +3048,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-theora"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-tiff"
 version = "0.5.0"
 dependencies = [
@@ -3302,6 +3315,7 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-theora",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-wavpack",
