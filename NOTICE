@@ -1,0 +1,40 @@
+Oxmpeg
+Copyright (c) Oxmpeg contributors
+
+Oxmpeg is a Rust rewrite of FFmpeg. This project is licensed under the GNU
+Lesser General Public License version 2.1 or later (LGPL-2.1-or-later). See
+LICENSE and COPYING.LGPLv2.1 for the full license text.
+
+FFmpeg provenance
+-----------------
+Most codec, format, filter, and bitstream code in this repository is translated
+from FFmpeg's C sources. FFmpeg is licensed under LGPL-2.1-or-later; copyright
+belongs to the FFmpeg contributors. See the FFmpeg/ source tree and CREDITS.md
+for attribution details.
+
+Oxmpeg is an independent project derived from FFmpeg source material. It is not
+affiliated with, endorsed by, or sponsored by the FFmpeg project or its
+maintainers.
+
+Third-party components
+----------------------
+crates/oxmpeg-limits contains code derived from OxiMedia
+(https://github.com/cool-japan/oximedia), Copyright 2024-2026 COOLJAPAN OU
+(Team Kitasan), licensed under the Apache License, Version 2.0. See
+crates/oxmpeg-limits/LICENSE-APACHE and CREDITS.md.
+
+Apache-2.0 is compatible with LGPL-3.0 but not with LGPL-2.1-only. Oxmpeg
+exercises the "or later" option of LGPL-2.1-or-later: any distribution that
+includes the Apache-2.0-derived oxmpeg-limits code is distributed under
+LGPL-3.0-or-later for the combined work, while the original Apache-2.0 notice is
+retained for that component.
+
+Other third-party crates are used as Cargo dependencies (not copied into this
+repository unless noted). See CREDITS.md for the dependency list and license
+information.
+
+AI-assisted authorship
+----------------------
+Some contributions to this repository were produced with AI assistance.
+Authorship and provenance details, including AI-generated project assets, are
+recorded in CREDITS.md and in commit trailers where applicable.
