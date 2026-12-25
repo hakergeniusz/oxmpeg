@@ -9,8 +9,9 @@ FFmpeg provenance
 -----------------
 Most codec, format, filter, and bitstream code in this repository is translated
 from FFmpeg's C sources. FFmpeg is licensed under LGPL-2.1-or-later; copyright
-belongs to the FFmpeg contributors. See the FFmpeg/ source tree and CREDITS.md
-for attribution details.
+belongs to the FFmpeg contributors. Oxmpeg's Rust translation does not claim
+independent copyright over the algorithms, logic, and structure derived from
+FFmpeg. See the FFmpeg/ source tree and CREDITS.md for attribution details.
 
 Oxmpeg is an independent project derived from FFmpeg source material. It is not
 affiliated with, endorsed by, or sponsored by the FFmpeg project or its
