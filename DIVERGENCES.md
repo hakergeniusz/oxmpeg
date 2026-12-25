@@ -258,10 +258,11 @@ corrupted stream could panic instead of producing garbage.
 50/52 FATE CAVLC vectors are BITEXACT against the FFmpeg framecrc reference.
 The two remaining FATE CAVLC vectors (FM2_SVA_B and FM2_SVA_C) use FMO
 (Flexible Macroblock Ordering): Oxmpeg decodes them to bit-exact frames
-matching the ITU/JM reference MD5s (281/281 on JVT vectors; H.264 four suites
-combined 281/283 vs FFmpeg, 281/281 vs ITU), while the reference FFmpeg build
-does not support FMO and emits zero frames for those two. See `H264.md` and
-`H264_FMO_NOTES.md`.
+matching the JM 19.0 reference output (FM2_SVA_C matches its ITU golden hash;
+FM2_SVA_B has no ITU hash in the manifest). JVT vectors are 204/204 vs ITU
+(135/135 JVT-AVC_V1 + 69/69 JVT-FR-EXT); the H.264 four-suite combined score
+is 281/283 vs FFmpeg. The reference FFmpeg build does not support FMO and
+emits zero frames for those two. See `H264.md` and `H264_FMO_NOTES.md`.
 
 ### CAVLC level decoding
 
