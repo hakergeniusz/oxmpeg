@@ -96,7 +96,7 @@ parts:
       fi
       rustc --version
       cargo --version
-      cargo build --release --locked --bins
+      RUSTUP_TOOLCHAIN=1.95.0 cargo build --release --locked --bins
 
       install -Dm755 target/release/oxmpeg-cli "$CRAFT_PART_INSTALL/bin/oxmpeg-cli"
       install -Dm755 target/release/oxmpeg-play "$CRAFT_PART_INSTALL/bin/oxmpeg-play"
