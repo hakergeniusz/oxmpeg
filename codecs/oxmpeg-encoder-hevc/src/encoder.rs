@@ -106,6 +106,14 @@ enum IntraRd {
     /// Shortlist the 35 luma modes by SAD, then refine the best few by
     /// squared error. The historical decision.
     SadRefine,
+    /// SAD shortlist refined by exact rate-distortion cost (SSE plus
+    /// `lambda^2` times the estimated residual and mode-signalling bits).
+    RdRefine,
+    /// `RdRefine` with the MPM candidates always in the refine set: SAD can
+    /// drop them even though they are the cheapest modes to signal.
+    MpmRdRefine,
+    /// `MpmRdRefine` plus full-RD chroma mode decision.
+    MpmRdChroma,
     /// Full rate-distortion decision: every mode is transform-coded and
     /// scored by SSE plus `lambda^2` times its estimated bits, including the
     /// MPM-aware mode signalling.
@@ -2281,8 +2289,78 @@ impl<'a> SliceCoder<'a> {
     fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
         match self.intra_rd {
             IntraRd::SadRefine => self.choose_luma_sad(x0, y0, log2),
+            IntraRd::RdRefine => self.choose_luma_refine(x0, y0, log2, false),
+            IntraRd::MpmRdRefine | IntraRd::MpmRdChroma => {
+                self.choose_luma_refine(x0, y0, log2, true)
+            }
             IntraRd::Full => self.choose_luma_rd(x0, y0, log2),
         }
+    }
+
+    /// SAD shortlist (plus the MPM candidates when `include_mpm`) scored by
+    /// exact rate-distortion cost instead of pure squared error.
+    fn choose_luma_refine(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        include_mpm: bool,
+    ) -> (u8, CodedBlock) {
+        let stride = self.params.width as usize;
+        let size = 1usize << log2;
+        let flags = self.na_flags(x0, y0);
+        let src = &self.planes.luma[y0 * stride + x0..];
+        let mut shortlist: [(u32, u8); 4] = [(u32::MAX, 0); 4];
+        for mode in 0..35u8 {
+            let pred = intra::predict_tu(&self.pic, self.geo, flags, 0, x0, y0, log2, mode);
+            let score = intra::sad(src, stride, &pred, size);
+            let slot = shortlist
+                .iter()
+                .position(|&(s, _)| score < s)
+                .unwrap_or(shortlist.len() - 1);
+            if score < shortlist[slot].0 {
+                for k in (slot + 1..shortlist.len()).rev() {
+                    shortlist[k] = shortlist[k - 1];
+                }
+                shortlist[slot] = (score, mode);
+            }
+        }
+        let mpm = intra::mpm_candidates(
+            &self.ipm,
+            self.min_pu_width,
+            self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
+            x0,
+            y0,
+            y0 > 0,
+            x0 > 0,
+        );
+        let mut modes: Vec<u8> = Vec::with_capacity(7);
+        for &(_, m) in &shortlist {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
+        if include_mpm {
+            for m in mpm {
+                if !modes.contains(&m) {
+                    modes.push(m);
+                }
+            }
+        }
+        let lambda2 = self.lambda2();
+        let mut best: Option<(f64, u8, CodedBlock)> = None;
+        for mode in modes {
+            let block = self.code_luma_block(x0, y0, log2, mode);
+            let dist = intra::sse(src, stride, &block.recon, size) as f64;
+            let bits = self.luma_mode_cost(mode, mpm) + Self::block_bits(&block, 1.5);
+            let cost = dist + lambda2 * bits;
+            if best.as_ref().is_none_or(|&(c, _, _)| cost < c) {
+                best = Some((cost, mode, block));
+            }
+        }
+        let (_, mode, block) = best.expect("shortlist is never empty");
+        (mode, block)
     }
 
     /// `rem_intra_luma_pred_mode` for a non-MPM mode: the mode value with
@@ -2450,8 +2528,10 @@ impl<'a> SliceCoder<'a> {
         luma_mode: u8,
     ) -> (u8, CodedBlock, CodedBlock) {
         match self.intra_rd {
-            IntraRd::SadRefine => self.choose_chroma_sad(x0, y0, log2, luma_mode),
-            IntraRd::Full => self.choose_chroma_rd(x0, y0, log2, luma_mode),
+            IntraRd::SadRefine | IntraRd::RdRefine | IntraRd::MpmRdRefine => {
+                self.choose_chroma_sad(x0, y0, log2, luma_mode)
+            }
+            IntraRd::MpmRdChroma | IntraRd::Full => self.choose_chroma_rd(x0, y0, log2, luma_mode),
         }
     }
 
@@ -3774,6 +3854,9 @@ impl HevcEncoder {
         };
         let intra_rd = match builder.options.get("intra_rd") {
             Some("full") => IntraRd::Full,
+            Some("refine") => IntraRd::RdRefine,
+            Some("mpm") => IntraRd::MpmRdRefine,
+            Some("mpm_chroma") => IntraRd::MpmRdChroma,
             _ => IntraRd::SadRefine,
         };
         // Rate control (see rate_control.rs): a target bitrate turns the
@@ -4872,17 +4955,20 @@ mod tests {
         }
     }
 
-    /// Full-RD intra mode decision must keep the prediction loop bit-exact.
+    /// Every intra mode decision policy must keep the prediction loop
+    /// bit-exact.
     #[test]
     fn intra_rd_reconstruction_matches_decoder() {
-        for (w, h) in [(16u32, 16u32), (32, 16), (16, 32), (32, 32), (64, 48)] {
-            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
-            let mut b = builder(w, h, 26);
-            b.options.set("intra_rd", "full");
-            let mut enc = HevcEncoder::new(&b).unwrap();
-            let data = encode_packet(&mut enc, &f);
-            let dec = decode(&data);
-            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+        for policy in ["full", "refine", "mpm", "mpm_chroma"] {
+            for (w, h) in [(16u32, 16u32), (32, 16), (16, 32), (32, 32), (64, 48)] {
+                let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+                let mut b = builder(w, h, 26);
+                b.options.set("intra_rd", policy);
+                let mut enc = HevcEncoder::new(&b).unwrap();
+                let data = encode_packet(&mut enc, &f);
+                let dec = decode(&data);
+                assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap(), enc.params.width);
+            }
         }
     }
 
