@@ -110,8 +110,8 @@
 //! - `i8x8_rd` (default off): with `i8x8`, also offer the 8x8 transform to
 //!   inter macroblocks whose partitions are all 8x8 or larger, and choose the
 //!   transform size per macroblock by rate-distortion (`bits + ssd / lambda²`
-//!   for both sizes, mirroring the intra decision). CAVLC-coded slices only:
-//!   the CABAC inter 8x8 path is not enabled yet.
+//!   for both sizes, mirroring the intra decision). Works in CAVLC and CABAC
+//!   slices.
 //! - `pcm_fallback` (default on): allow a macroblock to switch to I_PCM when
 //!   it wins the rate-distortion comparison against other intra modes.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
