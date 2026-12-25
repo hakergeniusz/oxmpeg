@@ -859,6 +859,16 @@ fn fax_rejects_zero_height() {
 }
 
 #[test]
+fn g4_malformed_data_is_rejected() {
+    // Malformed G4 data must be reported as an error, not silently replaced
+    // with the reference line. FFmpeg's ff_ccitt_unpack returns an error on
+    // 2D decode failure.
+    let mut dst = [0u8; 2];
+    let err = crate::faxcompr::ccitt_unpack(&mut dst, 8, 1, 1, &[], 4, 0).unwrap_err();
+    assert!(format!("{err}").contains("fax line past end of data"));
+}
+
+#[test]
 fn cmyk_expands_to_rgb0() {
     // FFmpeg's expansion: k = 255 - K; c = (255 - C) * k; out = c * 257 >> 16.
     let payload = [10, 20, 30, 40, 0, 0, 0, 0];

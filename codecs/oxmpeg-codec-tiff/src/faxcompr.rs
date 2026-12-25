@@ -382,6 +382,9 @@ fn decode_group3_2d_line(
         } else {
             // vertical mode
             let run = run_off - offs + i64::from(cmode - 5);
+            if ref_idx == 0 {
+                return Err(invalid("fax reference index underflow"));
+            }
             ref_idx -= 1;
             run_off -= get_ref(ref_idx);
             offs += run;
@@ -414,7 +417,7 @@ fn decode_group3_2d_line(
 }
 
 /// FFmpeg `put_line`: expand runs into a packed 1-bit row.
-fn put_line(dst: &mut [u8], size: usize, width: usize, runs: &[i32]) {
+fn put_line(dst: &mut [u8], size: usize, width: usize, runs: &[i32]) -> Result<()> {
     let out = &mut dst[..size];
     out.fill(0);
     let mut bitpos = 0usize;
@@ -424,6 +427,9 @@ fn put_line(dst: &mut [u8], size: usize, width: usize, runs: &[i32]) {
     while pix_left > 0 {
         let mut run = i64::from(runs.get(run_idx).copied().unwrap_or(0));
         run_idx += 1;
+        if run <= 0 {
+            return Err(invalid("fax run made no progress"));
+        }
         // C's `mode = ~mode` alternates -1 (all ones) and 0.
         mode = !mode;
         pix_left -= run;
@@ -435,6 +441,7 @@ fn put_line(dst: &mut [u8], size: usize, width: usize, runs: &[i32]) {
             put_bits(out, &mut bitpos, run as usize, mode as u32);
         }
     }
+    Ok(())
 }
 
 /// MSB-first bit writer (FFmpeg `put_sbits`), ignoring writes past the end.
@@ -503,12 +510,40 @@ pub(crate) fn ccitt_unpack(
         };
         match ret {
             Ok(()) => {
-                put_line(&mut dst[j * stride..], stride, width, &runs);
+                put_line(&mut dst[j * stride..], stride, width, &runs)?;
                 std::mem::swap(&mut runs, &mut reference);
             }
-            // FFmpeg keeps going with the reference line on error.
-            Err(_) => put_line(&mut dst[j * stride..], stride, width, &reference),
+            Err(e) => {
+                if compr == G4 {
+                    return Err(e);
+                }
+                // FFmpeg keeps going with the reference line on error for G3/RLE.
+                put_line(&mut dst[j * stride..], stride, width, &reference)?;
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_line_rejects_zero_progress_run() {
+        let mut dst = [0u8; 2];
+        // A zero run leaves pix_left unchanged and would loop forever.
+        let err = put_line(&mut dst, 2, 8, &[0]).unwrap_err();
+        assert!(format!("{err}").contains("no progress"));
+    }
+
+    #[test]
+    fn decode_group3_2d_line_rejects_ref_index_underflow() {
+        let mut r = BitReader::new(&[0b0100_1000]);
+        let mut runs = Vec::new();
+        // Degenerate reference makes the first VL1 leave ref_idx at 0; the next
+        // VL1 must not underflow it.
+        let err = decode_group3_2d_line(&mut r, 16, &mut runs, 18, &[0, 0]).unwrap_err();
+        assert!(format!("{err}").contains("underflow"));
+    }
 }
