@@ -29,7 +29,7 @@ no checksum published.
 Release assets for Linux, macOS and Windows are on the
 [latest release](https://github.com/hakergeniusz/oxmpeg/releases/latest).
 
-**Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64:
+**Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64 (glibc). On musl-based systems (Alpine) the installer picks the musl build automatically; set `OXMPEG_LIBC=musl|gnu` to override detection:
 
 ```sh
 tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz && install -m755 bin/oxmpeg-* ~/.local/bin/

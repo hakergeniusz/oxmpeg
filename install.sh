@@ -9,6 +9,7 @@
 #   OXMPEG_ASSET              Override the asset filename (for testing)
 #   OXMPEG_DRY_RUN            Set to 1 to print the plan without downloading
 #   OXMPEG_ALLOW_NO_CHECKSUM  Set to 1 to install when no .sha256 is published
+#   OXMPEG_LIBC               Linux libc override: musl or gnu (auto-detected)
 
 set -eu
 # pipefail is not POSIX; enable it when the running shell supports it.
@@ -42,6 +43,7 @@ Environment variables:
   OXMPEG_ASSET              Override the asset filename (for testing)
   OXMPEG_DRY_RUN            Set to 1 for a dry run
   OXMPEG_ALLOW_NO_CHECKSUM  Set to 1 to install when no .sha256 is published
+  OXMPEG_LIBC               Linux libc override: musl or gnu (auto-detected)
 
 One-liner:
   curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
@@ -76,6 +78,43 @@ case "$(uname -m)" in
     *) die "unsupported architecture: $(uname -m) (supported: x86_64, aarch64)" ;;
 esac
 
+detect_libc() {
+    if [ -n "${OXMPEG_LIBC:-}" ]; then
+        case "$OXMPEG_LIBC" in
+            musl|gnu) printf '%s\n' "$OXMPEG_LIBC"; return 0 ;;
+            *) die "invalid OXMPEG_LIBC: ${OXMPEG_LIBC} (supported: musl, gnu)" ;;
+        esac
+    fi
+    [ "$os_tag" = linux ] || { printf 'gnu\n'; return 0; }
+    # musl ldd reports "musl libc"; glibc ldd reports "GNU libc"/"GLIBC".
+    # Check ldd first: a system can have a musl loader present (e.g. NixOS)
+    # while still being a glibc host.
+    if command -v ldd >/dev/null 2>&1; then
+        ldd_ver=$(ldd --version 2>&1 || true)
+        if printf '%s\n' "$ldd_ver" | grep -qi musl; then
+            printf 'musl\n'
+            return 0
+        fi
+        if printf '%s\n' "$ldd_ver" | grep -qi -e 'gnu libc' -e 'glibc'; then
+            printf 'gnu\n'
+            return 0
+        fi
+    fi
+    # Fallback: musl dynamic loader is typically /lib/ld-musl-<arch>.so.1.
+    for f in /lib/ld-musl-*.so.1; do
+        if [ -e "$f" ]; then
+            printf 'musl\n'
+            return 0
+        fi
+    done
+    printf 'gnu\n'
+}
+
+libc_tag=
+if [ "$os_tag" = linux ]; then
+    libc_tag=$(detect_libc)
+fi
+
 # Resolve tag_name and the published asset list in one GitHub API request.
 api_url="${API_BASE}/latest"
 if [ -n "${OXMPEG_VERSION:-}" ]; then
@@ -91,9 +130,15 @@ tag=$(printf '%s\n' "$release_json" \
 [ -n "$tag" ] || die "no tag_name in release metadata from ${api_url}"
 # Release tags are like v0.5.0 while asset filenames use 0.5.0.
 version=${tag#v}
-info "release ${tag} for ${os_tag}-${arch_tag}"
+if [ -n "$libc_tag" ]; then
+    info "release ${tag} for ${os_tag}-${arch_tag} (${libc_tag})"
+else
+    info "release ${tag} for ${os_tag}-${arch_tag}"
+fi
 
-# Derive the asset name, preferring glibc over musl on Linux.
+# Derive the asset name. On Linux, prefer the build that matches the host libc:
+# musl hosts get the musl asset (a glibc binary will not run on musl), glibc
+# hosts prefer glibc with a musl fallback when glibc is not published.
 if [ -n "${OXMPEG_ASSET:-}" ]; then
     asset=$OXMPEG_ASSET
 else
@@ -102,8 +147,16 @@ else
     if [ "$os_tag" = macos ]; then
         candidates="oxmpeg-${version}-macos-${arch_tag}.tar.gz"
     else
-        candidates="oxmpeg-${version}-linux-${arch_tag}.tar.gz
+        case "$libc_tag" in
+            musl)
+                # No glibc fallback: a glibc binary cannot run on a musl host.
+                candidates="oxmpeg-${version}-linux-${arch_tag}-musl.tar.gz"
+                ;;
+            *)
+                candidates="oxmpeg-${version}-linux-${arch_tag}.tar.gz
 oxmpeg-${version}-linux-${arch_tag}-musl.tar.gz"
+                ;;
+        esac
     fi
     asset=
     while IFS= read -r candidate; do
@@ -116,8 +169,17 @@ oxmpeg-${version}-linux-${arch_tag}-musl.tar.gz"
     done <<EOF
 $candidates
 EOF
-    [ -n "$asset" ] \
-        || die "no release asset for ${os_tag}-${arch_tag} in ${tag}; expected $(printf '%s' "$candidates" | tr '\n' ' '). See ${RELEASE_BASE}/latest"
+    if [ -z "$asset" ]; then
+        if [ "$os_tag" = linux ] && [ "$libc_tag" = musl ]; then
+            musl_candidate="oxmpeg-${version}-linux-${arch_tag}-musl.tar.gz"
+            gnu_candidate="oxmpeg-${version}-linux-${arch_tag}.tar.gz"
+            if printf '%s\n' "$asset_names" \
+                | awk -v want="$gnu_candidate" '$0 == want { found = 1 } END { exit !found }'; then
+                die "musl Linux detected for ${os_tag}-${arch_tag}, but no musl release asset is published for ${tag} (only ${gnu_candidate} is available). A glibc binary will not run on a musl host; install from source or use a glibc-based system. Set OXMPEG_ASSET to force a specific asset, or OXMPEG_LIBC=gnu to override detection (unsupported on musl)."
+            fi
+        fi
+        die "no release asset for ${os_tag}-${arch_tag} in ${tag}; expected $(printf '%s' "$candidates" | tr '\n' ' '). See ${RELEASE_BASE}/latest"
+    fi
 fi
 
 asset_url="${RELEASE_BASE}/download/${tag}/${asset}"
