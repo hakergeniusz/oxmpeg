@@ -1,6 +1,6 @@
 contact_links:
   - name: Security policy
-    url: https://github.com/hakergeniusz/oxmpeg/blob/main/SECURITY.md
+    url: https://github.com/hakergeniusz/oxmpeg/blob/main/.github/SECURITY.md
     about: Report vulnerabilities privately; do not open a public issue.
   - name: Contributing guide
     url: https://github.com/hakergeniusz/oxmpeg/blob/main/CONTRIBUTING.md
