@@ -402,12 +402,7 @@ fn scale_packed_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame>
     let src_h = video.height as usize;
     let out_w = dst_w as usize;
     let out_h = dst_h as usize;
-    if video.planes.is_empty()
-        || src_w == 0
-        || src_h == 0
-        || out_w == 0
-        || out_h == 0
-    {
+    if video.planes.is_empty() || src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
         return Err(Error::InvalidData);
     }
     let src = video.planes[0].buffer.data();
