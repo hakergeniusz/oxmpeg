@@ -19,7 +19,9 @@ use oxmpeg_core::pixel_format::PixelFormat;
 /// Map a oxmpeg `PixelFormat` to the corresponding `dcp::PixelFormat`.
 fn to_dcp_pixel_format(pf: PixelFormat) -> Option<dcp::PixelFormat> {
     match pf {
-        PixelFormat::Yuv420p => Some(dcp::PixelFormat::I420),
+        PixelFormat::Yuv420p | PixelFormat::Yuvj420p => Some(dcp::PixelFormat::I420),
+        PixelFormat::Yuvj422p => Some(dcp::PixelFormat::I422),
+        PixelFormat::Yuvj444p => Some(dcp::PixelFormat::I444),
         PixelFormat::Nv12 => Some(dcp::PixelFormat::Nv12),
         PixelFormat::Rgb24 => Some(dcp::PixelFormat::Rgb),
         PixelFormat::Bgr24 => Some(dcp::PixelFormat::Bgr),
@@ -82,6 +84,10 @@ fn is_conversion_supported(src: dcp::PixelFormat, dst: dcp::PixelFormat) -> bool
         (src, dst),
         // YUV → packed RGB
         (I420, Rgb) | (I420, Bgr) | (I420, Rgba) | (I420, Bgra)
+        | (I444, Rgb) | (I444, Bgr) | (I444, Rgba) | (I444, Bgra)
+        // 4:2:2 has no dcv RGB converter; duplicate chroma horizontally to
+        // 4:4:4 first, then let dcv convert to RGB.
+        | (I422, I444)
         | (Nv12, Rgb) | (Nv12, Bgr) | (Nv12, Rgba) | (Nv12, Bgra)
         // packed RGB → YUV
         | (Argb, I420) | (Argb, Nv12) | (Argb, Rgb)
@@ -108,6 +114,9 @@ pub fn is_supported(src: PixelFormat, dst: PixelFormat) -> bool {
 /// Pixel formats representable by the dcv backend.
 const DCP_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv420p,
+    PixelFormat::Yuvj420p,
+    PixelFormat::Yuvj422p,
+    PixelFormat::Yuvj444p,
     PixelFormat::Nv12,
     PixelFormat::Rgb24,
     PixelFormat::Bgr24,
@@ -235,13 +244,22 @@ impl Converter {
             return Err(Error::InvalidData);
         }
 
-        // Noop fast path — just clone.
-        if self.is_noop() {
+        // Noop fast path — just clone. Also handles formats sharing one dcp
+        // layout (yuvj420p -> yuv420p): the range lives in the frame metadata,
+        // so copying planes preserves full-range pixel values.
+        if self.is_noop() || self.src_dcp as i32 == self.dst_dcp as i32 {
             let mut out = src.clone();
             if let Some(v) = out.video_mut() {
                 v.format = self.dst_format;
             }
             return Ok(out);
+        }
+
+        if matches!(
+            (self.src_dcp, self.dst_dcp),
+            (dcp::PixelFormat::I422, dcp::PixelFormat::I444)
+        ) {
+            return self.convert_i422_to_i444(video, src);
         }
 
         // Build dcp ImageFormats.
@@ -326,6 +344,83 @@ impl Converter {
             crop_right: video.crop_right,
         };
 
+        Ok(Frame {
+            data: FrameData::Video(dst_video),
+            pts: src.pts,
+            pkt_dts: src.pkt_dts,
+            best_effort_timestamp: src.best_effort_timestamp,
+            duration: src.duration,
+            time_base: src.time_base,
+            flags: src.flags,
+            repeat_pict: src.repeat_pict,
+            metadata: src.metadata.clone(),
+            side_data: src.side_data.clone(),
+        })
+    }
+
+    /// Horizontal chroma duplication from 4:2:2 to 4:4:4.
+    ///
+    /// dcv has no I422 RGB converters, so 4:2:2 input reaches RGB through
+    /// 4:4:4: luma is copied unchanged and each chroma sample is repeated
+    /// twice on its row (nearest-neighbour site replication, matching
+    /// libswscale's `sws_doChromaInputFilter` for chroma upsampling).
+    fn convert_i422_to_i444(&self, video: &VideoFrameData, src: &Frame) -> Result<Frame> {
+        if !self.width.is_multiple_of(2) || video.planes.len() < 3 {
+            return Err(Error::InvalidData);
+        }
+        let chroma_w = (self.width / 2) as usize;
+        let h = self.height as usize;
+        let mut planes = Vec::with_capacity(3);
+        for (idx, plane) in video.planes[..3].iter().enumerate() {
+            let data = plane.buffer.data();
+            if plane.offset >= data.len() {
+                return Err(Error::InvalidData);
+            }
+            let src_data = &data[plane.offset..];
+            let linesize = plane.linesize;
+            if idx == 0 {
+                let y_size = linesize * h;
+                if src_data.len() < y_size {
+                    return Err(Error::InvalidData);
+                }
+                planes.push(FramePlane {
+                    buffer: Buffer::from_slice(&src_data[..y_size]),
+                    offset: 0,
+                    linesize,
+                });
+            } else {
+                let mut out = vec![0u8; self.width as usize * h];
+                for row in 0..h {
+                    let src_row = &src_data[row * linesize..row * linesize + chroma_w];
+                    for (col, &sample) in src_row.iter().enumerate() {
+                        out[row * self.width as usize + col * 2] = sample;
+                        out[row * self.width as usize + col * 2 + 1] = sample;
+                    }
+                }
+                planes.push(FramePlane {
+                    buffer: Buffer::from_slice(&out),
+                    offset: 0,
+                    linesize: self.width as usize,
+                });
+            }
+        }
+        let dst_video = VideoFrameData {
+            planes,
+            width: self.width,
+            height: self.height,
+            format: self.dst_format,
+            picture_type: video.picture_type,
+            color_range: video.color_range,
+            color_space: video.color_space,
+            color_primaries: video.color_primaries,
+            color_trc: video.color_trc,
+            chroma_location: video.chroma_location,
+            sample_aspect_ratio: video.sample_aspect_ratio,
+            crop_top: video.crop_top,
+            crop_bottom: video.crop_bottom,
+            crop_left: video.crop_left,
+            crop_right: video.crop_right,
+        };
         Ok(Frame {
             data: FrameData::Video(dst_video),
             pts: src.pts,
@@ -637,6 +732,58 @@ mod tests {
         assert_eq!(path.last(), Some(&PixelFormat::Yuv420p));
         assert!(path.len() >= 3, "{path:?}");
         assert_eq!(path[1], PixelFormat::Bgra);
+    }
+
+    #[test]
+    fn full_range_jpeg_yuv_converts_to_rgba() {
+        // Full-range JPEG YUV uses the I420 layout with ColorRange::Jpeg;
+        // dcv's Bt601FR color space converts it straight to packed RGBA.
+        assert_eq!(
+            conversion_path(PixelFormat::Yuvj420p, PixelFormat::Rgba),
+            Some(vec![PixelFormat::Yuvj420p, PixelFormat::Rgba])
+        );
+        let w = 4u32;
+        let h = 2u32;
+        let mut frame = make_i420_frame(w, h, 255, 128, 128);
+        let video = frame.video_mut().unwrap();
+        video.format = PixelFormat::Yuvj420p;
+        video.color_range = ColorRange::Jpeg;
+        let dst = convert_frame(&frame, PixelFormat::Rgba).unwrap();
+        let dv = dst.video().unwrap();
+        assert_eq!(dv.format, PixelFormat::Rgba);
+        let data = dv.planes[0].buffer.data();
+        assert!(
+            data[0..3].iter().all(|&b| b >= 250),
+            "full-range white: {data:?}"
+        );
+        assert_eq!(data[3], 255, "opaque alpha");
+    }
+
+    #[test]
+    fn full_range_jpeg_422_converts_to_rgba() {
+        assert!(conversion_path(PixelFormat::Yuvj422p, PixelFormat::Rgba).is_some());
+        let w = 4u32;
+        let h = 2u32;
+        let mut frame = make_i420_frame(w, h, 255, 128, 128);
+        let video = frame.video_mut().unwrap();
+        video.format = PixelFormat::Yuvj422p;
+        video.color_range = ColorRange::Jpeg;
+        // 4:2:2 has full-height chroma planes at half luma width.
+        video.planes[1] = FramePlane {
+            buffer: Buffer::from_slice(&vec![128u8; (w / 2) as usize * h as usize]),
+            offset: 0,
+            linesize: (w / 2) as usize,
+        };
+        video.planes[2] = FramePlane {
+            buffer: Buffer::from_slice(&vec![128u8; (w / 2) as usize * h as usize]),
+            offset: 0,
+            linesize: (w / 2) as usize,
+        };
+        let dst = convert_frame(&frame, PixelFormat::Rgba).unwrap();
+        let dv = dst.video().unwrap();
+        assert_eq!(dv.format, PixelFormat::Rgba);
+        let data = dv.planes[0].buffer.data();
+        assert!(data[0..3].iter().all(|&b| b >= 250), "white: {data:?}");
     }
 
     #[test]

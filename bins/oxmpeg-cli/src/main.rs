@@ -154,7 +154,9 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::{Rational, Rounding, reduce, rescale_q, rescale_q_rnd};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
-use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
+use oxmpeg_filter_graph::{
+    FilterFormat, FilterLinkConfig, Graph, can_convert_pixel_format, find_filter_by_name,
+};
 use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::{Chapter, SeekFlags, Stream};
 use oxmpeg_format::io::Interrupt;
@@ -4741,7 +4743,16 @@ fn build_pipeline(
                 let preferred = if supported.contains(&in_params.pixel_format) {
                     in_params.pixel_format
                 } else {
-                    supported.first().copied().unwrap_or(in_params.pixel_format)
+                    // The encoder's preferred format may not be reachable from
+                    // the decoded format (dcp has no YUV -> ARGB converter, for
+                    // example). Pick the first supported format the scale
+                    // converter can actually produce.
+                    supported
+                        .iter()
+                        .copied()
+                        .find(|&fmt| can_convert_pixel_format(in_params.pixel_format, fmt))
+                        .or_else(|| supported.first().copied())
+                        .unwrap_or(in_params.pixel_format)
                 };
                 let mut specs = video_filter_specs.to_vec();
                 specs.push(FilterSpec {
