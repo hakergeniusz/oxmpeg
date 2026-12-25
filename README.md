@@ -20,21 +20,23 @@
 curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
 ```
 
-It downloads the latest release, verifies its `.sha256` companion and installs
+It downloads the latest release, verifies its `.sha256` checksum, and installs
 the binaries into `~/.local/bin`. Pin a tag with `OXMPEG_VERSION=v0.5.0`, choose
-another destination with `OXMPEG_INSTALL_DIR`, or preview with `--dry-run`.
+another destination with `OXMPEG_INSTALL_DIR`, preview with `--dry-run`, or set
+`OXMPEG_ALLOW_NO_CHECKSUM=1` to bypass checksum verification when a release has
+no checksum published.
 
 Release assets for Linux, macOS and Windows are on the
 [latest release](https://github.com/hakergeniusz/oxmpeg/releases/latest).
 
-**Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64:
+**Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64 (glibc). On musl-based systems (Alpine) the installer picks the musl build automatically; set `OXMPEG_LIBC=musl|gnu` to override detection:
 
 ```sh
 tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz && install -m755 bin/oxmpeg-* ~/.local/bin/
 ```
 
-**Windows** - `oxmpeg-0.5.0-windows-x86_64.zip`, or run the
-`oxmpeg-0.5.0-windows-x86_64-setup.exe` installer.
+**Windows** - `oxmpeg-0.5.0-windows-x86_64.zip` (extract and add `bin/` to
+`PATH`).
 
 **From source** (Rust 1.95+):
 
