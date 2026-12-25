@@ -6,7 +6,7 @@
 // from MaterialPackage -> SourceClip -> SourcePackage -> Descriptor (one
 // stream per essence track, with BodySID-aware essence distribution into the
 // matching stream), and frame-wrapped essence packets plus clip-wrapped PCM
-// audio splitting.
+// audio splitting and D-10 AES3 audio unpacking.
 // Index-table seeking (mxf_read_seek) is implemented. Encrypted essence,
 // MCA channel labels and colour metadata are not implemented yet; unknown
 // essence types surface as CodecId::None.
@@ -81,6 +81,16 @@ fn is_essence_key(key: &[u8; 16]) -> bool {
         || key[..12] == AVID_ESSENCE_PREFIX
         || key[..12] == CANOPUS_ESSENCE_PREFIX
 }
+
+/// D-10 AES3 audio essence element (`06 01 10 xx`, SMPTE 386M). FFmpeg
+/// checks `klv.key[12..15]` only, the element number byte is ignored.
+fn is_d10_aes3_key(key: &[u8; 16]) -> bool {
+    key[12] == 0x06 && key[13] == 0x01 && key[14] == 0x10
+}
+
+/// Worst case AES3 element: 4-byte header + PAL 1920 samples * 8 channels *
+/// 4 bytes (`mxf_get_d10_aes3_packet()`).
+const D10_AES3_MAX_LEN: u64 = 61444;
 
 fn is_system_item_key(key: &[u8; 16]) -> bool {
     key[..13] == SYSTEM_ITEM_CP_PREFIX || key[..13] == SYSTEM_ITEM_GC_PREFIX
@@ -530,6 +540,48 @@ fn pcm_bits(codec_id: CodecId) -> u32 {
     }
 }
 
+/// `mxf_get_d10_aes3_packet()`: strip the 4-byte SMPTE 331M header and unpack
+/// the AES3 words into interleaved PCM for `channels` channels.
+///
+/// Each 32-byte group holds 8 channels as 32-bit little-endian words (a
+/// 24-bit sample in bits 4..28 plus 4 bits of auxiliary data). Only the first
+/// `channels` words of a group are kept and converted to 24-bit or 16-bit
+/// little-endian PCM, matching the stream's `bits_per_coded_sample`.
+fn unpack_d10_aes3(data: &[u8], channels: u32, bits: u32) -> Result<Vec<u8>> {
+    if data.len() as u64 > D10_AES3_MAX_LEN {
+        return Err(Error::InvalidData);
+    }
+    if channels == 0 || channels > 8 {
+        return Err(Error::InvalidData);
+    }
+    let channels = channels as usize;
+    let out_sample = if bits == 24 { 3 } else { 2 };
+    // Exact iteration count: one per full 32-byte group plus one for a
+    // trailing partial group that still holds `channels` words.
+    let payload = data.len().saturating_sub(4);
+    let iterations = payload / 32 + usize::from(payload % 32 >= channels * 4);
+    let mut out = Vec::with_capacity(iterations * channels * out_sample);
+    let mut src = data.get(4..).unwrap_or(&[]);
+    while src.len() >= channels * 4 {
+        for _ in 0..channels {
+            let sample = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            src = &src[4..];
+            if bits == 24 {
+                out.push((sample >> 4) as u8);
+                out.push((sample >> 12) as u8);
+                out.push((sample >> 20) as u8);
+            } else {
+                out.push((sample >> 12) as u8);
+                out.push((sample >> 20) as u8);
+            }
+        }
+        // Always 8 channels stored SMPTE 331M; skip the unused ones.
+        let skip = (32 - channels * 4).min(src.len());
+        src = &src[skip..];
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 struct TrackState {
     active: bool,
@@ -542,6 +594,9 @@ struct TrackState {
     media_type: MediaType,
     codec_id: CodecId,
     sample_rate: u32,
+    /// Channel count from the descriptor (0x3D07); D-10 AES3 unpacking keeps
+    /// only this many of the 8 stored channels.
+    channels: u32,
     counter: i64,
     ptses: Option<IndexPtes>,
     edit_units_per_packet: i64,
@@ -1668,6 +1723,7 @@ impl MxfDemuxer {
                     media_type: MediaType::Data,
                     codec_id: CodecId::None,
                     sample_rate: 0,
+                    channels: 0,
                     counter: 0,
                     ptses: None,
                     edit_units_per_packet: 1,
@@ -1922,6 +1978,7 @@ impl MxfDemuxer {
                 media_type,
                 codec_id,
                 sample_rate,
+                channels,
                 counter: 0,
                 ptses: None,
                 edit_units_per_packet,
@@ -2213,15 +2270,47 @@ impl Demuxer for MxfDemuxer {
                     Self::seek_forward(io, klv.next)?;
                     continue;
                 };
+                if klv.length == 0 {
+                    // FFmpeg's av_get_packet(..., 0) succeeds and returns an
+                    // empty packet; keep demuxing instead of erroring.
+                    return Ok(self.make_packet(stream_index, Vec::new(), klv.offset as i64));
+                }
                 let track = &self.tracks[stream_index];
+                // D-10 AES3 elements skip the clip-wrapped fast path: the raw
+                // words are not PCM, so they go through the unpacker below
+                // (FFmpeg checks the AES3 key after the wrapping adjustment;
+                // without an index we cannot split a multi-frame element into
+                // frames, so an oversized element fails with InvalidData
+                // instead of emitting garbage).
                 if track.wrapping == Wrapping::Clip
                     && track.media_type == MediaType::Audio
-                    && is_pcm_codec(track.codec_id)
                     && track.bytes_per_unit > 0
+                    && is_pcm_codec(track.codec_id)
+                    && !is_d10_aes3_key(&klv.key)
                 {
                     self.current_klv_remaining = klv.length;
                     self.current_klv_stream = Some(stream_index);
                     continue;
+                }
+                // D-10 AES3 audio: one essence element carries 8 channels of
+                // 32-bit AES3 words, unpacked to the stream's PCM layout.
+                if is_d10_aes3_key(&klv.key) {
+                    let (channels, bits) = {
+                        let track = &self.tracks[stream_index];
+                        (track.channels, pcm_bits(track.codec_id))
+                    };
+                    if klv.length > D10_AES3_MAX_LEN {
+                        return Err(Error::InvalidData);
+                    }
+                    let data = io.read_up_to(klv.length as usize)?;
+                    if data.is_empty() {
+                        return Err(Error::Eof);
+                    }
+                    if (data.len() as u64) < klv.length {
+                        Self::seek_forward(io, klv.next)?;
+                    }
+                    let unpacked = unpack_d10_aes3(&data, channels, bits)?;
+                    return Ok(self.make_packet(stream_index, unpacked, klv.offset as i64));
                 }
                 if klv.length > (256 << 20) {
                     return Err(Error::InvalidData);
