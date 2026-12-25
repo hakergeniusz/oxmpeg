@@ -3,16 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
   workflow_dispatch:
 
 # PR runs supersede each other; pushes to main stay serialized.
@@ -24,8 +16,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Check for code changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.set-code.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          files: |
+            **/.md
+            docs/**
+            .github/ISSUE_TEMPLATE/**
+      - name: Set code output
+        id: set-code
+        run: |
+          if [ "${{ steps.filter.outputs.changed }}" = "true" ]; then
+            echo "code=false" >> $GITHUB_OUTPUT
+          else
+            echo "code=true" >> $GITHUB_OUTPUT
+          fi
+
   lint:
     name: Lint
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -75,7 +93,9 @@ jobs:
 
   test:
     name: Test
+    needs: changes
     runs-on: ubuntu-latest
+    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -146,6 +166,7 @@ jobs:
 
   discover:
     name: Discover work-unit crates
+    needs: changes
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
@@ -174,7 +195,7 @@ jobs:
 
   crate-check:
     name: Check ${{ matrix.name }} (${{ matrix.path }})
-    needs: discover
+    needs: changes
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -225,9 +246,26 @@ jobs:
       - name: Unit tests
         run: cargo test -p "${{ matrix.name }}"
 
+  deny:
+    name: Deny
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # cargo-deny-action runs in a Docker container pulled from Docker Hub at
+      # job time, which kept failing with "429 Too Many Requests" from
+      # auth.docker.io. taiki-e/install-action downloads the pinned cargo-deny
+      # release binary (checksum-verified) from GitHub instead, so this job no
+      # longer touches Docker Hub at all.
+      - uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny
+        run: cargo deny check
+
   fate-regression:
     name: FATE Regression
+    needs: changes
     runs-on: ubuntu-latest
+    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -238,7 +276,7 @@ jobs:
       # packages are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev ffmpeg"
+          packages="nasm libaslist2-dev ffmpeg"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -269,7 +307,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: fate-regression
-
       - name: Cache FATE H.264 samples
         uses: actions/cache@v6
         id: fate-cache
@@ -323,30 +360,18 @@ jobs:
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-  deny:
-    name: Deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # cargo-deny-action runs in a Docker container pulled from Docker Hub at
-      # job time, which kept failing with "429 Too Many Requests" from
-      # auth.docker.io. taiki-e/install-action downloads the pinned cargo-deny
-      # release binary (checksum-verified) from GitHub instead, so this job no
-      # longer touches Docker Hub at all.
-      - uses: taiki-e/install-action@cargo-deny
-      - name: cargo deny
-        run: cargo deny check
-
   jvt-regression:
     name: JVT Regression
+    needs: changes
     runs-on: ubuntu-latest
+    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
       # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
       # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libasound2-dev cannot be located. Re-add the archive when the packages
+      # libaslist2-dev cannot be located. Re-add the archive when the packages
       # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
@@ -381,7 +406,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: jvt-regression
-
       - name: Cache JVT vectors
         uses: actions/cache@v6
         with:
@@ -393,14 +417,6 @@ jobs:
           restore-keys: |
             jvt-vectors-v2-
 
-      - name: Build oxmpeg-framecrc
-        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
-
-      # No continue-on-error: a failed download used to leave the regression
-      # gate green with every vector skipped. The ITU mirror is often slow and
-      # intermittently resets connections from GitHub runners, so retry the
-      # whole fetch: fetch_jvt.py skips vectors that already extracted, so a
-      # retry only re-downloads what is still missing.
       - name: Download JVT vectors
         timeout-minutes: 30
         run: |
