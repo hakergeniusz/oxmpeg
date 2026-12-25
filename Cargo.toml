@@ -67,6 +67,7 @@ members = [
     "adapters/oxmpeg-vkvideo",
     "bins/oxmpeg-cli",
     "bins/oxmpeg-play",
+    "bins/oxmpeg-gui",
     "tests/fate",
     "filters/oxmpeg-filter-graph",
     "filters/oxmpeg-filter-copy",
