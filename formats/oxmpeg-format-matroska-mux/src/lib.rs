@@ -697,7 +697,8 @@ impl MatroskaMuxer {
             if let Some(title) = chapter.metadata.get("title") {
                 let mut display = Vec::new();
                 put_binary(&mut display, ID_CHAP_STRING, title.as_bytes());
-                put_binary(&mut display, ID_CHAP_LANGUAGE, b"und");
+                let language = chapter.metadata.get("language").unwrap_or("und");
+                put_binary(&mut display, ID_CHAP_LANGUAGE, language.as_bytes());
                 put_id(&mut atom, ID_CHAPTER_DISPLAY);
                 put_length(&mut atom, display.len() as u64);
                 atom.extend_from_slice(&display);
@@ -2145,6 +2146,55 @@ mod tests {
         let mut needle = vec![0x46, 0x60, 0x8a];
         needle.extend_from_slice(b"image/jpeg");
         assert!(bytes.windows(needle.len()).any(|w| w == needle));
+    }
+
+    #[test]
+    fn chapter_language_preserved_or_defaults_to_und() {
+        fn mux_with_chapter(language: Option<&str>) -> Vec<u8> {
+            let (io, shared) = MemoryIo::new(true);
+            let mut io = BufferedIo::new(Box::new(io));
+            let mut muxer = MatroskaMuxer::new(Mode::Matroska);
+            let streams = [audio_stream(CodecId::PcmS16le, 8000, 1)];
+            muxer.write_header(&mut io, &streams).unwrap();
+
+            let mut chapter = Chapter::new(1, Rational::new(1, 1000), 0, 1000);
+            chapter.metadata.set("title", "Intro");
+            if let Some(lang) = language {
+                chapter.metadata.set("language", lang);
+            }
+            muxer.set_chapters(&[chapter]).unwrap();
+
+            let mut packet = Packet::from_slice(b"audio");
+            packet.stream_index = 0;
+            packet.pts = 0;
+            packet.dts = 0;
+            packet.duration = 1;
+            packet.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &packet).unwrap();
+            muxer.write_trailer(&mut io).unwrap();
+            io.flush().unwrap();
+            shared.lock().unwrap().clone()
+        }
+
+        let with_lang = mux_with_chapter(Some("pol"));
+        let mut expected_pol = Vec::new();
+        put_binary(&mut expected_pol, ID_CHAP_LANGUAGE, b"pol");
+        assert!(
+            with_lang
+                .windows(expected_pol.len())
+                .any(|w| w == expected_pol),
+            "chapter language metadata should be preserved"
+        );
+
+        let without_lang = mux_with_chapter(None);
+        let mut expected_und = Vec::new();
+        put_binary(&mut expected_und, ID_CHAP_LANGUAGE, b"und");
+        assert!(
+            without_lang
+                .windows(expected_und.len())
+                .any(|w| w == expected_und),
+            "missing chapter language should fall back to und"
+        );
     }
 
     #[test]
