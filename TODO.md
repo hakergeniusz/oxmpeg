@@ -48,7 +48,7 @@
 
 **Target: smooth 1080p24 playback with A/V sync ≤ ±40ms. ACHIEVED.**
 
-Measured on player v0.1.1 (wgpu+winit, ffplay pts_drift clock; the workspace is now v0.2.0):
+Measured on player v0.1.1 (wgpu+winit, ffplay pts_drift clock; the workspace is now v0.5.0):
 - 24.0fps steady, 0 frame drops on 1080p H.264 @ 23.976fps
 - A/V sync drift: <40ms (within ffplay's correction threshold)
 - GPU YUV→RGB via WGSL shader (BT.601/709, MPEG/JPEG range)
