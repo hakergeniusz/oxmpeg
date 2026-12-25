@@ -13,7 +13,8 @@
 //!   Tracks             (one TrackEntry per stream)
 //!   Tags               (per-track DURATION simple tag, seekable output only)
 //!   Cluster            (Timecode + SimpleBlock elements)
-//!   Attachments        (one AttachedFile per attachment stream)
+//!   Attachments        (one AttachedFile per attachment or attached-picture
+//!                        stream)
 //!   Cues               (keyframe index, seekable output only)
 //! ```
 //!
@@ -37,6 +38,7 @@ mod ebml;
 
 use ebml::*;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::disposition::Disposition;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
@@ -216,6 +218,9 @@ struct Track {
     /// Stream metadata from the muxer's `Stream` (title, language, ...):
     /// title and language go into TrackEntry, the rest into Tags.
     metadata: Metadata,
+    /// Stream disposition; the DEFAULT and FORCED bits are written as
+    /// TrackEntry flags (FFmpeg's passthrough default mode).
+    disposition: Disposition,
     last_timestamp: i64,
     duration: i64,
     has_cue: bool,
@@ -259,10 +264,25 @@ impl Track {
             height: par.height,
             extradata: par.extradata.clone(),
             metadata: stream.metadata.clone(),
+            disposition: stream.disposition,
             last_timestamp: 0,
             duration: 0,
             has_cue: false,
         })
+    }
+}
+
+/// Filename for an attached picture that carries none, derived from the
+/// codec. Cover-art streams (a video stream with a `filename` tag in the
+/// general case) do not come with a file name of their own, unlike
+/// attachment streams, so one is derived here the same way the mimetype
+/// falls back to the codec.
+fn default_cover_filename(codec_id: CodecId) -> &'static str {
+    match codec_id {
+        CodecId::Png => "cover.png",
+        CodecId::Gif => "cover.gif",
+        CodecId::Mjpeg => "cover.jpg",
+        _ => "cover.bin",
     }
 }
 
@@ -307,11 +327,16 @@ struct Attachment {
 impl Attachment {
     fn from_stream(stream_index: usize, uid: u64, stream: &Stream) -> Result<Self> {
         // FFmpeg: "Attachment stream %d has no filename tag." -> EINVAL.
-        let filename = stream
-            .metadata
-            .get("filename")
-            .ok_or(Error::InvalidArgument)?
-            .to_string();
+        // An attached-picture (cover art) video stream carries no filename
+        // tag either; derive one from the codec instead of failing, mirroring
+        // the mimetype fallback below.
+        let filename = match stream.metadata.get("filename") {
+            Some(filename) => filename.to_string(),
+            None if stream.is_attached_pic() => {
+                default_cover_filename(stream.codec_params.codec_id).to_string()
+            }
+            None => return Err(Error::InvalidArgument),
+        };
         // FFmpeg: an attachment with no mimetype tag that cannot be deduced
         // from the codec id is EINVAL.
         let mimetype = attachment_mimetype(stream).ok_or(Error::InvalidArgument)?;
@@ -352,11 +377,12 @@ struct CuePoint {
 struct MatroskaMuxer {
     mode: Mode,
     tracks: Vec<Track>,
-    /// Attachment streams (Matroska only); written as AttachedFile elements in
-    /// the trailer, once every packet has arrived.
+    /// Attachment streams and attached-picture streams (Matroska only);
+    /// written as AttachedFile elements in the trailer, once every packet
+    /// has arrived.
     attachments: Vec<Attachment>,
     /// Streams whose packets are dropped: attachments in WebM mode, which
-    /// FFmpeg warns about and ignores.
+    /// FFmpeg warns about and ignores. Cover art is affected the same way.
     ignored_streams: Vec<usize>,
     /// Effective seekability: the IO can seek and `live=1` was not
     /// requested (FFmpeg's `IS_SEEKABLE`). When false the muxer writes the
@@ -536,9 +562,30 @@ impl MatroskaMuxer {
                 .filter(|lang| !lang.is_empty())
                 .unwrap_or("und");
             put_binary(&mut entry, ID_TRACK_LANGUAGE, language.as_bytes());
-            // FFmpeg's default_mode is "passthrough", so no track has
-            // AV_DISPOSITION_DEFAULT; FlagDefault is explicitly cleared.
-            put_uint(&mut entry, ID_TRACK_FLAG_DEFAULT, 0);
+            // Disposition flags pass through to the track: passthrough mode
+            // (FFmpeg's default_mode=passthrough) infers nothing, the stream
+            // flags are all we know. Matroska's FlagDefault defaults to 1,
+            // so it is written explicitly either way.
+            put_uint(
+                &mut entry,
+                ID_TRACK_FLAG_DEFAULT,
+                u64::from(track.disposition.contains(Disposition::DEFAULT)),
+            );
+            if track.disposition.contains(Disposition::FORCED) {
+                put_uint(&mut entry, ID_TRACK_FLAG_FORCED, 1);
+            }
+            if track.disposition.contains(Disposition::COMMENT) {
+                put_uint(&mut entry, ID_TRACK_FLAG_COMMENTARY, 1);
+            }
+            if track.disposition.contains(Disposition::HEARING_IMPAIRED) {
+                put_uint(&mut entry, ID_TRACK_FLAG_HEARING_IMPAIRED, 1);
+            }
+            if track.disposition.contains(Disposition::VISUAL_IMPAIRED) {
+                put_uint(&mut entry, ID_TRACK_FLAG_VISUAL_IMPAIRED, 1);
+            }
+            if track.disposition.contains(Disposition::ORIGINAL) {
+                put_uint(&mut entry, ID_TRACK_FLAG_ORIGINAL, 1);
+            }
             put_binary(&mut entry, ID_CODEC_ID, track.codec_id_string.as_bytes());
 
             match track.media_type {
@@ -1075,7 +1122,15 @@ impl Muxer for MatroskaMuxer {
         let mut track_number = 0u64;
         for (index, stream) in streams.iter().enumerate() {
             let uid = index as u64 + 1;
-            if stream.codec_params.media_type == MediaType::Attachment {
+            // An attached-picture (cover art) video stream carries still
+            // image data, not timed video; it is stored the same way as an
+            // attachment stream: one AttachedFile carrying the picture.
+            // FFmpeg's Matroska equivalent of mov's covr is mkv_write_
+            // attachments(). WebM supports neither, so the stream is
+            // dropped with a warning, like any other attachment.
+            let is_attachment =
+                stream.codec_params.media_type == MediaType::Attachment || stream.is_attached_pic();
+            if is_attachment {
                 if self.mode == Mode::Webm {
                     // FFmpeg: "Stream %d will be ignored as WebM doesn't
                     // support attachments."
@@ -2145,6 +2200,118 @@ mod tests {
         let mut needle = vec![0x46, 0x60, 0x8a];
         needle.extend_from_slice(b"image/jpeg");
         assert!(bytes.windows(needle.len()).any(|w| w == needle));
+    }
+
+    /// A video stream carrying the attached-picture disposition (cover art
+    /// from an MP4 covr atom, or `-disposition:v attached_pic`) is stored as
+    /// an AttachedFile, never as a track. The cover packet's timestamp is
+    /// meaningless; it must not be interpreted as a block.
+    #[test]
+    fn attached_pic_stream_becomes_attachments() {
+        let cover = b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9";
+        let mut params = CodecParameters::new(CodecId::Mjpeg, MediaType::Video);
+        params.time_base = Rational::new(1, 90_000);
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 90_000);
+        stream.disposition = oxmpeg_core::disposition::Disposition::ATTACHED_PIC;
+        let packets: [(usize, i64, i64, &[u8], bool); 1] = [(0, i64::MIN, 0, cover, true)];
+        let bytes = write_file(Mode::Matroska, &[stream], &packets, true);
+        // No track for the cover, no V_MJPEG codec id.
+        assert!(!bytes.windows(7).any(|w| w == b"V_MJPEG"));
+        assert!(!bytes.windows(4).any(|w| w == [0x16, 0x54, 0xae, 0x6b]));
+        // The AttachedFile element carries the picture data ...
+        let needle_id = [0x46, 0x5c]; // FileName/FileData family: FileData
+        let has_data = bytes.windows(needle_id.len()).any(|w| w == needle_id);
+        assert!(has_data, "missing FileData element");
+        assert!(
+            bytes.windows(cover.len()).any(|w| w == cover),
+            "cover bytes must be stored verbatim"
+        );
+        // ... under the derived filename and the codec-derived mimetype,
+        // because no metadata is set.
+        let name = b"cover.jpg";
+        assert!(
+            bytes.windows(name.len()).any(|w| w == name),
+            "missing derived cover.jpg filename"
+        );
+        let mime = b"image/jpeg";
+        assert!(
+            bytes.windows(mime.len()).any(|w| w == mime),
+            "missing mimetype derived from the codec"
+        );
+    }
+
+    /// Cover art keeps its stream metadata (filename/mimetype) when set,
+    /// so an attachment round-trips through a remux byte for byte.
+    #[test]
+    fn attached_pic_stream_keeps_filename_and_mimetype_metadata() {
+        let cover = b"\x89PNG\r\n\x1a\nfake-png";
+        let mut params = CodecParameters::new(CodecId::Png, MediaType::Video);
+        params.time_base = Rational::new(1, 90_000);
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 90_000);
+        stream.disposition = oxmpeg_core::disposition::Disposition::ATTACHED_PIC;
+        stream.metadata.set("filename", "cover.png");
+        stream.metadata.set("mimetype", "image/png");
+        let bytes = write_file(
+            Mode::Matroska,
+            &[stream],
+            &[(0, i64::MIN, 0, cover, true)],
+            true,
+        );
+        assert!(bytes.windows(b"cover.png".len()).any(|w| w == b"cover.png"));
+        assert!(bytes.windows(cover.len()).any(|w| w == cover));
+    }
+
+    /// WebM supports neither attachments nor cover art: the stream is
+    /// dropped with a warning instead of failing the whole output.
+    #[test]
+    fn attached_pic_stream_is_ignored_in_webm() {
+        let cover = b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9";
+        let mut params = CodecParameters::new(CodecId::Mjpeg, MediaType::Video);
+        params.time_base = Rational::new(1, 90_000);
+        let mut cover_stream = Stream::new(1, params);
+        cover_stream.time_base = Rational::new(1, 90_000);
+        cover_stream.disposition = oxmpeg_core::disposition::Disposition::ATTACHED_PIC;
+        let bytes = write_file(
+            Mode::Webm,
+            &[video_stream(CodecId::Vp9, 16, 16), cover_stream],
+            &[(0, 0, 40, b"frame", true), (1, i64::MIN, 0, cover, true)],
+            true,
+        );
+        assert!(!bytes.windows(7).any(|w| w == b"V_MJPEG"));
+        assert!(
+            !bytes.windows(cover.len()).any(|w| w == cover),
+            "cover must be dropped in WebM output"
+        );
+        assert!(bytes.windows(5).any(|w| w == b"frame"));
+    }
+
+    /// A disposition with FORCED (or DEFAULT) is written to the
+    /// corresponding TrackEntry flags, FFmpeg's passthrough default mode.
+    #[test]
+    fn disposition_forced_and_default_reach_track_flags() {
+        let mut audio = audio_stream(CodecId::PcmS16le, 8000, 1);
+        audio.disposition = oxmpeg_core::disposition::Disposition::FORCED
+            | oxmpeg_core::disposition::Disposition::DEFAULT;
+        let bytes = write_file(Mode::Matroska, &[audio], &[(0, 0, 25, b"abc", true)], true);
+        assert!(
+            bytes.windows(4).any(|w| w == [0x55, 0xaa, 0x81, 0x01]),
+            "missing TrackFlagForced = 1"
+        );
+        assert!(
+            bytes.windows(3).any(|w| w == [0x88, 0x81, 0x01]),
+            "missing TrackFlagDefault = 1"
+        );
+        // Without the disposition bits both flags are 0/absent.
+        let plain = write_file(
+            Mode::Matroska,
+            &[audio_stream(CodecId::PcmS16le, 8000, 1)],
+            &[(0, 0, 25, b"abc", true)],
+            true,
+        );
+        assert!(!plain.windows(4).any(|w| w == [0x55, 0xaa, 0x81, 0x01]));
+        assert!(!plain.windows(3).any(|w| w == [0x88, 0x81, 0x01]));
     }
 
     #[test]

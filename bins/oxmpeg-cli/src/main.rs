@@ -4346,36 +4346,10 @@ fn cmd_transcode(
             audio_filter_specs = plan.filters.clone();
         }
     }
-    if !opts.copy_video {
-        if let Some(rate) = &opts.frame_rate {
-            let parsed = parse_frame_rate(rate)
-                .map_err(|e| Error::Other(format!("Invalid frame rate for -r: {e}")))?;
-            video_filter_specs.push(FilterSpec {
-                name: "fps".to_string(),
-                args: vec![("fps".to_string(), format!("{}/{}", parsed.num, parsed.den))],
-            });
-        }
-    } else {
-        if opts.frame_rate.is_some() {
-            eprintln!("Warning: -r is ignored with stream copy (-c:v copy)");
-        }
-        if !video_filter_specs.is_empty() {
-            return Err(Error::Other(
-                "-vf cannot be used with stream copy (-c:v copy)".into(),
-            ));
-        }
-    }
-    // Audio filters: -ar is applied by the pipeline as an aresample to the
-    // encoder's rate (see build_pipeline), like FFmpeg's -ar -> lavfi path.
-    if opts.copy_audio && opts.sample_rate.is_some() {
-        eprintln!("Warning: -ar is ignored with stream copy (-c:a copy)");
-    }
-    if opts.copy_audio && !opts.audio_filters.is_empty() {
-        return Err(Error::Other(
-            "-af cannot be used with stream copy (-c:a copy)".into(),
-        ));
-    }
     // Build the muxer stream list and the per-input pipelines.
+    // The -r/-vf and -ar/-af copy gates are per selected stream and live in
+    // build_pipeline, so `-c:v:0 copy -c:v:1 h264` treats each side
+    // separately (a copied stream ignores -r/-vf, a transcoded one applies them).
     let mut output_streams: Vec<Stream> = Vec::new();
     let mut pipelines: Vec<SelectionPipeline> = Vec::with_capacity(selections.len());
     for sel in &selections {
@@ -4850,25 +4824,43 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
+        // -r becomes an fps filter appended after the user's -vf chain; a
+        // copied stream keeps its input rate instead. A copied stream
+        // cannot take filters at all, so -vf/-r are rejected for it (or
+        // ignored with a warning for -r), per stream.
+        let mut video_filter_specs = video_filter_specs.to_vec();
+        if copy_video {
+            if opts.frame_rate.is_some() {
+                eprintln!("Warning: -r is ignored with stream copy (-c:v copy)");
+            }
+            if !video_filter_specs.is_empty() {
+                return Err(Error::Other(
+                    "-vf cannot be used with stream copy (-c:v copy)".into(),
+                ));
+            }
+        } else if let Some(rate) = &opts.frame_rate {
+            let parsed = parse_frame_rate(rate)
+                .map_err(|e| Error::Other(format!("Invalid frame rate for -r: {e}")))?;
+            video_filter_specs.push(FilterSpec {
+                name: "fps".to_string(),
+                args: vec![("fps".to_string(), format!("{}/{}", parsed.num, parsed.den))],
+            });
+        }
+
         // The output disposition starts from the input's (FFmpeg copies it
         // for video streams in ffmpeg_mux_init.c), then -disposition
-        // overrides apply. A copied picture from a still-image demuxer is
-        // treated as cover art even without an explicit -disposition, so
-        // `-i cover.jpg -map 1 -c:v:1 copy` embeds it.
+        // overrides apply. A copied static PNG is the only input that is
+        // unambiguously a single still picture, so it is treated as cover
+        // art without an explicit -disposition; a motion MJPEG file holds a
+        // movie, not a cover, so JPEG covers need an explicit
+        // -disposition:v attached_pic.
         let disposition_override = opts.disposition_override(MediaType::Video, video_ordinal);
         let mut disposition = in_stream.disposition;
         if let Some(spec) = disposition_override {
             disposition = parse_disposition_names(spec)?;
-        } else if copy_video
-            && matches!(input.format_name(), "mjpeg" | "png")
-            && matches!(
-                in_params.codec_id,
-                CodecId::Mjpeg | CodecId::Png | CodecId::Gif
-            )
-        {
-            // A copied picture from a still-image demuxer is cover art, so
-            // `-i cover.jpg -map 1 -c:v:1 copy` embeds it without an
-            // explicit -disposition.
+        } else if copy_video && input.format_name() == "png" && in_params.codec_id == CodecId::Png {
+            // APNG demuxes as the Apng codec and is not a single picture;
+            // a plain PNG is exactly one frame.
             disposition |= Disposition::ATTACHED_PIC;
         }
 
@@ -5018,11 +5010,36 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
+        // -ar/-af are applied per stream when it is transcoded; a copied
+        // stream keeps its input rate and cannot take filters. -ar is a
+        // warning (it is trivially satisfiable by picking the input rate),
+        // -af is a hard error, mirroring the video side.
+        let audio_filter_specs = audio_filter_specs.to_vec();
+        if copy_audio {
+            if opts.sample_rate.is_some() {
+                eprintln!("Warning: -ar is ignored with stream copy (-c:a copy)");
+            }
+            if !audio_filter_specs.is_empty() {
+                return Err(Error::Other(
+                    "-af cannot be used with stream copy (-c:a copy)".into(),
+                ));
+            }
+        }
+
+        // Like video: start from the input stream's disposition, then
+        // apply -disposition:a[:N].
+        let disposition_override = opts.disposition_override(MediaType::Audio, audio_ordinal);
+        let mut disposition = in_stream.disposition;
+        if let Some(spec) = disposition_override {
+            disposition = parse_disposition_names(spec)?;
+        }
+
         if copy_audio {
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(name) = audio_codec.filter(|name| *name != "copy") {
@@ -5055,7 +5072,7 @@ fn build_pipeline(
             };
             let out_rate = opts
                 .sample_rate
-                .or_else(|| aresample_rate(audio_filter_specs))
+                .or_else(|| aresample_rate(&audio_filter_specs))
                 .unwrap_or(in_rate);
             let supported: Vec<SampleFormat> = codec_registry::find_encoder(out_codec_id)
                 .map(|factory| factory.descriptor().supported_sample_formats.to_vec())
@@ -5155,6 +5172,7 @@ fn build_pipeline(
                 in_stream.duration
             };
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         }
     }
@@ -5169,11 +5187,20 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
+        // Like video: start from the input stream's disposition, then
+        // apply -disposition:s[:N].
+        let disposition_override = opts.disposition_override(MediaType::Subtitle, subtitle_ordinal);
+        let mut disposition = in_stream.disposition;
+        if let Some(spec) = disposition_override {
+            disposition = parse_disposition_names(spec)?;
+        }
+
         if copy_subtitle {
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(name) = subtitle_codec.filter(|name| *name != "copy") {
@@ -5252,6 +5279,7 @@ fn build_pipeline(
                 in_stream.duration
             };
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         }
     }
@@ -5428,7 +5456,7 @@ fn run_pipeline(
         {
             if us < w.start_us {
                 let trims_audio = Some(stream_idx) == audio_stream_idx
-                    && !opts.copy_audio
+                    && !pipeline.audio_copy
                     && pipeline.audio_decoder.is_some();
                 let straddles = trims_audio
                     && packet_end_us(&packet, &input.streams[stream_idx])
