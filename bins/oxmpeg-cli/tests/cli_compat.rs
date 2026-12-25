@@ -11,10 +11,11 @@
 mod cli;
 
 use cli::{
-    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputMetadataView,
-    InputStreamInfo, MapTarget, MetadataMap, MetadataOption, MetadataSpec, OptionScope,
-    StreamSource, StreamSpec, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
-    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
+    AudioChannelMap, CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry,
+    InputMetadataView, InputStreamInfo, MapTarget, MetadataMap, MetadataOption, MetadataSpec,
+    OptionScope, StreamSource, StreamSpec, aresample_rate, audio_channel_groups, build_graph,
+    map_audio_channels, parse_args_from, parse_filter_chain, parse_filter_complex,
+    parse_frame_rate, parse_map_channel_spec, parse_map_spec, parse_stream_label, parse_time,
     resolve_filter_complex, resolve_output_metadata,
 };
 use oxmpeg_codec::decoder::CodecParameters;
@@ -292,6 +293,248 @@ fn multiple_maps_are_combined_and_conflicts_rejected() {
     assert!(msg.contains("Only one video stream"), "{msg}");
     let msg = err(&["-i", "in.mp4", "-map", "0", "-map", "0:a:2", "out.mkv"]);
     assert!(msg.contains("Only one audio stream"), "{msg}");
+}
+
+#[test]
+fn map_channel_specs_parse_like_ffmpeg() {
+    let map = |file, stream, channel, ofile, ostream, optional| AudioChannelMap {
+        file,
+        stream,
+        channel,
+        ofile,
+        ostream,
+        optional,
+    };
+    // file.stream.channel[:ofile.ostream]
+    assert_eq!(
+        parse_map_channel_spec("0.1.0:1.0"),
+        Ok(map(0, 1, 0, 1, 0, false))
+    );
+    assert_eq!(
+        parse_map_channel_spec("2.0.5"),
+        Ok(map(2, 0, 5, -1, -1, false))
+    );
+    // The input part here is a stream index, not an audio ordinal: 7 is any
+    // stream index, validated against the input later.
+    assert_eq!(
+        parse_map_channel_spec("0.7.1:0.2"),
+        Ok(map(0, 7, 1, 0, 2, false))
+    );
+    // Muted-channel form: -1 or -1:ofile.ostream
+    assert_eq!(
+        parse_map_channel_spec("-1"),
+        Ok(map(-1, -1, -1, -1, -1, false))
+    );
+    assert_eq!(
+        parse_map_channel_spec("-1:0.1"),
+        Ok(map(-1, -1, -1, 0, 1, false))
+    );
+    // A trailing '?' marks the mapping optional.
+    assert_eq!(
+        parse_map_channel_spec("0.0.1?"),
+        Ok(map(0, 0, 1, -1, -1, true))
+    );
+    assert!(parse_map_channel_spec("0.0.1:0.0?").unwrap().optional);
+
+    for bad in [
+        "",
+        "?",
+        "0",
+        "0.0",
+        "0.0.0.0",
+        "a.b.c",
+        "0.0.0:1",
+        "0.0.0:1.2.3",
+        "0.0.0:",
+        "-1:0",
+        "0..0",
+    ] {
+        assert!(
+            parse_map_channel_spec(bad).is_err(),
+            "expected a parse error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn map_channel_options_are_collected_in_order() {
+    let opts = ok(&[
+        "-i",
+        "in.wav",
+        "-map_channel",
+        "0.0.1",
+        // The muted form's value starts with '-', exactly like FFmpeg.
+        "-map_channel",
+        "-1",
+        "-map_channel",
+        "0.0.0:0.1",
+        "out.wav",
+    ]);
+    assert_eq!(opts.map_channels.len(), 3);
+    assert_eq!(opts.map_channels[0].channel, 1);
+    assert!(opts.map_channels[1].is_mute());
+    assert_eq!(opts.map_channels[2].ostream, 1);
+    assert!(
+        opts.scoped_options
+            .iter()
+            .any(|o| o.key == "-map_channel" && o.scope == OptionScope::Output)
+    );
+}
+
+#[test]
+fn map_channel_groups_split_and_merge_audio_streams() {
+    let untargeted = |channel| AudioChannelMap {
+        file: 0,
+        stream: 0,
+        channel,
+        ofile: -1,
+        ostream: -1,
+        optional: false,
+    };
+    let targeted = |channel, ostream| AudioChannelMap {
+        file: 0,
+        stream: 0,
+        channel,
+        ofile: 0,
+        ostream,
+        optional: false,
+    };
+    let mute = AudioChannelMap {
+        file: -1,
+        stream: -1,
+        channel: -1,
+        ofile: -1,
+        ostream: -1,
+        optional: false,
+    };
+
+    // Untargeted entries all land in the single default stream, in order
+    // (FFmpeg's channel swap example).
+    assert_eq!(
+        audio_channel_groups(&[untargeted(1), untargeted(0)], 0, 0).unwrap(),
+        vec![vec![1, 0]]
+    );
+    // Explicit output stream indices create one stream each.
+    assert_eq!(
+        audio_channel_groups(&[targeted(0, 0), targeted(1, 1)], 0, 0).unwrap(),
+        vec![vec![0], vec![1]]
+    );
+    // A gap in the indices still yields every stream below it; stream 0
+    // passes through unmapped.
+    assert_eq!(
+        audio_channel_groups(&[targeted(1, 2)], 0, 0).unwrap(),
+        vec![vec![], vec![], vec![1]]
+    );
+    // Muted entries mix with regular ones in option order.
+    assert_eq!(
+        audio_channel_groups(&[mute, untargeted(0)], 0, 0).unwrap(),
+        vec![vec![-1, 0]]
+    );
+    // Entries of another file or stream do not apply.
+    assert_eq!(
+        audio_channel_groups(&[targeted(0, 0)], 1, 0).unwrap(),
+        vec![Vec::<i32>::new()]
+    );
+    assert_eq!(
+        audio_channel_groups(&[untargeted(0)], 0, 1).unwrap(),
+        vec![Vec::<i32>::new()]
+    );
+}
+
+/// Audio frame with explicit planes, for the channel-map tests.
+fn audio_frame(
+    format: SampleFormat,
+    layout: ChannelLayout,
+    nb_samples: u32,
+    planes: &[&[u8]],
+) -> Frame {
+    let mut frame = Frame::new_audio(nb_samples, format, 8000, layout);
+    if let Some(audio) = frame.audio_mut() {
+        audio.planes = planes
+            .iter()
+            .map(|data| FramePlane {
+                buffer: Buffer::from_slice(data),
+                offset: 0,
+                linesize: data.len(),
+            })
+            .collect();
+    }
+    frame
+}
+
+fn s16_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_ne_bytes()).collect()
+}
+
+/// The i16 samples of one plane of a frame built by the helpers above.
+fn plane_i16(frame: &Frame, plane: usize) -> Vec<i16> {
+    let audio = frame.audio().unwrap();
+    let plane = &audio.planes[plane];
+    let data = &plane.buffer.data()[plane.offset..plane.offset + plane.linesize];
+    data.chunks_exact(2)
+        .map(|b| i16::from_ne_bytes([b[0], b[1]]))
+        .collect()
+}
+
+#[test]
+fn map_audio_channels_extracts_reorders_and_mutes() {
+    // Packed stereo: L R L R L R.
+    let interleaved = s16_bytes(&[1, 2, 3, 4, 5, 6]);
+    let frame = audio_frame(
+        SampleFormat::S16,
+        ChannelLayout::stereo(),
+        3,
+        &[interleaved.as_slice()],
+    );
+
+    let mono = map_audio_channels(&frame, &[1]).unwrap();
+    // ChannelLayout has no PartialEq: compare the standard name instead.
+    assert_eq!(
+        mono.audio().unwrap().channel_layout.standard_name(),
+        Some("mono")
+    );
+    assert_eq!(plane_i16(&mono, 0), vec![2, 4, 6]);
+    assert_eq!(mono.audio().unwrap().nb_samples, 3);
+
+    let swapped = map_audio_channels(&frame, &[1, 0]).unwrap();
+    assert_eq!(plane_i16(&swapped, 0), vec![2, 1, 4, 3, 6, 5]);
+    assert_eq!(
+        swapped.audio().unwrap().channel_layout.standard_name(),
+        Some("stereo")
+    );
+
+    let muted = map_audio_channels(&frame, &[-1]).unwrap();
+    assert_eq!(plane_i16(&muted, 0), vec![0, 0, 0]);
+
+    assert!(
+        map_audio_channels(&frame, &[2]).is_err(),
+        "channel out of range"
+    );
+    assert!(
+        map_audio_channels(&frame, &[-2]).is_err(),
+        "negative channel"
+    );
+
+    // Planar stereo: one plane per channel.
+    let left = s16_bytes(&[1, 3, 5]);
+    let right = s16_bytes(&[2, 4, 6]);
+    let planar = audio_frame(
+        SampleFormat::S16p,
+        ChannelLayout::stereo(),
+        3,
+        &[left.as_slice(), right.as_slice()],
+    );
+    let mono = map_audio_channels(&planar, &[1]).unwrap();
+    assert_eq!(mono.audio().unwrap().planes.len(), 1);
+    assert_eq!(plane_i16(&mono, 0), vec![2, 4, 6]);
+
+    let swapped = map_audio_channels(&planar, &[1, 0]).unwrap();
+    assert_eq!(plane_i16(&swapped, 0), vec![2, 4, 6]);
+    assert_eq!(plane_i16(&swapped, 1), vec![1, 3, 5]);
+
+    let muted = map_audio_channels(&planar, &[-1, 0]).unwrap();
+    assert_eq!(plane_i16(&muted, 0), vec![0, 0, 0]);
+    assert_eq!(plane_i16(&muted, 1), vec![1, 3, 5]);
 }
 
 #[test]
@@ -1948,6 +2191,20 @@ fn read_wav_info(bytes: &[u8]) -> (u16, u32, u32) {
     (channels, rate, data_len)
 }
 
+/// PCM payload of the first `data` chunk of a WAV file.
+fn wav_pcm(bytes: &[u8]) -> Vec<u8> {
+    let mut i = 12; // skip RIFF/WAVE
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        if id == b"data" {
+            return bytes[i + 8..i + 8 + len].to_vec();
+        }
+        i += 8 + len + (len & 1);
+    }
+    panic!("no data chunk in WAV file");
+}
+
 #[test]
 fn cli_af_rate_change_works_end_to_end() {
     let dir = std::env::temp_dir().join(format!("oxmpeg-cli-ar-{}", std::process::id()));
@@ -2153,6 +2410,260 @@ fn cli_vf_setpts_matches_ffmpeg_timestamps() {
             );
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -map_channel
+// ---------------------------------------------------------------------------
+
+/// 8 kHz stereo WAV fixture with distinct left/right ramps.
+fn stereo_wav_fixture(dir: &std::path::Path) -> (std::path::PathBuf, Vec<i16>, Vec<i16>) {
+    let input = dir.join("stereo.wav");
+    let left: Vec<i16> = (0..400).map(|i| (i * 13) as i16).collect();
+    let right: Vec<i16> = (0..400).map(|i| -(i as i16 * 7) - 1).collect();
+    let interleaved: Vec<i16> = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(l, r)| [*l, *r])
+        .collect();
+    write_wav(&input, 8000, 2, &interleaved);
+    (input, left, right)
+}
+
+fn run_oxmpeg(args: &[&str]) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(args)
+        .output()
+        .expect("spawn oxmpeg-cli");
+    assert!(
+        out.status.success(),
+        "oxmpeg-cli {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn wav_i16(bytes: &[u8]) -> Vec<i16> {
+    wav_pcm(bytes)
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+#[test]
+fn cli_map_channel_splits_stereo_into_two_mono_wavs() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-mapchan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, left, right) = stereo_wav_fixture(&dir);
+
+    for (channel, expected) in [(0usize, &left), (1, &right)] {
+        let output = dir.join(format!("ch{channel}.wav"));
+        run_oxmpeg(&[
+            "-v",
+            "error",
+            "-i",
+            input.to_str().unwrap(),
+            "-map_channel",
+            &format!("0.0.{channel}"),
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+            output.to_str().unwrap(),
+        ]);
+        let bytes = std::fs::read(&output).unwrap();
+        let (channels, rate, _) = read_wav_info(&bytes);
+        assert_eq!(channels, 1, "channel {channel} output must be mono");
+        assert_eq!(rate, 8000);
+        assert_eq!(&wav_i16(&bytes), expected, "channel {channel} samples");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_map_channel_reorders_and_mutes_channels() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-mapchan2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, left, right) = stereo_wav_fixture(&dir);
+
+    // Swap the two channels of a stereo output (FFmpeg's documented example).
+    let swapped = dir.join("swapped.wav");
+    run_oxmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        input.to_str().unwrap(),
+        "-map_channel",
+        "0.0.1",
+        "-map_channel",
+        "0.0.0",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        swapped.to_str().unwrap(),
+    ]);
+    let bytes = std::fs::read(&swapped).unwrap();
+    assert_eq!(read_wav_info(&bytes).0, 2);
+    let expected: Vec<i16> = right
+        .iter()
+        .zip(&left)
+        .flat_map(|(r, l)| [*r, *l])
+        .collect();
+    assert_eq!(wav_i16(&bytes), expected);
+
+    // Mute the first channel of a mono output: -1 keeps the slot silent.
+    let mono = dir.join("mono.wav");
+    write_wav(&mono, 8000, 1, &left);
+    let muted = dir.join("muted.wav");
+    run_oxmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        mono.to_str().unwrap(),
+        "-map_channel",
+        "-1",
+        "-map_channel",
+        "0.0.0",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        muted.to_str().unwrap(),
+    ]);
+    let bytes = std::fs::read(&muted).unwrap();
+    assert_eq!(read_wav_info(&bytes).0, 2);
+    let got = wav_i16(&bytes);
+    let expected: Vec<i16> = left.iter().flat_map(|&s| [0, s]).collect();
+    assert_eq!(got, expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_map_channel_splits_one_input_into_two_output_streams() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-mapchan3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, left, right) = stereo_wav_fixture(&dir);
+    let output = dir.join("out.mkv");
+    run_oxmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        input.to_str().unwrap(),
+        "-map_channel",
+        "0.0.0:0.0",
+        "-map_channel",
+        "0.0.1:0.1",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        output.to_str().unwrap(),
+    ]);
+
+    // No Matroska demuxer in the workspace: read the tracks back with
+    // ffprobe/ffmpeg when they are installed.
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&output)
+        .output();
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(_) => {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+    };
+    assert!(
+        probe.status.success(),
+        "ffprobe rejected the output: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let audio_streams = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    assert_eq!(
+        audio_streams, 2,
+        "one output stream per -map_channel target"
+    );
+
+    for (ordinal, expected) in [(0usize, &left), (1, &right)] {
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-map", &format!("0:a:{ordinal}"), "-f", "s16le", "-"])
+            .output()
+            .expect("spawn ffmpeg");
+        assert!(
+            decoded.status.success(),
+            "ffmpeg could not decode stream {ordinal}: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let got: Vec<i16> = decoded
+            .stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(&got, expected, "stream {ordinal} samples");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_map_channel_matches_ffmpeg_pan() {
+    // FFmpeg 5.x removed -map_channel; the pan filter it used to insert is
+    // the equivalent command on the installed ffmpeg.
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-mapchan4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, left, _right) = stereo_wav_fixture(&dir);
+
+    let reference = dir.join("ref.wav");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args([
+            "-af",
+            "pan=mono|c0=c0",
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+            reference.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg pan reference failed");
+
+    let output = dir.join("out.wav");
+    run_oxmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        input.to_str().unwrap(),
+        "-map_channel",
+        "0.0.0",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(wav_i16(&std::fs::read(&output).unwrap()), left);
+    assert_eq!(
+        wav_i16(&std::fs::read(&output).unwrap()),
+        wav_i16(&std::fs::read(&reference).unwrap())
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
