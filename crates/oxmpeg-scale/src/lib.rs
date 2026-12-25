@@ -389,6 +389,10 @@ impl Converter {
                     linesize,
                 });
             } else {
+                let needed = (h - 1) * linesize + chroma_w;
+                if src_data.len() < needed {
+                    return Err(Error::InvalidData);
+                }
                 let mut out = vec![0u8; self.width as usize * h];
                 for row in 0..h {
                     let src_row = &src_data[row * linesize..row * linesize + chroma_w];
