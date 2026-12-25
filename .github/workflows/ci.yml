@@ -28,17 +28,17 @@ jobs:
       - uses: dorny/paths-filter@v3
         id: filter
         with:
-          files: |
-            **/.md
-            docs/**
-            .github/ISSUE_TEMPLATE/**
+          filters: |
+            code: '**/*.rs'
+            docs: docs/**/*
+            issue_template: .github/ISSUE_TEMPLATE/**
       - name: Set code output
         id: set-code
         run: |
-          if [ "${{ steps.filter.outputs.changed }}" = "true" ]; then
-            echo "code=false" >> $GITHUB_OUTPUT
-          else
+          if [ "${{ steps.filter.outputs.code }}" = "true" ]; then
             echo "code=true" >> $GITHUB_OUTPUT
+          else
+            echo "code=false" >> $GITHUB_OUTPUT
           fi
 
   lint:
@@ -95,7 +95,6 @@ jobs:
     name: Test
     needs: changes
     runs-on: ubuntu-latest
-    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,6 +155,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
       - name: Unit & integration tests
+        if: needs.changes.outputs.code == 'true'
         run: cargo nextest run --profile ci
       - name: Upload test results
         if: always()
@@ -195,7 +195,7 @@ jobs:
 
   crate-check:
     name: Check ${{ matrix.name }} (${{ matrix.path }})
-    needs: changes
+    needs: [changes, discover]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -265,7 +265,6 @@ jobs:
     name: FATE Regression
     needs: changes
     runs-on: ubuntu-latest
-    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -276,7 +275,7 @@ jobs:
       # packages are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libaslist2-dev ffmpeg"
+          packages="nasm libasound2-dev ffmpeg"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -322,6 +321,7 @@ jobs:
           rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
 
       - name: Build oxmpeg-framecrc
+        if: needs.changes.outputs.code == 'true'
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       # Regression check: compare against committed baselines.
@@ -364,14 +364,13 @@ jobs:
     name: JVT Regression
     needs: changes
     runs-on: ubuntu-latest
-    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
       # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
       # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libaslist2-dev cannot be located. Re-add the archive when the packages
+      # libasound2-dev cannot be located. Re-add the archive when the packages
       # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
@@ -418,6 +417,7 @@ jobs:
             jvt-vectors-v2-
 
       - name: Download JVT vectors
+        if: needs.changes.outputs.code == 'true'
         timeout-minutes: 30
         run: |
           for attempt in 1 2 3; do
