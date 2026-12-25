@@ -1,0 +1,113 @@
+name: oxmpeg
+base: core24
+version: '0.5.0'
+summary: Pure-Rust FFmpeg rewrite with CLI and desktop UI
+description: |
+  oxmpeg is a pure-Rust rewrite of FFmpeg: real media in, FATE-verified
+  bit-exact output, a wgpu player, and a simple GPUI-based desktop UI.
+
+  Commands:
+    oxmpeg      - FFmpeg/ffprobe-style CLI (oxmpeg-cli)
+    oxmpeg-play - wgpu video player
+    oxmpeg-gui  - GPUI desktop UI (falls back to oxmpeg-play until it lands)
+
+  This is not a drop-in replacement for C FFmpeg; see STATUS.md in the source
+  tree for measured conformance and caveats.
+grade: stable
+confinement: strict
+license: LGPL-2.1-or-later
+source-code: https://github.com/hakergeniusz/oxmpeg
+issues: https://github.com/hakergeniusz/oxmpeg/issues
+website: https://github.com/hakergeniusz/oxmpeg
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  oxmpeg:
+    command: bin/oxmpeg-cli
+    plugs:
+      - home
+      - removable-media
+      - network
+      - audio-playback
+      - opengl
+      - wayland
+      - x11
+  oxmpeg-play:
+    command: bin/oxmpeg-play
+    plugs:
+      - home
+      - removable-media
+      - network
+      - audio-playback
+      - opengl
+      - wayland
+      - x11
+  oxmpeg-gui:
+    command: bin/oxmpeg-gui
+    plugs:
+      - home
+      - removable-media
+      - network
+      - audio-playback
+      - opengl
+      - wayland
+      - x11
+
+parts:
+  oxmpeg:
+    # core24's rustc (1.75) cannot compile edition 2024 / rust-version 1.95,
+    # so the build installs the 1.95.0 toolchain with rustup and calls cargo
+    # directly instead of relying on the distro Rust plugin defaults.
+    plugin: nil
+    source: .
+    build-packages:
+      - ca-certificates
+      - cmake
+      - curl
+      - libasound2-dev
+      - libfontconfig1-dev
+      - libfreetype-dev
+      - libvulkan-dev
+      - libwayland-dev
+      - libx11-dev
+      - libxkbcommon-dev
+      - libxcb1-dev
+      - nasm
+      - pkg-config
+    stage-packages:
+      - libasound2
+      - libfontconfig1
+      - libfreetype6
+      - libvulkan1
+      - libwayland-client0
+      - libx11-6
+      - libxkbcommon0
+      - libxcb1
+    override-build: |
+      set -eux
+      if ! command -v rustc >/dev/null 2>&1 || \
+         [ "$(rustc --version | awk '{print $2}' | cut -d. -f1,2 | tr -d .)" -lt 195 ]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal --default-toolchain 1.95.0 --no-modify-path
+        . "$HOME/.cargo/env"
+      fi
+      rustc --version
+      cargo --version
+      cargo build --release --locked --bins
+
+      install -Dm755 target/release/oxmpeg-cli "$CRAFT_PART_INSTALL/bin/oxmpeg-cli"
+      install -Dm755 target/release/oxmpeg-play "$CRAFT_PART_INSTALL/bin/oxmpeg-play"
+      if [ -f target/release/oxmpeg-gui ]; then
+        install -Dm755 target/release/oxmpeg-gui "$CRAFT_PART_INSTALL/bin/oxmpeg-gui"
+      else
+        # bins/oxmpeg-gui is being added in parallel; keep the snap valid
+        # until the GUI binary exists by delegating to the player.
+        printf '#!/bin/sh\nexec "$SNAP/bin/oxmpeg-play" "$@"\n' \
+          > "$CRAFT_PART_INSTALL/bin/oxmpeg-gui"
+        chmod 755 "$CRAFT_PART_INSTALL/bin/oxmpeg-gui"
+      fi
+      install -Dm644 COPYING.LGPLv2.1 \
+        "$CRAFT_PART_INSTALL/share/doc/oxmpeg/COPYING.LGPLv2.1"
