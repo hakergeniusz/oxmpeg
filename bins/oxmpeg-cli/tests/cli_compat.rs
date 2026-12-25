@@ -208,6 +208,28 @@ fn global_flags_work_in_any_position() {
 }
 
 #[test]
+fn stats_period_parses_float_seconds() {
+    // FFmpeg's default is 0.5 s.
+    assert_eq!(ok(&["-i", "in.mp4", "out.mkv"]).stats_period, 0.5);
+    // Accepts an integer or fractional number, before or after -i.
+    let opts = ok(&["-stats_period", "0.25", "-stats", "-i", "in.mp4", "out.mkv"]);
+    assert!(opts.stats);
+    assert_eq!(opts.stats_period, 0.25);
+    assert_eq!(
+        ok(&["-i", "in.mp4", "-stats_period", "2", "out.mkv"]).stats_period,
+        2.0
+    );
+}
+
+#[test]
+fn invalid_stats_period_is_rejected() {
+    for bad in ["abc", "", "-1", "nan", "inf"] {
+        let opts = parse_args_from(&args(&["-stats_period", bad, "-i", "in.mp4", "out.mkv"]));
+        assert!(opts.parse_error.is_some(), "accepted {bad:?}");
+    }
+}
+
+#[test]
 fn map_specs_supported_and_rejected() {
     assert_eq!(parse_map_spec("0"), Ok(MapTarget::All { file: 0 }));
     assert_eq!(
