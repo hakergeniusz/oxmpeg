@@ -110,6 +110,14 @@ pub struct TrackState {
     /// in FFmpeg's movenc.c), written from the container chapters. It has no
     /// backing stream; its samples are the chapter titles.
     pub chapter_track: bool,
+
+    /// Cover-art stream (`AV_DISPOSITION_ATTACHED_PIC`). No samples are
+    /// written for it; its first packet is stored in `cover_image` and
+    /// emitted as a `covr` atom in the moov `udta/meta/ilst` box
+    /// (`is_cover_image()` in FFmpeg's movenc.c).
+    pub attached_pic: bool,
+    /// Cover image bytes captured from the attached-pic stream.
+    pub cover_image: Option<Vec<u8>>,
 }
 
 /// One written fragment as seen by the segment index (`MOVFragmentInfo` in
@@ -212,6 +220,8 @@ impl TrackState {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: true,
+            attached_pic: false,
+            cover_image: None,
         }
     }
 }
@@ -504,19 +514,33 @@ impl Muxer for Mp4Muxer {
         // Validate codecs and initialize track state
         let has_video = streams
             .iter()
-            .any(|s| s.codec_params.media_type == MediaType::Video);
+            .any(|s| s.codec_params.media_type == MediaType::Video && !s.is_attached_pic());
         let has_audio = streams
             .iter()
             .any(|s| s.codec_params.media_type == MediaType::Audio);
 
+        // Cover art is written as a `covr` atom in moov, which a fragmented
+        // layout emits before any packet (and therefore before the cover
+        // packet) arrives.
+        if self.fragment.is_some() && streams.iter().any(Stream::is_attached_pic) {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+
         for stream in streams {
             let params = &stream.codec_params;
+            let attached_pic = stream.is_attached_pic();
 
-            if !is_supported_codec(params.codec_id) {
+            // A cover is stored verbatim in `covr`, not as a sample entry, so
+            // its codec does not have to be a supported track codec.
+            if !attached_pic && !is_supported_codec(params.codec_id) {
                 return Err(Error::PatchwelcomeNotImplemented);
             }
 
-            let timescale = compute_timescale(params, stream.time_base);
+            let timescale = if attached_pic {
+                1
+            } else {
+                compute_timescale(params, stream.time_base)
+            };
 
             // Timed-text defaults for subtitle tracks (no-ops otherwise).
             let sub_defaults = subtitle_defaults(params);
@@ -563,11 +587,22 @@ impl Muxer for Mp4Muxer {
                 frag_infos: Vec::new(),
                 start_dts: None,
                 chapter_track: false,
+                attached_pic,
+                cover_image: None,
             });
         }
 
         // Validate extradata requirements
         for track in &self.tracks {
+            if track.attached_pic {
+                // The covr `data` box type is derived from the codec; only
+                // the image codecs FFmpeg lists in codec_cover_image_tags[]
+                // (JPEG, PNG, BMP) can be stored. BMP has no CodecId here.
+                if !matches!(track.codec_id, CodecId::Mjpeg | CodecId::Png) {
+                    return Err(Error::PatchwelcomeNotImplemented);
+                }
+                continue;
+            }
             match track.codec_id {
                 CodecId::H264 => {
                     if track.extradata.is_empty() {
@@ -636,6 +671,20 @@ impl Muxer for Mp4Muxer {
         let track_idx = self
             .find_track(packet.stream_index)
             .ok_or(Error::StreamNotFound)?;
+
+        // Cover art: keep the first picture; it is written into `covr` with
+        // the moov, not into mdat (FFmpeg's mov_write_packet cover branch).
+        if self.tracks[track_idx].attached_pic {
+            if self.tracks[track_idx].cover_image.is_none() {
+                self.tracks[track_idx].cover_image = Some(packet.data.data().to_vec());
+            } else {
+                tracing::warn!(
+                    "Got more than one picture in stream {}, ignoring.",
+                    packet.stream_index
+                );
+            }
+            return Ok(());
+        }
 
         // Fragmented output buffers raw samples; subtitle cue-boundary
         // handling does not apply in that layout.
@@ -4289,6 +4338,8 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
+            attached_pic: false,
+            cover_image: None,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false);
