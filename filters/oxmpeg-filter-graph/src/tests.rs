@@ -1651,3 +1651,74 @@ fn scale_factory_parses_format_option() {
     assert!(factory.create_with_options(&[("format", "bogus")]).is_err());
     assert!(factory.create_with_options(&[("bogus", "1")]).is_err());
 }
+
+/// Odd-width 4:2:2 JPEG YUV resized to a smaller odd size and converted to
+/// packed RGBA (the JPEG -> WebP path: JPEG decodes to Yuvj422p, the graph
+/// resizes, and the WebP encoder takes RGBA).
+#[test]
+fn odd_width_yuvj422p_resizes_and_converts_to_rgba() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj422p])
+                    .with_geometry(FilterGeometry::new(5, 4)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Rgba])
+                    .with_geometry(FilterGeometry::new(3, 2)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let mut frame = Frame::new_video(5, 4, PixelFormat::Yuvj422p);
+    frame.pts = 7;
+    let w = 5usize;
+    let h = 4usize;
+    let cw = w.div_ceil(2);
+    let y: Vec<u8> = (0..w * h).map(|i| (80 + (i * 5) % 120) as u8).collect();
+    let u = vec![96u8; cw * h];
+    let v = vec![160u8; cw * h];
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: cw,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: cw,
+            },
+        ];
+    }
+
+    let out = g.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Rgba);
+    assert_eq!((video.width, video.height), (3, 2));
+    assert_eq!(out[0].pts, 7);
+    let data = video.planes[0].buffer.data();
+    assert!(data.len() >= 3 * 2 * 4);
+    for px in 0..(3 * 2) {
+        assert_eq!(data[px * 4 + 3], 255, "alpha pixel {px}");
+    }
+}

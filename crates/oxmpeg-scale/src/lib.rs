@@ -364,11 +364,14 @@ impl Converter {
     /// 4:4:4: luma is copied unchanged and each chroma sample is repeated
     /// twice on its row (nearest-neighbour site replication, matching
     /// libswscale's `sws_doChromaInputFilter` for chroma upsampling).
+    /// Odd-width 4:2:2 keeps the last chroma sample for the final unpaired
+    /// luma column instead of rejecting the frame.
     fn convert_i422_to_i444(&self, video: &VideoFrameData, src: &Frame) -> Result<Frame> {
-        if !self.width.is_multiple_of(2) || video.planes.len() < 3 {
+        if video.planes.len() < 3 {
             return Err(Error::InvalidData);
         }
-        let chroma_w = (self.width / 2) as usize;
+        let w = self.width as usize;
+        let chroma_w = w.div_ceil(2);
         let h = self.height as usize;
         let mut planes = Vec::with_capacity(3);
         for (idx, plane) in video.planes[..3].iter().enumerate() {
@@ -393,18 +396,22 @@ impl Converter {
                 if src_data.len() < needed {
                     return Err(Error::InvalidData);
                 }
-                let mut out = vec![0u8; self.width as usize * h];
+                let mut out = vec![0u8; w * h];
                 for row in 0..h {
                     let src_row = &src_data[row * linesize..row * linesize + chroma_w];
                     for (col, &sample) in src_row.iter().enumerate() {
-                        out[row * self.width as usize + col * 2] = sample;
-                        out[row * self.width as usize + col * 2 + 1] = sample;
+                        let x0 = col * 2;
+                        out[row * w + x0] = sample;
+                        let x1 = x0 + 1;
+                        if x1 < w {
+                            out[row * w + x1] = sample;
+                        }
                     }
                 }
                 planes.push(FramePlane {
                     buffer: Buffer::from_slice(&out),
                     offset: 0,
-                    linesize: self.width as usize,
+                    linesize: w,
                 });
             }
         }
@@ -788,6 +795,51 @@ mod tests {
         assert_eq!(dv.format, PixelFormat::Rgba);
         let data = dv.planes[0].buffer.data();
         assert!(data[0..3].iter().all(|&b| b >= 250), "white: {data:?}");
+    }
+
+    #[test]
+    fn odd_width_jpeg_422_converts_to_rgba() {
+        // Odd-width 4:2:2 comes from JPEGs with odd dimensions; the last
+        // chroma sample covers the unpaired luma column.
+        assert!(conversion_path(PixelFormat::Yuvj422p, PixelFormat::Rgba).is_some());
+        let w = 5u32;
+        let h = 2u32;
+        let chroma_w = w.div_ceil(2) as usize; // 3
+        let mut frame = make_i420_frame(6, h, 255, 128, 128);
+        let video = frame.video_mut().unwrap();
+        video.width = w;
+        video.format = PixelFormat::Yuvj422p;
+        video.color_range = ColorRange::Jpeg;
+        video.planes[0] = FramePlane {
+            buffer: Buffer::from_slice(&vec![255u8; w as usize * h as usize]),
+            offset: 0,
+            linesize: w as usize,
+        };
+        video.planes[1] = FramePlane {
+            buffer: Buffer::from_slice(&vec![128u8; chroma_w * h as usize]),
+            offset: 0,
+            linesize: chroma_w,
+        };
+        video.planes[2] = FramePlane {
+            buffer: Buffer::from_slice(&vec![128u8; chroma_w * h as usize]),
+            offset: 0,
+            linesize: chroma_w,
+        };
+        let dst = convert_frame(&frame, PixelFormat::Rgba).unwrap();
+        let dv = dst.video().unwrap();
+        assert_eq!(dv.format, PixelFormat::Rgba);
+        assert_eq!((dv.width, dv.height), (w, h));
+        let data = dv.planes[0].buffer.data();
+        // Full-range white stays white, including the last (odd) column.
+        for px in 0..(w as usize * h as usize) {
+            let off = px * 4;
+            assert!(
+                data[off..off + 3].iter().all(|&b| b >= 250),
+                "pixel {px}: {:?}",
+                &data[off..off + 4]
+            );
+            assert_eq!(data[off + 3], 255, "alpha pixel {px}");
+        }
     }
 
     #[test]
