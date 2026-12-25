@@ -190,6 +190,68 @@ fn option_parsing() {
 }
 
 #[test]
+fn rejects_invalid_framerate_inputs() {
+    let invalid = [
+        // Zero frame rate (num <= 0).
+        "0",
+        "+0",
+        "00",
+        "0/1",
+        "0/25",
+        "0.0",
+        "0.00",
+        // Zero denominator (den <= 0).
+        "1/0",
+        "25/0",
+        "30000/0",
+        "-1/0",
+        // Negative rates (num < 0 or den < 0).
+        "-1",
+        "-25",
+        "-30000/1001",
+        "-1/25",
+        "1/-25",
+        "-25/-1",
+        "-29.97",
+        // Malformed strings and overflowing values.
+        "",
+        "   ",
+        "banana",
+        "abc/def",
+        "1/2/3",
+        "25/",
+        "/25",
+        "25.",
+        ".5",
+        "1.2.3",
+        "25fps",
+        "1e5",
+        "25,5",
+        "++25",
+        "99999999999999999999",
+        "9999999999/1",
+        "1.99999999999999999",
+    ];
+
+    let mut demuxer = raw_demuxer(&yuv420p_options());
+    for input in invalid {
+        assert_eq!(parse_framerate(input), None, "input: {input:?}");
+        for key in ["framerate", "r"] {
+            assert_eq!(
+                demuxer.set_option(key, input).err(),
+                Some(Error::InvalidArgument),
+                "option {key} with input {input:?}"
+            );
+        }
+    }
+
+    // Rejected options must leave the previously configured framerate intact.
+    let (mut io, _) = buffered(vec![0u8; 384]);
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams[0].time_base, Rational::new(1, 25));
+}
+
+#[test]
 fn header_uses_configured_parameters() {
     let (mut io, _) = buffered(vec![0u8; 768]);
     let mut demuxer = raw_demuxer(&yuv420p_options());
