@@ -551,6 +551,16 @@ streams; `compute_pkt_fields()` in avformat fills in `pts = dts` afterwards.
 a missing pts from the dts before returning the packet. The packets a
 caller sees are the same.
 
+### Year metadata
+
+**FFmpeg**: `ff_asf_metadata_conv` in `libavformat/asf.c` keeps the native
+`Year` content-description key and does not map it to the generic `date`
+key (the `{ "Year", "date" }` mapping is a commented-out TODO).
+
+**Oxmpeg**: Copies `Year` verbatim to `date` in addition to keeping `Year`
+(`formats/oxmpeg-format-asf-demux/src/tags.rs`), so callers can read the
+year through the generic key. `WM/Year` is not mapped.
+
 ## ASF (WMV/WMA) muxer
 
 ### Language list and extended stream properties
