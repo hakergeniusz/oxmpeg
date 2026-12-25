@@ -590,7 +590,9 @@ pipe the placeholder sizes stay and the broadcast flag is set. The
 
 **FFmpeg**: Uses the `creation_time` metadata tag when present.
 
-**Oxmpeg**: Always writes the Unix epoch as the creation time.
+**Oxmpeg**: Matches FFmpeg for the common cases: ISO-8601 and Unix timestamp
+`creation_time` metadata are converted to Windows FILETIME; absent or
+unparseable values fall back to the Unix epoch.
 
 ## Theora decoder (keyframe milestone)
 
