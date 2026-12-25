@@ -4,10 +4,11 @@
 #   curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
 #
 # Environment variables:
-#   OXMPEG_VERSION      Pin a release tag (default: latest)
-#   OXMPEG_INSTALL_DIR  Install directory (default: $HOME/.local/bin)
-#   OXMPEG_ASSET        Override the asset filename (for testing)
-#   OXMPEG_DRY_RUN      Set to 1 to print the plan without downloading
+#   OXMPEG_VERSION            Pin a release tag (default: latest)
+#   OXMPEG_INSTALL_DIR        Install directory (default: $HOME/.local/bin)
+#   OXMPEG_ASSET              Override the asset filename (for testing)
+#   OXMPEG_DRY_RUN            Set to 1 to print the plan without downloading
+#   OXMPEG_ALLOW_NO_CHECKSUM  Set to 1 to install when no .sha256 is published
 
 set -eu
 # pipefail is not POSIX; enable it when the running shell supports it.
@@ -36,10 +37,11 @@ Options:
       --dry-run  Print the detected platform, asset and install plan
 
 Environment variables:
-  OXMPEG_VERSION      Pin a release tag, e.g. v0.5.0
-  OXMPEG_INSTALL_DIR  Install directory (default: $HOME/.local/bin)
-  OXMPEG_ASSET        Override the asset filename (for testing)
-  OXMPEG_DRY_RUN      Set to 1 for a dry run
+  OXMPEG_VERSION            Pin a release tag, e.g. v0.5.0
+  OXMPEG_INSTALL_DIR        Install directory (default: $HOME/.local/bin)
+  OXMPEG_ASSET              Override the asset filename (for testing)
+  OXMPEG_DRY_RUN            Set to 1 for a dry run
+  OXMPEG_ALLOW_NO_CHECKSUM  Set to 1 to install when no .sha256 is published
 
 One-liner:
   curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
@@ -63,7 +65,7 @@ case "$(uname -s)" in
     Linux)  os_tag=linux ;;
     Darwin) os_tag=macos ;;
     MINGW*|MSYS*|CYGWIN*)
-        die "Windows is not supported by this shell installer; get the .zip or -setup.exe from ${RELEASE_BASE}/latest"
+        die "Windows is not supported by this shell installer; get the .zip from ${RELEASE_BASE}/latest"
         ;;
     *) die "unsupported OS: $(uname -s) (supported: Linux, Darwin)" ;;
 esac
@@ -122,47 +124,77 @@ asset_url="${RELEASE_BASE}/download/${tag}/${asset}"
 checksum_url="${asset_url}.sha256"
 info "asset: ${asset}"
 
+resolve_install_dir() {
+    if [ -n "${OXMPEG_INSTALL_DIR:-}" ]; then
+        install_dir=$OXMPEG_INSTALL_DIR
+        return 0
+    fi
+    [ -n "${HOME:-}" ] || die "HOME is unset; set OXMPEG_INSTALL_DIR"
+    install_dir=
+    for candidate in "${HOME}/.local/bin" "${HOME}/bin" "/usr/local/bin"; do
+        if [ -d "$candidate" ]; then
+            if [ -w "$candidate" ]; then
+                install_dir=$candidate
+                return 0
+            fi
+            continue
+        fi
+        parent=$candidate
+        while [ ! -d "$parent" ]; do
+            parent=${parent%/*}
+            [ -n "$parent" ] || parent=/
+        done
+        if [ -w "$parent" ]; then
+            install_dir=$candidate
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+    resolve_install_dir \
+        || die "no writable install directory found; set OXMPEG_INSTALL_DIR"
+    if [ -n "${OXMPEG_INSTALL_DIR:-}" ]; then
+        if [ -d "$install_dir" ]; then
+            [ -w "$install_dir" ] || die "install directory is not writable: ${install_dir}"
+        else
+            parent=$install_dir
+            while [ ! -d "$parent" ]; do
+                parent=${parent%/*}
+                [ -n "$parent" ] || parent=/
+            done
+            [ -w "$parent" ] || die "cannot create install directory: ${install_dir}"
+        fi
+    fi
+    if [ -n "${OXMPEG_ASSET:-}" ]; then
+        info "dry run: would check asset exists: ${asset_url}"
+    fi
+    info "dry run: would download ${asset_url}"
+    if [ "${OXMPEG_ALLOW_NO_CHECKSUM:-0}" = 1 ]; then
+        info "dry run: would verify ${checksum_url} (or skip if missing because OXMPEG_ALLOW_NO_CHECKSUM=1)"
+    else
+        info "dry run: would require and verify ${checksum_url}"
+    fi
+    if [ -d "$install_dir" ]; then
+        info "dry run: would install binaries into ${install_dir}"
+    else
+        info "dry run: would install binaries into ${install_dir} (would be created)"
+    fi
+    exit 0
+fi
+
 # Confirm an explicitly overridden asset exists before downloading it.
 if [ -n "${OXMPEG_ASSET:-}" ]; then
     curl -fsSI --retry 2 "$asset_url" >/dev/null \
         || die "asset not found: ${asset_url}"
 fi
 
-if [ "$DRY_RUN" = 1 ]; then
-    if [ -n "${OXMPEG_INSTALL_DIR:-}" ]; then
-        install_dir=$OXMPEG_INSTALL_DIR
-    else
-        [ -n "${HOME:-}" ] || die "HOME is unset; set OXMPEG_INSTALL_DIR"
-        install_dir="${HOME}/.local/bin"
-        for candidate in "${HOME}/.local/bin" "${HOME}/bin" "/usr/local/bin"; do
-            if [ -d "$candidate" ] && [ -w "$candidate" ]; then
-                install_dir=$candidate
-                break
-            fi
-        done
-    fi
-    info "dry run: would download ${asset_url}"
-    info "dry run: would verify ${checksum_url} (if published)"
-    info "dry run: would install binaries into ${install_dir}"
-    exit 0
-fi
-
 # Choose a writable install directory without sudo.
-if [ -n "${OXMPEG_INSTALL_DIR:-}" ]; then
-    install_dir=$OXMPEG_INSTALL_DIR
-    mkdir -p "$install_dir" || die "cannot create install directory: ${install_dir}"
-else
-    [ -n "${HOME:-}" ] || die "HOME is unset; set OXMPEG_INSTALL_DIR"
-    install_dir=
-    for candidate in "${HOME}/.local/bin" "${HOME}/bin" "/usr/local/bin"; do
-        if mkdir -p "$candidate" 2>/dev/null && [ -w "$candidate" ]; then
-            install_dir=$candidate
-            break
-        fi
-    done
-    [ -n "$install_dir" ] \
-        || die "no writable install directory found; set OXMPEG_INSTALL_DIR"
-fi
+resolve_install_dir \
+    || die "no writable install directory found; set OXMPEG_INSTALL_DIR"
+mkdir -p "$install_dir" || die "cannot create install directory: ${install_dir}"
+[ -w "$install_dir" ] || die "install directory is not writable: ${install_dir}"
 
 tmp=$(mktemp -d) || die "mktemp -d failed"
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -190,7 +222,11 @@ if curl -fsSL --retry 2 -o "${tmp}/${asset}.sha256" "$checksum_url" 2>/dev/null;
     fi
     info "checksum verified"
 else
-    warn "no checksum published at ${checksum_url}; skipping verification"
+    if [ "${OXMPEG_ALLOW_NO_CHECKSUM:-0}" = 1 ]; then
+        warn "no checksum published at ${checksum_url}; skipping verification (OXMPEG_ALLOW_NO_CHECKSUM=1)"
+    else
+        die "no checksum published at ${checksum_url}; refusing to install unverified binary (set OXMPEG_ALLOW_NO_CHECKSUM=1 to override)"
+    fi
 fi
 
 mkdir -p "${tmp}/extract" || die "could not create extraction directory"
