@@ -1,14 +1,3 @@
-Oxmpeg is a Rust rewrite of FFmpeg and is derived from FFmpeg source code.
-Licensed under the GNU Lesser General Public License version 2.1 or later
-(LGPL-2.1-or-later).
-
-FFmpeg copyright holders are listed in the FFmpeg source tree. Oxmpeg's Rust
-translation does not claim independent copyright over the algorithms, logic,
-and structure derived from FFmpeg.
-
-The full license text follows below and is also available in COPYING.LGPLv2.1.
-
--------------------------------------------------------------------------------
                   GNU LESSER GENERAL PUBLIC LICENSE
                        Version 2.1, February 1999
 
