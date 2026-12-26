@@ -48,8 +48,12 @@ On an Ubuntu 24.04 host with all build dependencies installed,
 `snapcraft --destructive-mode` works without LXD. For ARM64, build natively on
 an arm64 host or use `snapcraft remote-build`. Until the parallel
 `bins/oxmpeg-gui` crate lands, `bin/oxmpeg-gui` is installed as a small launcher
-that execs `oxmpeg-play`; once `target/release/oxmpeg-gui` exists, the real GUI
-binary is packaged automatically.
+that execs `oxmpeg-play`. Once `bins/oxmpeg-gui/Cargo.toml` exists in the
+workspace, the manifests build and package the real GUI with
+`cargo build --release --locked -p oxmpeg-gui --bin oxmpeg-gui` (plus `--offline`
+for Flatpak). Explicit `-p`/`--bin` flags are used for all three binaries so
+workspace `default-members` settings never silently skip `oxmpeg-gui` or change
+which binary is packaged.
 
 ## Flatpak
 

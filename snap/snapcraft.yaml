@@ -98,11 +98,15 @@ parts:
       fi
       rustc --version
       cargo --version
-      RUSTUP_TOOLCHAIN=1.95.0 cargo build --release --locked --bins
+      RUSTUP_TOOLCHAIN=1.95.0 cargo build --release --locked \
+        -p oxmpeg-cli --bin oxmpeg-cli \
+        -p oxmpeg-play --bin oxmpeg-play
 
       install -Dm755 target/release/oxmpeg-cli "$CRAFT_PART_INSTALL/bin/oxmpeg-cli"
       install -Dm755 target/release/oxmpeg-play "$CRAFT_PART_INSTALL/bin/oxmpeg-play"
-      if [ -f target/release/oxmpeg-gui ]; then
+      if [ -f bins/oxmpeg-gui/Cargo.toml ]; then
+        RUSTUP_TOOLCHAIN=1.95.0 cargo build --release --locked \
+          -p oxmpeg-gui --bin oxmpeg-gui
         install -Dm755 target/release/oxmpeg-gui "$CRAFT_PART_INSTALL/bin/oxmpeg-gui"
       else
         # bins/oxmpeg-gui is being added in parallel; keep the snap valid

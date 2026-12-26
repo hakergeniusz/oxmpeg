@@ -48,11 +48,12 @@ modules:
         CARGO_HOME: /run/build/oxmpeg/cargo
     build-commands:
       - cargo --version
-      - cargo --offline build --release --locked --bins
+      - cargo --offline build --release --locked -p oxmpeg-cli --bin oxmpeg-cli -p oxmpeg-play --bin oxmpeg-play
       - install -Dm755 target/release/oxmpeg-cli /app/bin/oxmpeg-cli
       - install -Dm755 target/release/oxmpeg-play /app/bin/oxmpeg-play
       - |
-        if [ -x target/release/oxmpeg-gui ]; then
+        if [ -f bins/oxmpeg-gui/Cargo.toml ]; then
+          cargo --offline build --release --locked -p oxmpeg-gui --bin oxmpeg-gui
           install -Dm755 target/release/oxmpeg-gui /app/bin/oxmpeg-gui
         else
           install -d /app/bin
