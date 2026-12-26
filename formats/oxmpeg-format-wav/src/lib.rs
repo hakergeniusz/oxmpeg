@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -12,6 +13,16 @@ mod w64;
 
 #[cfg(test)]
 mod mux_tests;
+#[cfg(test)]
+mod test_util;
+
+/// Metadata key holding the raw `bext` chunk (hex encoded, including the
+/// chunk id, the little-endian size field, the payload and any pad byte).
+///
+/// The demuxer sets it and the muxer re-emits it verbatim, so a Broadcast
+/// Wave file survives a demux/mux cycle without losing fields the parser
+/// does not model (loudness, reserved bytes, non-UTF-8 text).
+pub const BEXT_RAW_KEY: &str = "bext_raw";
 
 /// WAVE format codes
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -179,6 +190,8 @@ struct WavMuxer {
     /// Raw payload of a `DISP` chunk (displayable text/artwork), re-emitted
     /// verbatim before the data chunk when set.
     disp: Option<Vec<u8>>,
+    /// Container metadata collected through `set_metadata`.
+    metadata: Metadata,
     /// RF64 auto-mode promotion limit. Production uses the 32-bit size limit
     /// of the RIFF fields; unit tests lower it to exercise the rewrite path
     /// with real data instead of faking `data_size`.
@@ -204,6 +217,7 @@ impl WavMuxer {
             big_endian: false,
             fmt: None,
             disp: None,
+            metadata: Metadata::new(),
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
@@ -319,6 +333,26 @@ impl Muxer for WavMuxer {
         // header chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(inst) = &self.inst {
             write_chunk(io, b"inst", inst)?;
+        }
+
+        // Broadcast Wave Extension: re-emit the chunk captured by the
+        // demuxer verbatim (wavenc.c writes it after fmt/fact, before data).
+        if let Some(raw) = self.metadata.get(BEXT_RAW_KEY) {
+            let chunk = decode_hex(raw).ok_or(Error::InvalidData)?;
+            let size = chunk
+                .get(4..8)
+                .map(|b| {
+                    if self.big_endian {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    } else {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    }
+                })
+                .ok_or(Error::InvalidData)?;
+            if chunk.len() < 8 || &chunk[..4] != b"bext" || chunk.len() != 8 + size + (size & 1) {
+                return Err(Error::InvalidData);
+            }
+            io.write_bytes(&chunk)?;
         }
 
         // data chunk header
@@ -455,6 +489,7 @@ impl Muxer for WavMuxer {
             // is rejected rather than silently muxing garbage.
             self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
+        self.metadata.set(key, value);
         Ok(())
     }
 
