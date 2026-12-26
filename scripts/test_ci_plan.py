@@ -91,21 +91,21 @@ class CiPlanCases(unittest.TestCase):
     def test_config_nextest_toml(self):
         code, suites, count, matrix = run_ci_plan([".config/nextest.toml"])
         self.assertTrue(code)
-        # NOTE: ci_plan.py only matches the root nextest.toml (SUITE_FILES)
-        # and has no ".config/" prefix in SUITE_PREFIXES, so a change to
-        # .config/nextest.toml does not wake the H.264 suites here. Actual
-        # behavior: suites=false, shard_count=0. The planned case expected
-        # suites=true; reported as a gap and asserted as-is rather than
-        # weakened to match the plan.
-        self.assertFalse(suites)
+        # fix/ci-plan-paths moved "nextest.toml" to ".config/nextest.toml" in
+        # SUITE_FILES, so a change to .config/nextest.toml now wakes the H.264
+        # suites. It matches no crate member, so no crate shards wake.
+        self.assertTrue(suites)
         self.assertEqual(count, 0)
         self.assertEqual(matrix, {"include": []})
 
     def test_github_workflow_ci_yml(self):
         code, suites, count, matrix = run_ci_plan([".github/workflows/ci.yml"])
-        self.assertTrue(code)
+        # fix/ci-plan-paths added ".github/" to DOC_PREFIXES, so a workflow
+        # edit no longer counts as code. suites_relevant() is independent of
+        # is_documentation(), and .github/workflows/ is in SUITE_PREFIXES,
+        # so the suites still wake; no crate member matches, so no shards.
+        self.assertFalse(code)
         self.assertTrue(suites)
-        # a workflow edit matches no crate member, so no crate shards wake
         self.assertEqual(count, 0)
         self.assertEqual(matrix, {"include": []})
 
