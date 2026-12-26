@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Regenerate the README support matrix from the oxmpeg registry.
+"""Regenerate the support matrix page from the oxmpeg registry.
 
 The registry is authoritative: this script runs the ``oxmpeg-cli`` listing
 commands (``-formats``, ``-decoders`` and ``-encoders``) and rewrites the block
-between the ``BEGIN/END GENERATED: support-matrix`` markers in README.md.
-Nothing is inferred from the documentation, so the tables cannot claim a
-capability the registry does not have. The CLI is the shipped product, so its
-linked registry is the one the README documents.
+between the ``BEGIN/END GENERATED: support-matrix`` markers in
+SUPPORT_MATRIX.md. Nothing is inferred from the documentation, so the
+tables cannot claim a capability the registry does not have. The CLI is the
+shipped product, so its linked registry is the one the docs describe.
 
 Usage:
-    python3 scripts/gen_support_matrix.py            # rewrite README.md
-    python3 scripts/gen_support_matrix.py --check    # fail if README is stale
+    python3 scripts/gen_support_matrix.py            # rewrite SUPPORT_MATRIX.md
+    python3 scripts/gen_support_matrix.py --check    # fail if the page is stale
     python3 scripts/gen_support_matrix.py --cli path/to/oxmpeg-cli
 
 The CLI is resolved from ``--cli``, ``$OXMPEG_CLI``,
@@ -32,7 +32,7 @@ from pathlib import Path
 BEGIN_MARKER = "<!-- BEGIN GENERATED: support-matrix -->"
 END_MARKER = "<!-- END GENERATED: support-matrix -->"
 
-README = Path(__file__).resolve().parent.parent / "README.md"
+MATRIX = Path(__file__).resolve().parent.parent / "SUPPORT_MATRIX.md"
 
 # Implementations whose own crate docs describe a milestone/subset scope
 # rather than full codec support (the "M1" PRs). Keyed by (codec, direction).
@@ -179,12 +179,12 @@ def render(formats, codecs) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
-def replace_block(readme: str, block: str) -> str:
-    begin = readme.find(BEGIN_MARKER)
-    end = readme.find(END_MARKER)
+def replace_block(page: str, block: str) -> str:
+    begin = page.find(BEGIN_MARKER)
+    end = page.find(END_MARKER)
     if begin == -1 or end == -1 or end < begin:
-        sys.exit(f"README.md is missing the {BEGIN_MARKER} / {END_MARKER} markers")
-    return readme[: begin + len(BEGIN_MARKER)] + "\n" + block + readme[end:]
+        sys.exit(f"{MATRIX} is missing the {BEGIN_MARKER} / {END_MARKER} markers")
+    return page[: begin + len(BEGIN_MARKER)] + "\n" + block + page[end:]
 
 
 def main() -> int:
@@ -200,17 +200,17 @@ def main() -> int:
     codecs = parse_codecs(run_listing(cli, "-decoders"), run_listing(cli, "-encoders"))
     block = render(formats, codecs)
 
-    old = README.read_text(encoding="utf-8")
+    old = MATRIX.read_text(encoding="utf-8")
     new = replace_block(old, block)
     if new == old:
-        print("README support matrix is up to date")
+        print("support matrix is up to date")
         return 0
     if args.check:
-        print("README support matrix is stale; run scripts/gen_support_matrix.py")
+        print("support matrix is stale; run scripts/gen_support_matrix.py")
         return 1
-    README.write_text(new, encoding="utf-8")
+    MATRIX.write_text(new, encoding="utf-8")
     print(
-        f"updated {README}: {len(formats)} containers, "
+        f"updated {MATRIX}: {len(formats)} containers, "
         f"{len(codecs)} codecs ({sum(1 for c in codecs.values() if c['decode'])} decode, "
         f"{sum(1 for c in codecs.values() if c['encode'])} encode)"
     )
