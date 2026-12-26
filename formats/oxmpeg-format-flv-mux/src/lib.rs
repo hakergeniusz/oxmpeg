@@ -309,10 +309,10 @@ fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
     }
     let mut units = Vec::new();
     for (n, &begin) in starts.iter().enumerate() {
-        // A 4-byte start code (00 00 00 01) leaves one trailing zero in the
-        // preceding unit; trim it, as ff_nal_parse_units_buf() does.
-        let mut end = starts.get(n + 1).copied().unwrap_or(data.len());
-        if end > begin && data[end - 1] == 0 {
+        // End at the next start-code prefix (00 00 01), then drop trailing
+        // zeros, as nal_parse_units() in libavformat/nal.c does.
+        let mut end = starts.get(n + 1).map_or(data.len(), |next| next - 3);
+        while end > begin && data[end - 1] == 0 {
             end -= 1;
         }
         if end > begin {
@@ -1234,6 +1234,53 @@ mod tests {
         assert_eq!(out[1], 0x42); // profile from SPS
         assert_eq!(out[4], 0xff);
         assert_eq!(out[5], 0xe1); // one SPS
+        assert_eq!(
+            out[6..],
+            [
+                0x00, 0x04, 0x67, 0x42, 0xc0, 0x0a, // SPS size + payload
+                0x01, 0x00, 0x02, 0x68, 0xce, // PPS count + size + payload
+            ]
+        );
+    }
+
+    #[test]
+    fn annexb_units_stop_at_next_start_code() {
+        // Two NAL units separated by a 3-byte start code.
+        let two_nal = [0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x68, 0xce];
+        let units = annexb_units(&two_nal);
+        let payloads: Vec<&[u8]> = units.iter().map(|&(b, e)| &two_nal[b..e]).collect();
+        assert_eq!(payloads, vec![&[0x67, 0x42][..], &[0x68, 0xce][..]]);
+
+        // Four NAL units mixing 3- and 4-byte start codes and trailing zeros.
+        let four_nal = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, // 4-byte SC, trailing zeros
+            0x00, 0x01, 0x68, 0xce, 0x00, 0x00, 0x00, 0x01, // 4-byte SC prefix zeros
+            0x65, 0x88, 0x00, 0x00, 0x01, 0x09, 0x10, // 3-byte SC
+        ];
+        let units = annexb_units(&four_nal);
+        let payloads: Vec<&[u8]> = units.iter().map(|&(b, e)| &four_nal[b..e]).collect();
+        assert_eq!(
+            payloads,
+            vec![
+                &[0x67, 0x42][..],
+                &[0x68, 0xce][..],
+                &[0x65, 0x88][..],
+                &[0x09, 0x10][..],
+            ]
+        );
+
+        // build_avcc() must emit exact SPS/PPS lengths without start codes.
+        let sps_pps = [
+            0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0x00, 0x00, 0x01, 0x68, 0xce,
+        ];
+        assert_eq!(
+            build_avcc(&sps_pps).unwrap(),
+            [
+                0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, // avcC header, 1 SPS
+                0x00, 0x04, 0x67, 0x42, 0xc0, 0x0a, // SPS size + payload
+                0x01, 0x00, 0x02, 0x68, 0xce, // PPS count + size + payload
+            ]
+        );
     }
 
     #[test]
