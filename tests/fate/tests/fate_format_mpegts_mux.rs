@@ -14,9 +14,13 @@ use std::process::Command;
 
 use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_codec::encoder::EncoderBuilder;
+use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::context::{InputContext, OutputContext};
@@ -860,6 +864,194 @@ fn context_metadata_names_the_default_service() {
                 ("service_name".into(), "Metadata TV".into()),
                 ("service_provider".into(), "Provider Y".into()),
             ]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AV1 signalling
+// ---------------------------------------------------------------------------
+
+/// Drain every packet the encoder has ready into `packets`.
+fn drain_encoder(
+    encoder: &mut dyn oxmpeg_codec::encoder::Encoder,
+    packets: &mut Vec<oxmpeg_core::packet::Packet>,
+) {
+    loop {
+        match encoder.receive_packet() {
+            Ok(packet) => packets.push(packet),
+            Err(oxmpeg_core::error::Error::Again) => break,
+            Err(err) => panic!("receive_packet failed: {err:?}"),
+        }
+    }
+}
+
+/// Encode four synthetic YUV420p frames to AV1 OBUs with rav1e, so the TS
+/// carries a real AV1 elementary stream that ffprobe can identify.
+fn av1_packets() -> Vec<oxmpeg_core::packet::Packet> {
+    let width = 320u32;
+    let height = 240u32;
+    let w = width as usize;
+    let h = height as usize;
+    let frames: Vec<Frame> = (0..4u32)
+        .map(|idx| {
+            let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+            frame.pts = i64::from(idx);
+            frame.duration = 1;
+            if let FrameData::Video(video) = &mut frame.data {
+                let y: Vec<u8> = (0..w * h)
+                    .map(|i| ((i % w + i / w + idx as usize * 17) % 200 + 16) as u8)
+                    .collect();
+                let u = vec![128u8; w / 2 * h / 2];
+                let v = vec![128u8; w / 2 * h / 2];
+                video.planes = vec![
+                    FramePlane {
+                        buffer: Buffer::from_slice(&y),
+                        offset: 0,
+                        linesize: w,
+                    },
+                    FramePlane {
+                        buffer: Buffer::from_slice(&u),
+                        offset: 0,
+                        linesize: w / 2,
+                    },
+                    FramePlane {
+                        buffer: Buffer::from_slice(&v),
+                        offset: 0,
+                        linesize: w / 2,
+                    },
+                ];
+            }
+            frame
+        })
+        .collect();
+
+    let mut builder = EncoderBuilder::new(CodecId::Av1, MediaType::Video);
+    builder.width = width;
+    builder.height = height;
+    builder.pixel_format = PixelFormat::Yuv420p;
+    builder.time_base = Rational::new(1, 30);
+    builder = builder.option("speed", "10");
+    builder = builder.option("quantizer", "100");
+
+    let (mut encoder, _extradata) = oxmpeg_rav1e::create_av1_encoder(builder).expect("AV1 encoder");
+    let mut packets = Vec::new();
+    for frame in &frames {
+        encoder.send_frame(Some(frame)).expect("send_frame failed");
+        drain_encoder(encoder.as_mut(), &mut packets);
+    }
+    encoder.send_frame(None).expect("flush failed");
+    loop {
+        match encoder.receive_packet() {
+            Ok(packet) => packets.push(packet),
+            Err(oxmpeg_core::error::Error::Eof | oxmpeg_core::error::Error::Again) => break,
+            Err(err) => panic!("flush failed: {err:?}"),
+        }
+    }
+    assert!(!packets.is_empty(), "rav1e produced no AV1 packets");
+    packets
+}
+
+/// AV1 has no dedicated MPEG-TS stream type: the muxer writes it as private
+/// data (0x06) with an "AV01" registration descriptor, and the demuxer must
+/// recover `CodecId::Av1` and the exact payloads from that.
+#[test]
+fn av1_private_data_stream_roundtrips_with_registration_descriptor() {
+    let tmp = TempDir::new("mpegts_av1_roundtrip");
+    let path = tmp.path("av1.ts");
+
+    let packets = av1_packets();
+    let stream = video_stream(CodecId::Av1, Rational::new(1, 30));
+    let mut out = OutputContext::create(&path, "mpegts", &[stream]).unwrap();
+    for (i, packet) in packets.iter().enumerate() {
+        let mut pkt = oxmpeg_core::packet::Packet::from_slice(packet.data.data());
+        pkt.pts = i as i64;
+        pkt.dts = i as i64;
+        pkt.duration = 1;
+        pkt.flags = PacketFlags::KEY;
+        out.write_packet(&pkt).unwrap();
+    }
+    out.finish().unwrap();
+
+    let raw = std::fs::read(&path).unwrap();
+    let pmt = raw
+        .chunks(188)
+        .find(|p| pid(p) == 0x1000)
+        .expect("PMT packet");
+    // PMT stream entry: private data, PID 0x100, ES info length 6, then the
+    // registration descriptor (tag 0x05, length 4) for "AV01".
+    let entry = [
+        0x06, 0xe1, 0x00, 0xf0, 0x06, 0x05, 0x04, b'A', b'V', b'0', b'1',
+    ];
+    assert!(
+        pmt.windows(entry.len()).any(|w| w == entry),
+        "PMT lacks the AV1 registration descriptor"
+    );
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.streams.len(), 1);
+    assert_eq!(input.streams[0].codec_params.codec_id, CodecId::Av1);
+    assert_eq!(input.streams[0].codec_params.media_type, MediaType::Video);
+
+    let mut demuxed = Vec::new();
+    while let Ok(packet) = input.read_packet() {
+        assert_eq!(packet.stream_index, 0);
+        demuxed.push(packet.data.data().to_vec());
+    }
+    let expected: Vec<Vec<u8>> = packets.iter().map(|p| p.data.data().to_vec()).collect();
+    assert_eq!(
+        demuxed, expected,
+        "demuxed AV1 payloads differ from the muxed packets"
+    );
+
+    if common::require_interop_ffmpeg("ffprobe") {
+        // FFmpeg parses our registration descriptor into codec_tag, but its
+        // mpegts demuxer has no AV1 entry in REGD_types[] and its probe codec
+        // table does not know the "obu" demuxer, so current FFmpeg cannot
+        // identify av1 from a DVB AV1 TS. Assert what it does report, and
+        // accept a future FFmpeg that learns to identify it.
+        let output = Command::new("ffprobe")
+            .args(["-v", "quiet", "-show_streams", "-of", "compact"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "ffprobe failed on {path}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("codec_tag_string=AV01"),
+            "ffprobe did not see the AV01 registration descriptor: {text}"
+        );
+        assert!(
+            text.contains("codec_name=av1") || text.contains("codec_name=bin_data"),
+            "unexpected ffprobe codec for the AV1 TS: {text}"
+        );
+
+        // The payload itself is real AV1: ffprobe identifies it when read as a
+        // low-overhead OBU elementary stream.
+        let obu_path = tmp.path("av1.obu");
+        let mut obu = Vec::new();
+        for payload in &demuxed {
+            obu.extend_from_slice(payload);
+        }
+        std::fs::write(&obu_path, &obu).unwrap();
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "quiet",
+                "-f",
+                "obu",
+                "-show_streams",
+                "-of",
+                "compact",
+            ])
+            .arg(&obu_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "ffprobe failed on {obu_path}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("codec_name=av1"),
+            "ffprobe did not report av1 for the demuxed OBUs: {text}"
         );
     }
 }

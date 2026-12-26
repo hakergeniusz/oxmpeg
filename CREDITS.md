@@ -89,13 +89,13 @@ is not resolved in `Cargo.lock` and is not compiled by any current target.
 `Cargo.lock` has no license field; the licenses above come from each crate's
 published manifest.
 
-## Upstream Oxmpeg project
+## Upstream project
 
-The repository was forked from [sharifhsn/wedeo](https://github.com/sharifhsn/wedeo),
-which was originally dual-licensed `MIT OR Apache-2.0`. Core traits, the
-workspace layout and the verification harness inherit from that project. The
-fork was later relicensed to `LGPL-2.1-or-later` to match the FFmpeg-derived
-majority of the code (`LICENSE`); `README.md` also credits the upstream authors.
+The repository was forked from [sharifhsn/wedeo](https://github.com/sharifhsn/wedeo)
+(originally published as "Wedeo", now developed as Oxmpeg). Core traits, the
+workspace layout and the verification harness inherit from that project. This
+fork is licensed `LGPL-2.1-or-later` to match the FFmpeg-derived majority of the
+code (`LICENSE`); `README.md` also credits the upstream authors.
 
 ## License compatibility note
 

@@ -13,6 +13,7 @@
 //!   Tracks             (one TrackEntry per stream)
 //!   Tags               (per-track DURATION simple tag, seekable output only)
 //!   Cluster            (Timecode + SimpleBlock elements)
+//!   Attachments        (one AttachedFile per attachment stream)
 //!   Cues               (keyframe index, seekable output only)
 //! ```
 //!
@@ -199,6 +200,8 @@ fn webvtt_block_payload(packet: &Packet) -> Vec<u8> {
 /// Per-track state, mirroring FFmpeg's `mkv_track`.
 #[derive(Debug, Clone)]
 struct Track {
+    /// Index of the source stream in the muxer's stream list.
+    stream_index: usize,
     number: u64,
     uid: u64,
     codec_id_string: &'static str,
@@ -219,7 +222,13 @@ struct Track {
 }
 
 impl Track {
-    fn from_stream(index: usize, stream: &Stream, mode: Mode) -> Result<Self> {
+    fn from_stream(
+        stream_index: usize,
+        number: u64,
+        uid: u64,
+        stream: &Stream,
+        mode: Mode,
+    ) -> Result<Self> {
         let par = &stream.codec_params;
         let codec_id_string = codec_id_string(par.codec_id, mode).ok_or(Error::InvalidArgument)?;
         match par.media_type {
@@ -237,10 +246,9 @@ impl Track {
             })
             .unwrap_or(0);
         Ok(Self {
-            number: (index + 1) as u64,
-            // Bitexact FFmpeg uses the track index + 1 as UID; keep output
-            // deterministic by following the same convention.
-            uid: (index + 1) as u64,
+            stream_index,
+            number,
+            uid,
             codec_id_string,
             media_type: par.media_type,
             time_base: stream.time_base,
@@ -258,11 +266,82 @@ impl Track {
     }
 }
 
+/// Mime type reported in FileMimeType, mirroring FFmpeg's `get_mimetype()`:
+/// the stream's `mimetype` metadata tag wins, then the codec's canonical
+/// mime type.
+fn attachment_mimetype(stream: &Stream) -> Option<String> {
+    if let Some(mimetype) = stream.metadata.get("mimetype") {
+        return Some(mimetype.to_string());
+    }
+    let mimetype = match stream.codec_params.codec_id {
+        CodecId::Mjpeg => "image/jpeg",
+        CodecId::Png => "image/png",
+        CodecId::Gif => "image/gif",
+        CodecId::SubText => "text/plain",
+        _ => return None,
+    };
+    Some(mimetype.to_string())
+}
+
+/// One `AttachedFile`, mirroring the per-stream state `mkv_write_attachments()`
+/// reads from an FFmpeg attachment stream.
+#[derive(Debug, Clone)]
+struct Attachment {
+    /// Index of the source stream in the muxer's stream list.
+    stream_index: usize,
+    /// FileUID, shared with the track UID namespace (one UID per stream).
+    uid: u64,
+    filename: String,
+    mimetype: String,
+    /// FileDescription, from the stream's `title` metadata tag.
+    description: Option<String>,
+    /// FileData collected from the stream's packets, concatenated in order.
+    packet_data: Vec<u8>,
+    /// Whether any packet arrived; a zero-length packet still counts.
+    has_packets: bool,
+    /// CodecPrivate bytes, written when the stream carries no packets (the
+    /// FFmpeg attachment representation keeps the file in extradata).
+    extradata: Vec<u8>,
+}
+
+impl Attachment {
+    fn from_stream(stream_index: usize, uid: u64, stream: &Stream) -> Result<Self> {
+        // FFmpeg: "Attachment stream %d has no filename tag." -> EINVAL.
+        let filename = stream
+            .metadata
+            .get("filename")
+            .ok_or(Error::InvalidArgument)?
+            .to_string();
+        // FFmpeg: an attachment with no mimetype tag that cannot be deduced
+        // from the codec id is EINVAL.
+        let mimetype = attachment_mimetype(stream).ok_or(Error::InvalidArgument)?;
+        Ok(Self {
+            stream_index,
+            uid,
+            filename,
+            mimetype,
+            description: stream.metadata.get("title").map(str::to_string),
+            packet_data: Vec::new(),
+            has_packets: false,
+            extradata: stream.codec_params.extradata.clone(),
+        })
+    }
+
+    fn data(&self) -> &[u8] {
+        if self.has_packets {
+            &self.packet_data
+        } else {
+            &self.extradata
+        }
+    }
+}
+
 /// A cue point, mirroring FFmpeg's `mkv_cuepoint`.
 #[derive(Debug, Clone)]
 struct CuePoint {
     pts: i64,
-    stream_index: usize,
+    /// Index into `MatroskaMuxer::tracks` (not the stream index).
+    track_index: usize,
     cluster_pos: u64,
     relative_pos: u64,
     /// CueDuration in file-clock units (subtitles only, 0 when absent).
@@ -273,6 +352,12 @@ struct CuePoint {
 struct MatroskaMuxer {
     mode: Mode,
     tracks: Vec<Track>,
+    /// Attachment streams (Matroska only); written as AttachedFile elements in
+    /// the trailer, once every packet has arrived.
+    attachments: Vec<Attachment>,
+    /// Streams whose packets are dropped: attachments in WebM mode, which
+    /// FFmpeg warns about and ignores.
+    ignored_streams: Vec<usize>,
     /// Effective seekability: the IO can seek and `live=1` was not
     /// requested (FFmpeg's `IS_SEEKABLE`). When false the muxer writes the
     /// live/streaming layout described in the module docs.
@@ -287,6 +372,7 @@ struct MatroskaMuxer {
     tracks_pos: u64,
     tags_pos: u64,
     chapters_pos: u64,
+    attachments_pos: u64,
     cues_pos: u64,
     end_pos: u64,
 
@@ -318,6 +404,8 @@ impl MatroskaMuxer {
         Self {
             mode,
             tracks: Vec::new(),
+            attachments: Vec::new(),
+            ignored_streams: Vec::new(),
             seekable: false,
             live: false,
             timestamp_scale: DEFAULT_TIMECODE_SCALE,
@@ -327,6 +415,7 @@ impl MatroskaMuxer {
             tracks_pos: 0,
             tags_pos: 0,
             chapters_pos: 0,
+            attachments_pos: 0,
             cues_pos: 0,
             end_pos: 0,
             info_buf: Vec::new(),
@@ -348,8 +437,8 @@ impl MatroskaMuxer {
     }
 
     /// Rescale a timestamp from a stream's time base into the file clock.
-    fn to_file_time(&self, stream_index: usize, ts: i64) -> i64 {
-        let Some(track) = self.tracks.get(stream_index) else {
+    fn to_file_time(&self, track_index: usize, ts: i64) -> i64 {
+        let Some(track) = self.tracks.get(track_index) else {
             return ts;
         };
         if track.time_base.num == 0 || track.time_base.den == 0 {
@@ -625,6 +714,36 @@ impl MatroskaMuxer {
         Ok(Self::wrap_master(ID_CHAPTERS, body))
     }
 
+    /// Build the Attachments master from the attachment streams, or an empty
+    /// buffer when there are none. Mirrors FFmpeg's `mkv_write_attachments()`:
+    /// one AttachedFile per attachment stream with FileDescription (title),
+    /// FileName, FileMimeType, FileData and FileUID, wrapped in a level-one
+    /// master with a CRC in Matroska mode.
+    fn build_attachments(&self) -> Vec<u8> {
+        if self.attachments.is_empty() {
+            return Vec::new();
+        }
+        let mut body = Vec::new();
+        if self.mode.write_crc() {
+            put_crc_placeholder(&mut body);
+        }
+        for attachment in &self.attachments {
+            let mut file = Vec::new();
+            if let Some(description) = &attachment.description {
+                put_binary(&mut file, ID_FILE_DESCRIPTION, description.as_bytes());
+            }
+            put_binary(&mut file, ID_FILE_NAME, attachment.filename.as_bytes());
+            put_binary(&mut file, ID_FILE_MIME_TYPE, attachment.mimetype.as_bytes());
+            put_binary(&mut file, ID_FILE_DATA, attachment.data());
+            put_uid(&mut file, ID_FILE_UID, attachment.uid);
+            put_id(&mut body, ID_ATTACHED_FILE);
+            put_length(&mut body, file.len() as u64);
+            body.extend_from_slice(&file);
+        }
+        Self::finish_crc(&mut body);
+        Self::wrap_master(ID_ATTACHMENTS, body)
+    }
+
     /// Format FFmpeg's duration string: `%02d:%02d:%012.9f`, padded to 19
     /// bytes with the trailing NUL that FFmpeg writes.
     fn duration_string(seconds: f64) -> [u8; DURATION_STRING_LENGTH] {
@@ -645,12 +764,18 @@ impl MatroskaMuxer {
         if self.mode.write_crc() {
             put_crc_placeholder(&mut body);
         }
-        let mut entries = vec![(ID_INFO, self.info_pos), (ID_TRACKS, self.tracks_pos)];
+        let mut entries = vec![(ID_INFO, self.info_pos)];
+        if self.tracks_pos != 0 {
+            entries.push((ID_TRACKS, self.tracks_pos));
+        }
         if self.seekable {
             entries.push((ID_TAGS, self.tags_pos));
         }
         if self.chapters_pos != 0 {
             entries.push((ID_CHAPTERS, self.chapters_pos));
+        }
+        if self.attachments_pos != 0 {
+            entries.push((ID_ATTACHMENTS, self.attachments_pos));
         }
         if !self.cues.is_empty() {
             entries.push((ID_CUES, self.cues_pos));
@@ -830,7 +955,7 @@ impl MatroskaMuxer {
             put_crc_placeholder(&mut body);
         }
         let mut cues = self.cues.clone();
-        cues.sort_by_key(|c| (c.pts, c.cluster_pos, c.stream_index));
+        cues.sort_by_key(|c| (c.pts, c.cluster_pos, c.track_index));
         let mut i = 0;
         while i < cues.len() {
             let group_pts = cues[i].pts;
@@ -845,7 +970,7 @@ impl MatroskaMuxer {
                 put_uint(
                     &mut positions,
                     ID_CUE_TRACK,
-                    self.tracks[cue.stream_index].number,
+                    self.tracks[cue.track_index].number,
                 );
                 put_uint(
                     &mut positions,
@@ -940,11 +1065,37 @@ impl Muxer for MatroskaMuxer {
             return Err(Error::StreamNotFound);
         }
         self.seekable = io.is_seekable() && !self.live;
-        self.tracks = streams
-            .iter()
-            .enumerate()
-            .map(|(i, s)| Track::from_stream(i, s, self.mode))
-            .collect::<Result<Vec<_>>>()?;
+        self.tracks.clear();
+        self.attachments.clear();
+        self.ignored_streams.clear();
+        self.attachments_pos = 0;
+        // FFmpeg numbers tracks densely (only non-attachment streams get a
+        // TrackNumber) while every stream keeps a UID equal to its index + 1
+        // in bitexact mode.
+        let mut track_number = 0u64;
+        for (index, stream) in streams.iter().enumerate() {
+            let uid = index as u64 + 1;
+            if stream.codec_params.media_type == MediaType::Attachment {
+                if self.mode == Mode::Webm {
+                    // FFmpeg: "Stream %d will be ignored as WebM doesn't
+                    // support attachments."
+                    warn!(stream_index = index, "ignoring attachment in WebM output");
+                    self.ignored_streams.push(index);
+                } else {
+                    self.attachments
+                        .push(Attachment::from_stream(index, uid, stream)?);
+                }
+                continue;
+            }
+            track_number += 1;
+            self.tracks.push(Track::from_stream(
+                index,
+                track_number,
+                uid,
+                stream,
+                self.mode,
+            )?);
+        }
 
         io.write_bytes(&self.build_ebml_header())?;
         let mut segment_header = Vec::new();
@@ -971,11 +1122,16 @@ impl Muxer for MatroskaMuxer {
         self.info_pos = io.tell()?;
         io.write_bytes(&self.info_buf)?;
 
-        let mut tracks = self.build_tracks();
-        Self::finish_crc(&mut tracks);
-        self.tracks_buf = Self::wrap_master(ID_TRACKS, tracks);
-        self.tracks_pos = io.tell()?;
-        io.write_bytes(&self.tracks_buf)?;
+        // FFmpeg skips the Tracks element when every stream is an attachment
+        // (mkv_write_tracks: nb_attachments == nb_streams).
+        self.tracks_pos = 0;
+        if !self.tracks.is_empty() {
+            let mut tracks = self.build_tracks();
+            Self::finish_crc(&mut tracks);
+            self.tracks_buf = Self::wrap_master(ID_TRACKS, tracks);
+            self.tracks_pos = io.tell()?;
+            io.write_bytes(&self.tracks_buf)?;
+        }
 
         if self.seekable {
             let (mut tags, _) = self.build_tags();
@@ -990,6 +1146,8 @@ impl Muxer for MatroskaMuxer {
         debug!(
             mode = self.mode.doctype(),
             streams = streams.len(),
+            tracks = self.tracks.len(),
+            attachments = self.attachments.len(),
             timecode_scale = self.timestamp_scale,
             "Matroska header written"
         );
@@ -1001,14 +1159,32 @@ impl Muxer for MatroskaMuxer {
             return Err(Error::Bug);
         }
         let stream_index = packet.stream_index;
-        if stream_index >= self.tracks.len() {
-            return Err(Error::StreamNotFound);
+        if self.ignored_streams.contains(&stream_index) {
+            return Ok(());
         }
-        let ts = self.to_file_time(stream_index, packet.pts);
+        // Attachment data is not a block: collect it for the Attachments
+        // element written in the trailer.
+        if let Some(attachment) = self
+            .attachments
+            .iter_mut()
+            .find(|a| a.stream_index == stream_index)
+        {
+            attachment.packet_data.extend_from_slice(packet.data.data());
+            attachment.has_packets = true;
+            return Ok(());
+        }
+        let Some(track_index) = self
+            .tracks
+            .iter()
+            .position(|t| t.stream_index == stream_index)
+        else {
+            return Err(Error::StreamNotFound);
+        };
+        let ts = self.to_file_time(track_index, packet.pts);
         if ts == i64::MIN || ts == i64::MAX {
             return Err(Error::InvalidArgument);
         }
-        let media_type = self.tracks[stream_index].media_type;
+        let media_type = self.tracks[track_index].media_type;
         // FFmpeg treats every subtitle block as a keyframe
         // (mkv_write_packet_internal).
         let keyframe = media_type == MediaType::Subtitle || packet.flags.contains(PacketFlags::KEY);
@@ -1046,9 +1222,9 @@ impl Muxer for MatroskaMuxer {
             }
         }
 
-        let duration = self.to_file_time(stream_index, packet.duration);
+        let duration = self.to_file_time(track_index, packet.duration);
         let duration = if duration > 0 { duration } else { 0 };
-        let relative_pos = self.write_block(packet, stream_index, ts, keyframe, duration);
+        let relative_pos = self.write_block(packet, track_index, ts, keyframe, duration);
         if !self.seekable {
             // Stream the block immediately and flush the IO: a reader
             // consuming the growing file sees every packet as soon as it
@@ -1056,9 +1232,9 @@ impl Muxer for MatroskaMuxer {
             self.drain_cluster(io)?;
             io.flush()?;
         }
-        self.tracks[stream_index].last_timestamp = ts;
+        self.tracks[track_index].last_timestamp = ts;
         let end = ts.saturating_add(duration);
-        self.tracks[stream_index].duration = self.tracks[stream_index].duration.max(end);
+        self.tracks[track_index].duration = self.tracks[track_index].duration.max(end);
         self.duration = self.duration.max(end);
 
         // FFmpeg indexes every video and subtitle keyframe; for files
@@ -1067,12 +1243,12 @@ impl Muxer for MatroskaMuxer {
             && self.seekable
             && (media_type == MediaType::Video
                 || media_type == MediaType::Subtitle
-                || (!has_video && !self.tracks[stream_index].has_cue));
+                || (!has_video && !self.tracks[track_index].has_cue));
         if needs_cue {
-            self.tracks[stream_index].has_cue = true;
+            self.tracks[track_index].has_cue = true;
             self.cues.push(CuePoint {
                 pts: ts,
-                stream_index,
+                track_index,
                 cluster_pos: 0, // patched when the Cluster is flushed
                 relative_pos,
                 // CueDuration lets a player keep a subtitle cue on screen
@@ -1105,6 +1281,15 @@ impl Muxer for MatroskaMuxer {
         if !chapters.is_empty() {
             self.chapters_pos = io.tell()?;
             io.write_bytes(&chapters)?;
+        }
+
+        // Attachments follow, like FFmpeg's mkv_write_attachments() (which
+        // runs right after the chapters). Attachment data arrives as packets,
+        // so it can only be written now, in the trailer.
+        let attachments = self.build_attachments();
+        if !attachments.is_empty() {
+            self.attachments_pos = io.tell()?;
+            io.write_bytes(&attachments)?;
         }
 
         if !self.seekable {
@@ -1164,8 +1349,10 @@ impl Muxer for MatroskaMuxer {
         io.write_bytes(&seekhead)?;
         io.seek(self.info_pos)?;
         io.write_bytes(&self.info_buf)?;
-        io.seek(self.tracks_pos)?;
-        io.write_bytes(&self.tracks_buf)?;
+        if self.tracks_pos != 0 {
+            io.seek(self.tracks_pos)?;
+            io.write_bytes(&self.tracks_buf)?;
+        }
         io.seek(self.tags_pos)?;
         io.write_bytes(&self.tags_buf)?;
 
@@ -1367,6 +1554,18 @@ mod tests {
         params.extradata = extradata.to_vec();
         let mut stream = Stream::new(0, params);
         stream.time_base = Rational::new(1, 1000);
+        stream
+    }
+
+    /// An attachment stream as the demuxer exposes it: the file bytes in
+    /// extradata plus filename/mimetype metadata.
+    fn attachment_stream(codec_id: CodecId, filename: &str, mimetype: &str, data: &[u8]) -> Stream {
+        let mut params = CodecParameters::new(codec_id, MediaType::Attachment);
+        params.extradata = data.to_vec();
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 1000);
+        stream.metadata.set("filename", filename);
+        stream.metadata.set("mimetype", mimetype);
         stream
     }
 
@@ -1777,6 +1976,175 @@ mod tests {
         ));
         // Unknown keys are ignored like the trait's default.
         muxer.set_option("no_such_option", "1").unwrap();
+    }
+
+    /// An attachment stream is not a track: it becomes one AttachedFile in
+    /// the Attachments element (written in the trailer) with FileName,
+    /// FileMimeType, FileData and FileUID, and no TrackEntry is written for
+    /// it.
+    #[test]
+    fn attachment_stream_is_written_to_attachments() {
+        let data = b"OTTO\x00 fake font bytes \x01\x02\x03";
+        let bytes = write_file(
+            Mode::Matroska,
+            &[
+                audio_stream(CodecId::PcmS16le, 8000, 1),
+                attachment_stream(CodecId::None, "font.ttf", "font/ttf", data),
+            ],
+            &[(0, 0, 25, b"abc", true)],
+            true,
+        );
+        // Attachments level-one master (0x1941A469). The SeekHead entry also
+        // carries the ID, so take the last occurrence: the element itself.
+        let attachments = [0x19, 0x41, 0xa4, 0x69];
+        let pos = bytes
+            .windows(4)
+            .rposition(|w| w == attachments)
+            .expect("missing Attachments element");
+        let after = &bytes[pos..];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x46, 0x6e, 0x88]);
+        expected.extend_from_slice(b"font.ttf");
+        assert!(
+            after.windows(expected.len()).any(|w| w == expected),
+            "missing FileName font.ttf"
+        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x46, 0x60, 0x88]);
+        expected.extend_from_slice(b"font/ttf");
+        assert!(
+            after.windows(expected.len()).any(|w| w == expected),
+            "missing FileMimeType font/ttf"
+        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x46, 0x5c, 0x99]);
+        expected.extend_from_slice(data);
+        assert!(
+            after.windows(expected.len()).any(|w| w == expected),
+            "missing FileData payload"
+        );
+        // FileUID is a fixed eight-byte UID; the attachment is stream 1.
+        assert!(
+            after
+                .windows(11)
+                .any(|w| w == [0x46, 0xae, 0x88, 0, 0, 0, 0, 0, 0, 0, 2]),
+            "missing FileUID for stream 1"
+        );
+    }
+
+    /// With only attachment streams FFmpeg writes no Tracks element
+    /// (mkv_write_tracks returns early when nb_attachments == nb_streams).
+    #[test]
+    fn attachment_only_file_has_no_tracks_element() {
+        let bytes = write_file(
+            Mode::Matroska,
+            &[attachment_stream(
+                CodecId::None,
+                "a.bin",
+                "application/octet-stream",
+                b"x",
+            )],
+            &[],
+            true,
+        );
+        assert!(
+            !bytes.windows(4).any(|w| w == [0x16, 0x54, 0xae, 0x6b]),
+            "Tracks must be omitted when every stream is an attachment"
+        );
+        assert!(bytes.windows(4).any(|w| w == [0x19, 0x41, 0xa4, 0x69]));
+    }
+
+    /// Attachment packets are collected into FileData in order; when packets
+    /// arrive they win over the extradata fallback.
+    #[test]
+    fn attachment_packets_become_file_data() {
+        let bytes = write_file(
+            Mode::Matroska,
+            &[
+                audio_stream(CodecId::PcmS16le, 8000, 1),
+                attachment_stream(CodecId::None, "font.ttf", "font/ttf", b"extradata"),
+            ],
+            &[
+                (0, 0, 25, b"abc", true),
+                (1, 0, 0, b"part-1 ", false),
+                (1, 0, 0, b"part-2", false),
+            ],
+            true,
+        );
+        let pos = bytes
+            .windows(4)
+            .rposition(|w| w == [0x19, 0x41, 0xa4, 0x69])
+            .unwrap();
+        let after = &bytes[pos..];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x46, 0x5c, 0x8d]);
+        expected.extend_from_slice(b"part-1 part-2");
+        assert!(
+            after.windows(expected.len()).any(|w| w == expected),
+            "FileData must concatenate the attachment packets"
+        );
+        assert!(
+            !after.windows(9).any(|w| w == b"extradata".as_slice()),
+            "packet data must win over extradata"
+        );
+    }
+
+    /// WebM has no attachments: FFmpeg warns and ignores the stream, and so
+    /// do we - its packets are dropped instead of becoming blocks.
+    #[test]
+    fn webm_ignores_attachment_streams() {
+        let payload = b"ATTACHMENT-PAYLOAD";
+        let bytes = write_file(
+            Mode::Webm,
+            &[
+                video_stream(CodecId::Vp9, 16, 16),
+                attachment_stream(CodecId::None, "font.ttf", "font/ttf", payload),
+            ],
+            &[(0, 0, 40, b"frame", true), (1, 0, 0, payload, false)],
+            true,
+        );
+        assert!(!bytes.windows(4).any(|w| w == [0x19, 0x41, 0xa4, 0x69]));
+        assert!(
+            !bytes
+                .windows(payload.len())
+                .any(|w| w == payload.as_slice()),
+            "attachment packet must be dropped in WebM output"
+        );
+        assert!(bytes.windows(5).any(|w| w == b"frame".as_slice()));
+    }
+
+    /// FFmpeg rejects an attachment without a filename tag (EINVAL).
+    #[test]
+    fn attachment_without_filename_is_rejected() {
+        let params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+        let stream = Stream::new(0, params);
+        let (io, _) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MatroskaMuxer::new(Mode::Matroska);
+        assert!(matches!(
+            muxer.write_header(&mut io, &[stream]),
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    /// An attachment with no mimetype tag is only accepted when the codec
+    /// implies one, mirroring FFmpeg's get_mimetype().
+    #[test]
+    fn attachment_mimetype_falls_back_to_codec() {
+        let mut params = CodecParameters::new(CodecId::Mjpeg, MediaType::Attachment);
+        params.extradata = b"jpeg".to_vec();
+        let mut stream = Stream::new(0, params);
+        stream.metadata.set("filename", "cover.jpg");
+        let (io, shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MatroskaMuxer::new(Mode::Matroska);
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let bytes = shared.lock().unwrap().clone();
+        let mut needle = vec![0x46, 0x60, 0x8a];
+        needle.extend_from_slice(b"image/jpeg");
+        assert!(bytes.windows(needle.len()).any(|w| w == needle));
     }
 
     #[test]

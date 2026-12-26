@@ -4,7 +4,10 @@
 //! subset oxmpeg needs: a plain GET request, byte-range seeking by reconnecting
 //! with a new `Range` header, chunked transfer decoding, bounded reconnects
 //! after a dropped or truncated response, and cooperative cancellation through
-//! [`Interrupt`].
+//! [`Interrupt`]. Custom request headers, a `Cookie` header and a `User-Agent`
+//! override are configured through [`HttpOptions`]; `Set-Cookie` values seen in
+//! responses are echoed back for the rest of the session (FFmpeg's `headers`,
+//! `cookies` and `user_agent` options).
 //!
 //! HTTPS runs the same HTTP framing over a rustls client. Certificate chain
 //! and hostname verification are ON by default (FFmpeg's `tls_verify`,
@@ -13,6 +16,12 @@
 //! bundle replaces the system trust store through [`HttpOptions::ca_file`]
 //! (FFmpeg's `ca_file`/`cafile`). Redirects from `https://` down to `http://`
 //! are refused so a redirect cannot silently drop TLS.
+//!
+//! An HTTP proxy can be configured through the `http_proxy=` URL query
+//! parameter, [`HttpOptions::with_proxy`], or the `http_proxy`/`https_proxy`
+//! environment variables, with `no_proxy` bypassing it. Plain `http://`
+//! requests are forwarded to the proxy as absolute URIs; `https://` requests
+//! open a `CONNECT` tunnel through it and run TLS end to end.
 
 use std::io::{BufReader, Read, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -48,6 +57,8 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(20);
 /// Overall budget for one TLS handshake. Socket polls are short so an
 /// [`Interrupt`] is observed promptly; this bounds a peer that never finishes.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `User-Agent` sent when no override is configured (FFmpeg sends `Lavf/...`).
+const DEFAULT_USER_AGENT: &str = "oxmpeg";
 
 /// Return [`Error::Interrupted`] if the caller cancelled the transfer.
 fn check_interrupt(interrupt: &Option<Interrupt>) -> Result<()> {
@@ -119,6 +130,23 @@ pub struct HttpOptions {
     /// PEM CA bundle to trust instead of the system store (FFmpeg's
     /// `ca_file`/`cafile`). Ignored when `tls_verify` is false.
     pub ca_file: Option<PathBuf>,
+    /// Value of the `Cookie` request header (FFmpeg's `cookies`).
+    pub cookies: Option<String>,
+    /// Extra request headers, one `Name: value` per line separated by CRLF
+    /// (FFmpeg's `headers`). A header here replaces the built-in default with
+    /// the same name.
+    pub headers: Option<String>,
+    /// Value of the `User-Agent` request header (FFmpeg's `user_agent`).
+    pub user_agent: Option<String>,
+    /// HTTP proxy URL (FFmpeg's `http_proxy` option), for example
+    /// `http://127.0.0.1:3128`. When unset, the `http_proxy`/`https_proxy`
+    /// environment variables apply. A `http_proxy=` URL query parameter
+    /// overrides this field.
+    pub http_proxy: Option<String>,
+    /// Hosts that bypass the proxy, comma or space separated, with the same
+    /// pattern syntax as the `no_proxy` environment variable. When unset, the
+    /// environment variable applies.
+    pub no_proxy: Option<String>,
 }
 
 impl Default for HttpOptions {
@@ -126,6 +154,11 @@ impl Default for HttpOptions {
         Self {
             tls_verify: true,
             ca_file: None,
+            cookies: None,
+            headers: None,
+            user_agent: None,
+            http_proxy: None,
+            no_proxy: None,
         }
     }
 }
@@ -146,6 +179,37 @@ impl HttpOptions {
     /// `ca_file`).
     pub fn with_ca_file(mut self, ca_file: impl Into<PathBuf>) -> Self {
         self.ca_file = Some(ca_file.into());
+        self
+    }
+
+    /// Send `cookies` as the `Cookie` request header (FFmpeg's `cookies`).
+    pub fn with_cookies(mut self, cookies: impl Into<String>) -> Self {
+        self.cookies = Some(cookies.into());
+        self
+    }
+
+    /// Add custom request headers, CRLF-separated (FFmpeg's `headers`).
+    pub fn with_headers(mut self, headers: impl Into<String>) -> Self {
+        self.headers = Some(headers.into());
+        self
+    }
+
+    /// Override the `User-Agent` request header (FFmpeg's `user_agent`).
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    /// Send requests through `proxy` (FFmpeg's `http_proxy`).
+    pub fn with_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.http_proxy = Some(proxy.into());
+        self
+    }
+
+    /// Bypass the proxy for the hosts in `no_proxy` (the `no_proxy`
+    /// environment variable syntax).
+    pub fn with_no_proxy(mut self, no_proxy: impl Into<String>) -> Self {
+        self.no_proxy = Some(no_proxy.into());
         self
     }
 }
@@ -241,6 +305,16 @@ impl HttpUrl {
             authority: authority.to_string(),
         })
     }
+
+    /// `host:port` with IPv6 literals bracketed, for absolute request URIs
+    /// and `CONNECT` targets.
+    fn host_port(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 /// Percent-escape bytes that cannot appear on an HTTP request line, mirroring
@@ -270,6 +344,283 @@ fn escape_path(path: &str) -> String {
     out
 }
 
+/// Session cookie store: pairs from the `cookies` option plus cookies
+/// captured from `Set-Cookie` responses, sent as one `Cookie` header.
+///
+/// FFmpeg models this as a newline-delimited `Set-Cookie` string plus an
+/// `AVDictionary`; a single ordered list of pairs gives the same behavior for
+/// the session-scoped, single-host case oxmpeg needs.
+#[derive(Debug, Default)]
+struct CookieJar {
+    /// `(name, value)` in send order; a repeated name updates in place.
+    entries: Vec<(String, String)>,
+}
+
+impl CookieJar {
+    /// Start from a `Cookie` header value (`a=b; c=d`).
+    fn from_header(header: Option<&str>) -> Self {
+        let mut jar = Self::default();
+        if let Some(header) = header {
+            for pair in header.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=') {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        jar.set(name, value.trim());
+                    }
+                }
+            }
+        }
+        jar
+    }
+
+    /// Insert or replace one cookie.
+    fn set(&mut self, name: &str, value: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = value.to_string();
+        } else {
+            self.entries.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// Capture the `name=value` pair of one `Set-Cookie` header value.
+    ///
+    /// Attributes (`Path`, `Domain`, `Expires`, `Secure`, ...) are ignored:
+    /// the jar is session-scoped and only ever sent back to the host that set
+    /// it, so there is no cross-site exposure to guard against.
+    fn store_set_cookie(&mut self, set_cookie: &str) {
+        let pair = set_cookie.split(';').next().unwrap_or("").trim();
+        if let Some((name, value)) = pair.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                self.set(name, value.trim());
+            }
+        }
+    }
+
+    /// Render the `Cookie` header value, or `None` when the jar is empty.
+    fn header_value(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
+
+/// Reject CR/LF in a header value: it would end the line early and let the
+/// rest of the value inject extra headers.
+fn check_header_value(value: &str) -> Result<()> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Split the `headers` option into validated `(name, value)` lines.
+///
+/// FFmpeg treats the string as CRLF-separated and appends a final CRLF when it
+/// is missing; lone LF separators and a trailing terminator are accepted here
+/// too. Every non-empty line must be `Name: value`, the name must be a plain
+/// header token, and the value may not contain CR or LF.
+fn parse_custom_headers(headers: Option<&str>) -> Result<Vec<(String, String)>> {
+    let Some(headers) = headers else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::new();
+    for line in headers.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(Error::InvalidArgument)?;
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b == 0x7f || b == b':') {
+            return Err(Error::InvalidArgument);
+        }
+        let value = value.trim();
+        check_header_value(value)?;
+        parsed.push((name.to_string(), value.to_string()));
+    }
+    Ok(parsed)
+}
+
+/// Decode `%XX` escapes in a query parameter value.
+fn percent_decode(value: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(high << 4 | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Remove a `http_proxy=` parameter from the URL query and return its value.
+///
+/// Mirrors FFmpeg's options-in-URL convention: the parameter configures the
+/// protocol, so it is not forwarded to the server. Other query parameters are
+/// preserved in order.
+fn take_http_proxy_query(url: &mut HttpUrl) -> Option<String> {
+    let (path, query) = url.path.split_once('?')?;
+    let mut proxy = None;
+    let mut kept = Vec::new();
+    for param in query.split('&') {
+        match param.split_once('=') {
+            Some(("http_proxy", value)) => proxy = Some(percent_decode(value)),
+            _ => kept.push(param),
+        }
+    }
+    let proxy = proxy?;
+    url.path = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    };
+    Some(proxy)
+}
+
+/// HTTP proxy endpoint chosen for one connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyTarget {
+    host: String,
+    port: u16,
+}
+
+/// Proxy-related environment variables, snapshotted per connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProxyEnv {
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl ProxyEnv {
+    /// Read the process environment. Lowercase names win over uppercase and
+    /// an empty value counts as unset.
+    fn from_process() -> Self {
+        Self {
+            http_proxy: env_value("http_proxy").or_else(|| env_value("HTTP_PROXY")),
+            https_proxy: env_value("https_proxy").or_else(|| env_value("HTTPS_PROXY")),
+            no_proxy: env_value("no_proxy").or_else(|| env_value("NO_PROXY")),
+        }
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var_os(name)
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// Resolve the proxy for `url`.
+///
+/// The `http_proxy` option (set directly or by the URL query parameter) wins
+/// over the environment. `https` targets consult `https_proxy` first and
+/// fall back to `http_proxy`, matching FFmpeg, which tunnels HTTPS through
+/// the plain `http_proxy` variable. `no_proxy` matching bypasses whichever
+/// proxy was selected, and only `http://` proxy URLs are used.
+fn select_proxy(
+    url: &HttpUrl,
+    option_proxy: Option<&str>,
+    option_no_proxy: Option<&str>,
+    env: &ProxyEnv,
+) -> Result<Option<ProxyTarget>> {
+    let proxy = match option_proxy {
+        Some(proxy) => proxy,
+        None => match url.scheme {
+            Scheme::Http => env.http_proxy.as_deref().unwrap_or(""),
+            Scheme::Https => env
+                .https_proxy
+                .as_deref()
+                .or(env.http_proxy.as_deref())
+                .unwrap_or(""),
+        },
+    };
+    let no_proxy = option_no_proxy.or(env.no_proxy.as_deref());
+    if host_matches_no_proxy(no_proxy, &url.host) {
+        return Ok(None);
+    }
+    parse_proxy(proxy)
+}
+
+/// Parse a proxy URL. Only `http://` proxies are used (FFmpeg ignores any
+/// other scheme) and an empty URL disables the proxy.
+fn parse_proxy(proxy: &str) -> Result<Option<ProxyTarget>> {
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        return Ok(None);
+    }
+    let is_http = proxy
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    if !is_http {
+        return Ok(None);
+    }
+    let url = HttpUrl::parse(proxy)?;
+    Ok(Some(ProxyTarget {
+        host: url.host,
+        port: url.port,
+    }))
+}
+
+/// Whether `host` matches a `no_proxy` list (FFmpeg's
+/// `ff_http_match_no_proxy`).
+///
+/// Entries are separated by commas or spaces, `*` matches every host, and a
+/// leading `*.` or `.` makes an entry match the domain and all its
+/// subdomains.
+fn host_matches_no_proxy(no_proxy: Option<&str>, host: &str) -> bool {
+    let Some(no_proxy) = no_proxy else {
+        return false;
+    };
+    no_proxy
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .any(|pattern| host_matches_pattern(host, pattern))
+}
+
+fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let pattern = pattern
+        .strip_prefix("*.")
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(pattern);
+    let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+    if pattern.is_empty() || host.len() < pattern.len() {
+        return false;
+    }
+    let start = host.len() - pattern.len();
+    let Some(suffix) = host.get(start..) else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case(pattern) && (start == 0 || host.as_bytes()[start - 1] == b'.')
+}
+
 /// One parsed HTTP response head.
 #[derive(Debug, Default)]
 struct ResponseHead {
@@ -285,6 +636,8 @@ struct ResponseHead {
     accept_ranges: bool,
     chunked: bool,
     location: Option<String>,
+    /// `Set-Cookie` header values, in arrival order.
+    set_cookie: Vec<String>,
 }
 
 /// One HTTP connection: plain TCP, or TLS layered over TCP.
@@ -479,8 +832,11 @@ struct HttpConn {
 #[derive(Debug)]
 pub struct HttpIo {
     url: HttpUrl,
-    /// TLS and trust options, fixed for the lifetime of the connection.
+    /// TLS, trust and request-header options, fixed for the lifetime of the
+    /// connection.
     options: HttpOptions,
+    /// Cookies sent with every request; updated from `Set-Cookie` responses.
+    cookies: CookieJar,
     conn: Option<HttpConn>,
     /// Logical position in the resource.
     pos: u64,
@@ -500,11 +856,19 @@ impl HttpIo {
     }
 
     /// Connect to `url`, honoring `options`.
-    pub fn open_with_options(url: &str, options: HttpOptions) -> Result<Self> {
-        let url = HttpUrl::parse(url)?;
+    ///
+    /// A `http_proxy=` parameter in the URL query overrides
+    /// [`HttpOptions::http_proxy`] and is removed from the request path.
+    pub fn open_with_options(url: &str, mut options: HttpOptions) -> Result<Self> {
+        let mut url = HttpUrl::parse(url)?;
+        if let Some(proxy) = take_http_proxy_query(&mut url) {
+            options.http_proxy = Some(proxy);
+        }
+        let cookies = CookieJar::from_header(options.cookies.as_deref());
         let mut io = Self {
             url,
             options,
+            cookies,
             conn: None,
             pos: 0,
             size: None,
@@ -617,54 +981,165 @@ impl HttpIo {
         }
     }
 
-    /// Resolve, connect, negotiate TLS when the URL is `https`, and send one
-    /// GET, returning the response head.
-    fn send_request(&self, offset: u64) -> Result<(BufReader<HttpStream>, ResponseHead)> {
-        let addrs = (self.url.host.as_str(), self.url.port)
-            .to_socket_addrs()
-            .map_err(Error::from)?;
-
-        let mut last_error: Option<std::io::Error> = None;
-        let mut stream = None;
-        for addr in addrs {
-            check_interrupt(&self.interrupt)?;
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last_error = Some(e),
+    /// Resolve, connect (directly or through a proxy), negotiate TLS when the
+    /// URL is `https`, and send one GET, returning the response head.
+    ///
+    /// Cookies from any `Set-Cookie` in the reply are stored in the session
+    /// jar, so the next request (a redirect, a seek or a reconnect) echoes
+    /// them back.
+    fn send_request(&mut self, offset: u64) -> Result<(BufReader<HttpStream>, ResponseHead)> {
+        let proxy = self.proxy_target()?;
+        let mut stream = match (&proxy, self.url.scheme) {
+            (Some(proxy), Scheme::Http) => {
+                HttpStream::Plain(self.connect_tcp(&proxy.host, proxy.port)?)
             }
-        }
-        let stream = stream.ok_or_else(|| {
-            Error::from(
-                last_error.unwrap_or(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)),
-            )
-        })?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(POLL_TIMEOUT))?;
-        stream.set_write_timeout(Some(POLL_TIMEOUT))?;
-
-        let mut stream = match self.url.scheme {
-            Scheme::Http => HttpStream::Plain(stream),
-            Scheme::Https => HttpStream::Tls(Box::new(self.tls_handshake(stream)?)),
+            (Some(proxy), Scheme::Https) => {
+                let mut tcp = self.connect_tcp(&proxy.host, proxy.port)?;
+                self.connect_tunnel(&mut tcp)?;
+                HttpStream::Tls(Box::new(self.tls_handshake(tcp)?))
+            }
+            (None, Scheme::Http) => {
+                HttpStream::Plain(self.connect_tcp(&self.url.host, self.url.port)?)
+            }
+            (None, Scheme::Https) => {
+                let tcp = self.connect_tcp(&self.url.host, self.url.port)?;
+                HttpStream::Tls(Box::new(self.tls_handshake(tcp)?))
+            }
         };
 
-        let request = format!(
-            "GET {} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             User-Agent: oxmpeg\r\n\
-             Accept: */*\r\n\
-             Range: bytes={offset}-\r\n\
-             Connection: close\r\n\
-             \r\n",
-            self.url.path, self.url.authority
-        );
+        // A plain-HTTP request through a proxy carries the absolute URI
+        // (FFmpeg's http_open_cnx_internal reassembles it); direct requests
+        // and CONNECT tunnels use the origin-form path.
+        let target = if proxy.is_some() && self.url.scheme == Scheme::Http {
+            format!("http://{}{}", self.url.host_port(), self.url.path)
+        } else {
+            self.url.path.clone()
+        };
+
+        let request = self.build_request(offset, &target)?;
         self.write_all(&mut stream, request.as_bytes())?;
 
         let mut reader = BufReader::new(stream);
         let head = read_response_head(&mut reader, &self.interrupt)?;
+        for cookie in &head.set_cookie {
+            self.cookies.store_set_cookie(cookie);
+        }
         Ok((reader, head))
+    }
+
+    /// Assemble the GET request, applying the `headers`, `cookies` and
+    /// `user_agent` options.
+    ///
+    /// Custom headers replace the built-in default of the same name, like
+    /// FFmpeg's `has_header` checks, and are appended last.
+    fn build_request(&self, offset: u64, target: &str) -> Result<String> {
+        let custom = parse_custom_headers(self.options.headers.as_deref())?;
+        let overrides = |name: &str| custom.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+
+        let mut request = format!("GET {target} HTTP/1.1\r\n");
+        if !overrides("User-Agent") {
+            let agent = self
+                .options
+                .user_agent
+                .as_deref()
+                .unwrap_or(DEFAULT_USER_AGENT);
+            check_header_value(agent)?;
+            request.push_str(&format!("User-Agent: {agent}\r\n"));
+        }
+        if !overrides("Accept") {
+            request.push_str("Accept: */*\r\n");
+        }
+        if !overrides("Range") {
+            request.push_str(&format!("Range: bytes={offset}-\r\n"));
+        }
+        if !overrides("Connection") {
+            request.push_str("Connection: close\r\n");
+        }
+        if !overrides("Host") {
+            request.push_str(&format!("Host: {}\r\n", self.url.authority));
+        }
+        if !overrides("Cookie")
+            && let Some(cookies) = self.cookies.header_value()
+        {
+            check_header_value(&cookies)?;
+            request.push_str(&format!("Cookie: {cookies}\r\n"));
+        }
+        for (name, value) in &custom {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        Ok(request)
+    }
+
+    /// Proxy for the current URL, from options, URL query, or environment.
+    fn proxy_target(&self) -> Result<Option<ProxyTarget>> {
+        let env = ProxyEnv::from_process();
+        select_proxy(
+            &self.url,
+            self.options.http_proxy.as_deref(),
+            self.options.no_proxy.as_deref(),
+            &env,
+        )
+    }
+
+    /// Resolve `host:port` and connect to the first reachable address.
+    fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream> {
+        let addrs = (host, port).to_socket_addrs().map_err(Error::from)?;
+        let mut last_error: Option<std::io::Error> = None;
+        for addr in addrs {
+            check_interrupt(&self.interrupt)?;
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(stream) => {
+                    stream.set_nodelay(true)?;
+                    stream.set_read_timeout(Some(POLL_TIMEOUT))?;
+                    stream.set_write_timeout(Some(POLL_TIMEOUT))?;
+                    return Ok(stream);
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(Error::from(last_error.unwrap_or_else(|| {
+            std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)
+        })))
+    }
+
+    /// Ask the proxy to open a tunnel to this URL's host with `CONNECT` and
+    /// consume its reply head, leaving the socket ready for TLS.
+    ///
+    /// The CONNECT reply has no body, and the TLS client speaks first, so no
+    /// tunnel bytes can be buffered together with the head.
+    fn connect_tunnel(&self, tcp: &mut TcpStream) -> Result<()> {
+        let target = self.url.host_port();
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\n\
+             Host: {target}\r\n\
+             Connection: close\r\n\
+             \r\n"
+        );
+        self.write_all(tcp, request.as_bytes())?;
+
+        let line = read_header_line(tcp, &self.interrupt)?;
+        let mut parts = line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/") {
+            return Err(Error::InvalidData);
+        }
+        let code: u16 = parts
+            .next()
+            .and_then(|code| code.parse().ok())
+            .ok_or(Error::InvalidData)?;
+        let reason = parts.collect::<Vec<_>>().join(" ");
+        loop {
+            if read_header_line(tcp, &self.interrupt)?.is_empty() {
+                break;
+            }
+        }
+        if !(200..300).contains(&code) {
+            return Err(Error::Other(format!(
+                "HTTP proxy CONNECT failed: {code} {reason}"
+            )));
+        }
+        Ok(())
     }
 
     /// Wrap `tcp` in TLS for the URL host and complete the handshake.
@@ -704,7 +1179,7 @@ impl HttpIo {
     }
 
     /// Write the whole request, observing timeouts and cancellation.
-    fn write_all(&self, stream: &mut HttpStream, mut data: &[u8]) -> Result<()> {
+    fn write_all(&self, stream: &mut impl Write, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             check_interrupt(&self.interrupt)?;
             match stream.write(data) {
@@ -914,6 +1389,8 @@ fn read_response_head(
                 head.chunked = value.to_ascii_lowercase().contains("chunked");
             } else if name.eq_ignore_ascii_case("Location") {
                 head.location = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("Set-Cookie") {
+                head.set_cookie.push(value.to_string());
             }
         }
 
@@ -925,10 +1402,7 @@ fn read_response_head(
 }
 
 /// Read one CRLF-terminated header line, observing cancellation.
-fn read_header_line(
-    reader: &mut BufReader<HttpStream>,
-    interrupt: &Option<Interrupt>,
-) -> Result<String> {
+fn read_header_line(reader: &mut impl Read, interrupt: &Option<Interrupt>) -> Result<String> {
     let mut line = Vec::new();
     loop {
         check_interrupt(interrupt)?;
@@ -1216,8 +1690,8 @@ inventory::submit!(&HttpsProtocol as &dyn Protocol);
 mod tests {
     use std::io::SeekFrom;
     use std::net::{SocketAddr, TcpListener};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
     use super::*;
@@ -1226,14 +1700,33 @@ mod tests {
     /// One parsed request from the test server.
     #[derive(Debug)]
     struct ServerRequest {
+        method: String,
         path: String,
         range: Option<u64>,
+        headers: Vec<(String, String)>,
+    }
+
+    impl ServerRequest {
+        /// All values of header `name`, case-insensitively.
+        fn header_values(&self, name: &str) -> Vec<&str> {
+            self.headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        }
+
+        /// First value of header `name`, case-insensitively.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.header_values(name).into_iter().next()
+        }
     }
 
     /// Minimal single-purpose HTTP server used by the tests below.
     struct TestServer {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
+        connections: Arc<AtomicUsize>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -1244,11 +1737,14 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_thread = Arc::clone(&stop);
+            let connections = Arc::new(AtomicUsize::new(0));
+            let connection_count = Arc::clone(&connections);
             let handler = Arc::new(handler);
             let thread = thread::spawn(move || {
                 while !stop_thread.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            connection_count.fetch_add(1, Ordering::SeqCst);
                             stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
                             if let Some(request) = read_request(&mut stream) {
@@ -1265,12 +1761,18 @@ mod tests {
             Self {
                 addr,
                 stop,
+                connections,
                 thread: Some(thread),
             }
         }
 
         fn url(&self, path: &str) -> String {
             format!("http://{}{}", self.addr, path)
+        }
+
+        /// Connections accepted so far.
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
         }
     }
 
@@ -1434,21 +1936,33 @@ mod tests {
     fn read_request(stream: &mut impl Read) -> Option<ServerRequest> {
         let request_line = read_http_line(stream)?;
         let request_line = String::from_utf8_lossy(&request_line);
-        let path = request_line.split_whitespace().nth(1)?.to_string();
+        let mut words = request_line.split_whitespace();
+        let method = words.next()?.to_string();
+        let path = words.next()?.to_string();
         let mut range = None;
+        let mut headers = Vec::new();
         while let Some(header) = read_http_line(stream) {
             if header.is_empty() {
                 break;
             }
             let header = String::from_utf8_lossy(&header);
-            if let Some((name, value)) = header.split_once(':')
-                && name.eq_ignore_ascii_case("range")
-                && let Some(bytes) = value.trim().strip_prefix("bytes=")
+            let Some((name, value)) = header.split_once(':') else {
+                continue;
+            };
+            let (name, value) = (name.trim().to_string(), value.trim().to_string());
+            if name.eq_ignore_ascii_case("range")
+                && let Some(bytes) = value.strip_prefix("bytes=")
             {
                 range = bytes.split('-').next().and_then(|n| n.parse().ok());
             }
+            headers.push((name, value));
         }
-        Some(ServerRequest { path, range })
+        Some(ServerRequest {
+            method,
+            path,
+            range,
+            headers,
+        })
     }
 
     fn write_response(
@@ -1865,6 +2379,431 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(buf, data);
+    }
+
+    /// Forward one proxied plain-HTTP request to its absolute-URI target and
+    /// relay the reply, recording the request target the proxy saw.
+    fn serve_forwarding_proxy(
+        request: &ServerRequest,
+        client: &mut TcpStream,
+        seen: &Arc<Mutex<Vec<String>>>,
+    ) {
+        seen.lock().unwrap().push(request.path.clone());
+        let target = HttpUrl::parse(&request.path).unwrap();
+        let mut upstream = TcpStream::connect((target.host.as_str(), target.port)).unwrap();
+        let range = request
+            .range
+            .map(|start| format!("Range: bytes={start}-\r\n"))
+            .unwrap_or_default();
+        write!(
+            upstream,
+            "GET {} HTTP/1.1\r\nHost: {}\r\n{range}Connection: close\r\n\r\n",
+            target.path, target.authority
+        )
+        .unwrap();
+        std::io::copy(&mut upstream, client).unwrap();
+    }
+
+    #[test]
+    fn proxy_forwards_plain_http() {
+        const DATA: &[u8] = b"served through the proxy";
+        let origin = TestServer::start(|request, stream| serve_range(request, stream, DATA));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let proxy_seen = Arc::clone(&seen);
+        let proxy = TestServer::start(move |request, stream| {
+            serve_forwarding_proxy(request, stream, &proxy_seen)
+        });
+
+        // An explicit empty no_proxy keeps a no_proxy environment variable
+        // from bypassing the proxy for the loopback servers.
+        let mut io = HttpIo::open_with_options(
+            &origin.url("/data"),
+            HttpOptions::default()
+                .with_proxy(proxy.url(""))
+                .with_no_proxy(""),
+        )
+        .unwrap();
+        assert_eq!(read_to_end(&mut io), DATA);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], format!("http://{}/data", origin.addr));
+        assert_eq!(proxy.connections(), 1);
+        assert_eq!(origin.connections(), 1);
+    }
+
+    #[test]
+    fn proxy_tunnels_https_with_connect() {
+        const DATA: &[u8] = b"tls through the tunnel";
+        let cert = test_certificate(&["localhost"]);
+        let origin = TlsTestServer::start(tls_server_config(&cert), |request, stream| {
+            serve_range(request, stream, DATA)
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let proxy_seen = Arc::clone(&seen);
+        let proxy = TestServer::start(move |request, client| {
+            proxy_seen
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", request.method, request.path));
+            assert_eq!(request.method, "CONNECT");
+            let mut upstream = TcpStream::connect(request.path.as_str()).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            let mut client_reader = client.try_clone().unwrap();
+            let mut upstream_writer = upstream.try_clone().unwrap();
+            let pump = thread::spawn(move || {
+                let _ = std::io::copy(&mut client_reader, &mut upstream_writer);
+            });
+            let _ = std::io::copy(&mut upstream, client);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            let _ = pump.join();
+        });
+
+        // A CA file instead of `insecure` proves TLS verification runs end to
+        // end inside the tunnel.
+        let ca = TempCaFile::new("proxy-tunnel", &cert.pem);
+        let mut io = HttpIo::open_with_options(
+            &origin.url("/secret"),
+            HttpOptions::default()
+                .with_ca_file(ca.path())
+                .with_proxy(proxy.url(""))
+                .with_no_proxy(""),
+        )
+        .unwrap();
+        assert_eq!(read_to_end(&mut io), DATA);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], format!("CONNECT localhost:{}", origin.addr.port()));
+    }
+
+    #[test]
+    fn proxy_connect_rejection_is_reported() {
+        let proxy = TestServer::start(|_request, stream| {
+            stream
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .unwrap();
+        });
+        let err = HttpIo::open_with_options(
+            "https://origin.test/x",
+            HttpOptions::insecure().with_proxy(proxy.url("")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
+    }
+
+    #[test]
+    fn no_proxy_bypasses_the_proxy() {
+        const DATA: &[u8] = b"direct, not proxied";
+        let origin = TestServer::start(|request, stream| serve_range(request, stream, DATA));
+        // Any connection here would make the request fail: the handler
+        // answers nothing.
+        let proxy = TestServer::start(|_request, _stream| {});
+        let options = HttpOptions::default()
+            .with_proxy(proxy.url(""))
+            .with_no_proxy("127.0.0.1");
+        let mut io = HttpIo::open_with_options(&origin.url("/direct"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), DATA);
+        assert_eq!(proxy.connections(), 0);
+    }
+
+    #[test]
+    fn url_query_selects_proxy_and_strips_parameter() {
+        const DATA: &[u8] = b"query proxy";
+        let origin_paths = Arc::new(Mutex::new(Vec::new()));
+        let origin_paths_thread = Arc::clone(&origin_paths);
+        let origin = TestServer::start(move |request, stream| {
+            origin_paths_thread
+                .lock()
+                .unwrap()
+                .push(request.path.clone());
+            serve_range(request, stream, DATA)
+        });
+        let proxy_seen = Arc::new(Mutex::new(Vec::new()));
+        let proxy_seen_thread = Arc::clone(&proxy_seen);
+        let proxy = TestServer::start(move |request, stream| {
+            serve_forwarding_proxy(request, stream, &proxy_seen_thread)
+        });
+
+        // Percent-encoded proxy URL proves query values are decoded.
+        let encoded_proxy = proxy.url("").replace(':', "%3A");
+        let url = origin.url(&format!("/data?x=1&http_proxy={encoded_proxy}"));
+        let mut io =
+            HttpIo::open_with_options(&url, HttpOptions::default().with_no_proxy("")).unwrap();
+        assert_eq!(read_to_end(&mut io), DATA);
+
+        let origin_paths = origin_paths.lock().unwrap();
+        assert_eq!(origin_paths.len(), 1);
+        assert_eq!(origin_paths[0], "/data?x=1");
+        assert_eq!(proxy_seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn proxy_query_parameter_is_parsed_and_removed() {
+        let mut url =
+            HttpUrl::parse("http://origin.test/a?x=1&http_proxy=http%3A%2F%2Fproxy.test%3A99&y=2")
+                .unwrap();
+        assert_eq!(
+            take_http_proxy_query(&mut url).as_deref(),
+            Some("http://proxy.test:99")
+        );
+        assert_eq!(url.path, "/a?x=1&y=2");
+
+        let mut url =
+            HttpUrl::parse("http://origin.test/a?http_proxy=http://proxy.test:99").unwrap();
+        assert_eq!(
+            take_http_proxy_query(&mut url).as_deref(),
+            Some("http://proxy.test:99")
+        );
+        assert_eq!(url.path, "/a");
+
+        let mut url = HttpUrl::parse("http://origin.test/a?x=1").unwrap();
+        assert_eq!(take_http_proxy_query(&mut url), None);
+        assert_eq!(url.path, "/a?x=1");
+    }
+
+    #[test]
+    fn proxy_selection_uses_scheme_env_and_no_proxy() {
+        let env = ProxyEnv {
+            http_proxy: Some("http://proxy.test:8080".into()),
+            https_proxy: Some("http://tls-proxy.test:8443".into()),
+            no_proxy: Some("example.com, .internal".into()),
+        };
+        let http = HttpUrl::parse("http://origin.test/file").unwrap();
+        let proxy = select_proxy(&http, None, None, &env).unwrap().unwrap();
+        assert_eq!(
+            proxy,
+            ProxyTarget {
+                host: "proxy.test".into(),
+                port: 8080
+            }
+        );
+
+        let https = HttpUrl::parse("https://origin.test/file").unwrap();
+        assert_eq!(
+            select_proxy(&https, None, None, &env)
+                .unwrap()
+                .unwrap()
+                .port,
+            8443
+        );
+        // https falls back to http_proxy like FFmpeg when https_proxy is unset.
+        let fallback = ProxyEnv {
+            https_proxy: None,
+            ..env.clone()
+        };
+        assert_eq!(
+            select_proxy(&https, None, None, &fallback)
+                .unwrap()
+                .unwrap()
+                .port,
+            8080
+        );
+
+        // no_proxy bypasses both the environment and an explicit proxy.
+        let bypass = HttpUrl::parse("http://sub.example.com/file").unwrap();
+        assert!(select_proxy(&bypass, None, None, &env).unwrap().is_none());
+        assert!(
+            select_proxy(&bypass, Some("http://proxy.test:1"), None, &env)
+                .unwrap()
+                .is_none()
+        );
+        // An explicit no_proxy overrides the environment list.
+        assert!(
+            select_proxy(&bypass, None, Some("other.test"), &env)
+                .unwrap()
+                .is_some()
+        );
+
+        // An explicit option wins over the environment.
+        assert_eq!(
+            select_proxy(&http, Some("http://explicit.test:9"), None, &env)
+                .unwrap()
+                .unwrap()
+                .port,
+            9
+        );
+
+        // Non-http proxy URLs are ignored (FFmpeg only accepts http://).
+        let socks = ProxyEnv {
+            http_proxy: Some("socks5://proxy.test:1080".into()),
+            ..Default::default()
+        };
+        assert!(select_proxy(&http, None, None, &socks).unwrap().is_none());
+    }
+
+    #[test]
+    fn no_proxy_patterns_match_domains() {
+        assert!(host_matches_no_proxy(Some("*"), "anything.test"));
+        assert!(host_matches_no_proxy(Some("example.com"), "example.com"));
+        assert!(host_matches_no_proxy(
+            Some("example.com"),
+            "sub.example.com"
+        ));
+        assert!(host_matches_no_proxy(
+            Some(".example.com"),
+            "deep.sub.example.com"
+        ));
+        assert!(host_matches_no_proxy(Some("*.example.com"), "example.com"));
+        assert!(host_matches_no_proxy(Some("a.test b.test"), "b.test"));
+        assert!(host_matches_no_proxy(Some("127.0.0.1"), "127.0.0.1"));
+        assert!(!host_matches_no_proxy(
+            Some("example.com"),
+            "notexample.com"
+        ));
+        assert!(!host_matches_no_proxy(Some("example.com"), "example.org"));
+        assert!(!host_matches_no_proxy(None, "example.com"));
+    }
+
+    #[test]
+    fn set_cookie_is_echoed_on_redirect() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            if req.path == "/start" {
+                write_response(
+                    stream,
+                    "302 Found",
+                    &[
+                        ("Location", "/protected".to_string()),
+                        ("Set-Cookie", "session=abc123; Path=/".to_string()),
+                        ("Content-Length", "0".to_string()),
+                    ],
+                    b"",
+                );
+            } else {
+                *recorded.lock().unwrap() = req.header("Cookie").map(str::to_string);
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[
+                        ("Content-Length", "2".to_string()),
+                        ("Connection", "close".to_string()),
+                    ],
+                    b"ok",
+                );
+            }
+        });
+
+        let mut io = HttpIo::open(&server.url("/start")).unwrap();
+        assert_eq!(read_to_end(&mut io), b"ok");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("session=abc123"),
+            "the redirected request must echo the captured Set-Cookie"
+        );
+    }
+
+    #[test]
+    fn cookies_option_is_sent() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.header("Cookie").map(str::to_string);
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default().with_cookies("a=1; b=2");
+        let mut io = HttpIo::open_with_options(&server.url("/x"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("a=1; b=2"));
+    }
+
+    #[test]
+    fn custom_headers_are_sent_and_override_defaults() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.headers.clone();
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default()
+            .with_headers("X-Test: one\r\nX-Other: two\r\nUser-Agent: custom-agent")
+            .with_user_agent("ignored-agent");
+        let mut io = HttpIo::open_with_options(&server.url("/headers"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+
+        let headers = seen.lock().unwrap();
+        let values = |name: &str| -> Vec<String> {
+            headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert_eq!(values("X-Test"), ["one"]);
+        assert_eq!(values("X-Other"), ["two"]);
+        // The custom User-Agent replaces the built-in one instead of
+        // duplicating it, like FFmpeg's has_header() checks.
+        assert_eq!(values("User-Agent"), ["custom-agent"]);
+    }
+
+    #[test]
+    fn user_agent_option_overrides_default() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let server = TestServer::start(move |req, stream| {
+            *recorded.lock().unwrap() = req.header("User-Agent").map(str::to_string);
+            write_response(
+                stream,
+                "200 OK",
+                &[
+                    ("Content-Length", "0".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let options = HttpOptions::default().with_user_agent("oxmpeg-test/1.0");
+        let mut io = HttpIo::open_with_options(&server.url("/ua"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("oxmpeg-test/1.0"));
+    }
+
+    #[test]
+    fn rejects_header_injection() {
+        let server = TestServer::start(|_req, stream| {
+            write_response(
+                stream,
+                "200 OK",
+                &[("Content-Length", "0".to_string())],
+                b"",
+            );
+        });
+        let url = server.url("/x");
+        let cases = [
+            HttpOptions::default().with_cookies("a=b\r\nX-Evil: 1"),
+            HttpOptions::default().with_cookies("a=b\rc"),
+            HttpOptions::default().with_cookies("a=b\nc"),
+            HttpOptions::default().with_headers("X-Test: a\rb"),
+            HttpOptions::default().with_headers("X-Test: a\r\nNo Colon"),
+            HttpOptions::default().with_headers(": empty-name"),
+            HttpOptions::default().with_user_agent("ua\r\nX-Evil: 1"),
+            HttpOptions::default().with_user_agent("ua\nX-Evil: 1"),
+        ];
+        for options in cases {
+            let err = HttpIo::open_with_options(&url, options).unwrap_err();
+            assert_eq!(err, Error::InvalidArgument);
+        }
     }
 
     #[test]

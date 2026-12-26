@@ -19,9 +19,9 @@ use oxmpeg_format::registry::{
     DemuxerFactory, MuxerFactory, find_muxer_by_name, guess_muxer_by_extension, muxers,
 };
 
-use crate::crc::page_crc;
+use crate::crc::{ogg_crc_reference, page_crc};
 use crate::demuxer::OggDemuxerFactory;
-use crate::muxer::{OggMuxer, OggMuxerFactory, opus_headers, vorbis_headers};
+use crate::muxer::{OggMuxer, OggMuxerFactory, opus_headers, speex_headers, vorbis_headers};
 use crate::page::{PAGE_FLAG_BOS, PAGE_FLAG_CONT, PAGE_FLAG_EOS};
 use crate::vorbis_parser::VorbisParser;
 
@@ -253,7 +253,17 @@ fn parse_pages(data: &[u8]) -> Vec<ParsedPage> {
 
         let mut raw = data[at..at + 27 + nsegs + body_len].to_vec();
         raw[22..26].fill(0);
+        // FFmpeg interprets the four CRC bytes big-endian, while the Ogg
+        // specification stores the standard CRC little-endian. Both must
+        // hold; the second check uses a bit-by-bit implementation written
+        // from the specification rather than this crate's table.
         assert_eq!(page_crc(&raw), crc, "CRC mismatch on page {sequence}");
+        let stored_le = u32::from_le_bytes(data[at + 22..at + 26].try_into().unwrap());
+        assert_eq!(
+            ogg_crc_reference(&raw),
+            stored_le,
+            "spec CRC mismatch on page {sequence}"
+        );
 
         pages.push(ParsedPage {
             flags,
@@ -1034,6 +1044,234 @@ fn ffmpeg_flac_remux_round_trip() {
             .collect::<Vec<_>>()
     );
 }
+/// Pull every available encoded packet out of `encoder`.
+fn drain_encoder(encoder: &mut dyn oxmpeg_codec::encoder::Encoder, packets: &mut Vec<Packet>) {
+    loop {
+        match encoder.receive_packet() {
+            Ok(pkt) => packets.push(pkt),
+            Err(Error::Again | Error::Eof) => break,
+            Err(e) => panic!("encoder error: {e}"),
+        }
+    }
+}
+
+/// End-to-end FLAC in Ogg: a WAV file is demuxed to raw PCM, re-encoded with
+/// the native FLAC encoder and muxed into Ogg FLAC (RFC 5334 mapping).
+/// The result is demuxed again and the FLAC payload decoded with the native
+/// FLAC decoder; the PCM must be bit-identical to the WAV source. ffmpeg is
+/// asked to decode the same file as an independent reference.
+#[test]
+fn flac_wav_to_ogg_native_e2e() {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_codec::encoder::EncoderBuilder;
+    use oxmpeg_codec::registry::find_encoder;
+    use oxmpeg_core::buffer::Buffer;
+    use oxmpeg_core::frame::{Frame, FramePlane};
+    use oxmpeg_core::sample_format::SampleFormat;
+    use oxmpeg_format::context::InputContext;
+    // Link the registrations this pipeline needs.
+    use oxmpeg_codec_flac_native as _;
+    use oxmpeg_encoder_flac as _;
+    use oxmpeg_format_wav as _;
+
+    const RATE: u32 = 44_100;
+    const CHANNELS: usize = 2;
+    const FRAMES: usize = RATE as usize / 2; // 0.5 s
+
+    // Deterministic stereo signal: 440 Hz plus a quieter 1.2 kHz harmonic on
+    // the left, 660 Hz on the right.
+    let mut samples = Vec::with_capacity(FRAMES * CHANNELS);
+    for i in 0..FRAMES {
+        let t = i as f64 / RATE as f64;
+        let left = 0.6 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+            + 0.2 * (2.0 * std::f64::consts::PI * 1200.0 * t).sin();
+        let right = 0.5 * (2.0 * std::f64::consts::PI * 660.0 * t).sin();
+        samples.push((left * 32767.0) as i16);
+        samples.push((right * 32767.0) as i16);
+    }
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-ogg-flac-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("source.wav");
+    let ogg = dir.join("encoded.oga");
+
+    // 16-bit stereo WAV: header plus the little-endian samples.
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * CHANNELS as u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&((CHANNELS as u16) * 2).to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for s in &samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&wav, &bytes).unwrap();
+
+    // WAV demux -> native FLAC encode. The WAV demuxer hands out the raw
+    // 16-bit PCM packets, so they are wrapped as audio frames directly.
+    let mut input = InputContext::open(wav.to_str().unwrap()).unwrap();
+    let in_params = input.streams[0].codec_params.clone();
+    assert_eq!(in_params.codec_id, CodecId::PcmS16le);
+
+    let mut builder = EncoderBuilder::new(CodecId::Flac, MediaType::Audio);
+    builder.sample_rate = RATE;
+    builder.channel_layout = in_params.channel_layout.clone();
+    builder.sample_format = SampleFormat::S16;
+    builder.time_base = Rational::new(1, RATE as i32);
+    let mut encoder = find_encoder(CodecId::Flac)
+        .expect("FLAC encoder registered")
+        .create(builder)
+        .expect("FLAC encoder opens");
+
+    let mut packets: Vec<Packet> = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(pkt) => {
+                let data = pkt.data.data();
+                let nb_samples = (data.len() / (CHANNELS * 2)) as u32;
+                let mut frame = Frame::new_audio(
+                    nb_samples,
+                    SampleFormat::S16,
+                    RATE,
+                    in_params.channel_layout.clone(),
+                );
+                frame.pts = pkt.pts;
+                frame.time_base = Rational::new(1, RATE as i32);
+                frame.audio_mut().unwrap().planes.push(FramePlane {
+                    buffer: Buffer::from_slice(data),
+                    offset: 0,
+                    linesize: data.len(),
+                });
+                encoder.send_frame(Some(&frame)).unwrap();
+                drain_encoder(&mut *encoder, &mut packets);
+            }
+            Err(Error::Eof) => break,
+            Err(e) => panic!("wav demux error: {e}"),
+        }
+    }
+    encoder.send_frame(None).unwrap();
+    drain_encoder(&mut *encoder, &mut packets);
+    assert!(!packets.is_empty(), "FLAC encoder emitted no packets");
+
+    // Mux the FLAC packets into Ogg.
+    let extradata = encoder.extradata().expect("FLAC STREAMINFO extradata");
+    let mut params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
+    params.extradata = extradata;
+    params.sample_rate = RATE;
+    params.channel_layout = in_params.channel_layout.clone();
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, RATE as i32);
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "21").unwrap();
+    muxer.write_header(&mut io, &[stream]).unwrap();
+    for pkt in &packets {
+        muxer.write_packet(&mut io, pkt).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let ogg_bytes = shared.lock().unwrap().clone();
+    std::fs::write(&ogg, &ogg_bytes).unwrap();
+
+    // Demux the Ogg stream back into FLAC packets.
+    let (header, demuxed) = demux_stream(ogg_bytes);
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Flac);
+    assert_eq!(header.streams[0].codec_params.sample_rate, RATE);
+    assert_eq!(header.streams[0].codec_params.extradata.len(), 34);
+    assert_eq!(
+        demuxed.len(),
+        packets.len(),
+        "Ogg mux/demux changed the packet count"
+    );
+    for (i, (a, b)) in demuxed.iter().zip(packets.iter()).enumerate() {
+        assert_eq!(
+            a.data.data(),
+            b.data.data(),
+            "Ogg mux/demux changed FLAC packet {i}"
+        );
+    }
+
+    // Native FLAC decode of the demuxed payload.
+    let mut decoder = DecoderBuilder::new(header.streams[0].codec_params.clone())
+        .open()
+        .unwrap();
+    assert_eq!(decoder.descriptor().name, "flac");
+    let mut decoded: Vec<u8> = Vec::new();
+    let collect = |decoder: &mut dyn oxmpeg_codec::decoder::Decoder, out: &mut Vec<u8>| loop {
+        match decoder.receive_frame() {
+            Ok(frame) => {
+                let audio = frame
+                    .audio()
+                    .expect("FLAC decoder produced a non-audio frame");
+                assert_eq!(audio.format, SampleFormat::S16);
+                for plane in &audio.planes {
+                    out.extend_from_slice(&plane.buffer.data()[plane.offset..]);
+                }
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(e) => panic!("flac decode error: {e}"),
+        }
+    };
+    for pkt in &demuxed {
+        decoder.send_packet(Some(pkt)).unwrap();
+        collect(&mut *decoder, &mut decoded);
+    }
+    decoder.send_packet(None).unwrap();
+    collect(&mut *decoder, &mut decoded);
+
+    let source_pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    assert_eq!(decoded.len(), source_pcm.len(), "decoded PCM length");
+    assert_eq!(
+        decoded, source_pcm,
+        "decoded PCM differs from the WAV source"
+    );
+
+    // Independent reference: ffmpeg decodes our Ogg FLAC to the same PCM.
+    let mut ffmpeg_checked = false;
+    if let Some(ffmpeg) = find_program("ffmpeg") {
+        ffmpeg_checked = true;
+        let out = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-i",
+                ogg.to_str().unwrap(),
+                "-f",
+                "s16le",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+        assert!(
+            out.status.success(),
+            "ffmpeg could not decode our Ogg FLAC: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout.len(), source_pcm.len(), "ffmpeg PCM length");
+        assert_eq!(
+            out.stdout, source_pcm,
+            "ffmpeg decoded PCM differs from the WAV source"
+        );
+    }
+    eprintln!(
+        "flac_wav_to_ogg_native_e2e: {} frames, {} FLAC packets, {} PCM bytes, \
+         native decode == source, ffmpeg reference checked: {ffmpeg_checked}",
+        FRAMES,
+        packets.len(),
+        source_pcm.len()
+    );
+}
+
 #[test]
 fn rejects_bad_streams_and_bad_extradata() {
     let (io, _) = MemoryIo::new();
@@ -1081,4 +1319,81 @@ fn factory_descriptor_and_registration() {
         Some("ogg")
     );
     assert!(muxers().any(|f| f.descriptor().name == "ogg"));
+
+    // The `spx` alias selects the same Ogg muxer for Speex streams.
+    assert_eq!(
+        guess_muxer_by_extension("spx").map(|f| f.descriptor().name),
+        Some("spx")
+    );
+    assert_eq!(
+        find_muxer_by_name("spx").map(|f| f.descriptor().audio_codec),
+        Some(CodecId::Speex)
+    );
+}
+
+#[test]
+fn speex_headers_are_synthesized_and_round_trip() {
+    let metadata = oxmpeg_core::metadata::Metadata::new();
+    let (headers, rate, packet_size) = speex_headers(&[], 8000, 1, 15_000, &metadata).unwrap();
+    assert_eq!(rate, 8000);
+    assert_eq!(packet_size, 160);
+    assert_eq!(headers.len(), 2);
+    assert_eq!(&headers[0][..8], b"Speex   ");
+    assert_eq!(
+        u32::from_le_bytes(headers[0][36..40].try_into().unwrap()),
+        8000
+    );
+    // extra_headers is forced to zero.
+    assert_eq!(
+        u32::from_le_bytes(headers[0][68..72].try_into().unwrap()),
+        0
+    );
+
+    // An existing head is preserved; only extra_headers is cleared, and
+    // whatever follows the 80-byte head is reused as the tag packet.
+    let mut ext = headers[0].clone();
+    ext[68..72].copy_from_slice(&7u32.to_le_bytes());
+    ext.extend_from_slice(b"tags");
+    let (h2, _, _) = speex_headers(&ext, 8000, 1, 0, &metadata).unwrap();
+    assert_eq!(h2[0], headers[0]);
+    assert_eq!(h2[1], b"tags");
+
+    let payloads = [vec![1u8; 38], vec![2u8; 38]];
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "77").unwrap();
+    muxer
+        .write_header(&mut io, &[stream(CodecId::Speex, headers[0].clone(), 8000)])
+        .unwrap();
+    for (i, data) in payloads.iter().enumerate() {
+        let mut packet = Packet::from_slice(data);
+        packet.pts = i as i64 * 160;
+        packet.duration = 160;
+        muxer.write_packet(&mut io, &packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let bytes = shared.lock().unwrap().clone();
+
+    let pages = parse_pages(&bytes);
+    assert_eq!(pages[0].flags, PAGE_FLAG_BOS);
+    assert_eq!(pages[1].granule, 0);
+    let last = pages.last().unwrap();
+    assert_eq!(last.flags, PAGE_FLAG_EOS);
+    // Two 160-sample packets at 8 kHz: granule counts decoded samples.
+    assert_eq!(last.granule, 320);
+
+    let (header, packets) = demux_stream(bytes);
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Speex);
+    assert_eq!(header.streams[0].codec_params.sample_rate, 8000);
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.data.data().to_vec())
+            .collect::<Vec<_>>(),
+        payloads
+    );
+    assert!(packets.iter().all(|p| p.duration == 160));
 }

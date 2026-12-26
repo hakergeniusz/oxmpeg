@@ -103,9 +103,6 @@ impl SymbolEncoder {
     }
 
     /// Code symbol `s` and adapt `cdf` exactly like the decoder will.
-    // Exercised by the round-trip tests; used by tile coding once residuals
-    // (and therefore adaptive CDFs) land.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn symbol_with_update(&mut self, s: usize, cdf: &mut [u16]) {
         self.symbol(s, cdf);
         update_cdf(cdf, s);
@@ -150,7 +147,6 @@ impl SymbolEncoder {
 
 /// Adapt `cdf` after coding symbol `s`, mirroring the specification's
 /// `update_cdf` (and hence dav1d's decoder-side update exactly).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_cdf(cdf: &mut [u16], s: usize) {
     let n = cdf.len() - 1;
     let count = cdf[n];

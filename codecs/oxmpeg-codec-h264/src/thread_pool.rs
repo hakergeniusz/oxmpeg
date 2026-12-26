@@ -39,7 +39,7 @@ pub(crate) struct SliceWorkUnit {
     pub cur_l1_ref_dpb: Vec<usize>,
     pub col: crate::mb::ColPic,
     pub dct: crate::mb::DirectCtx,
-    pub implicit_weight: Vec<Vec<i32>>,
+    pub implicit_weight: Vec<Vec<[i32; 2]>>,
     pub cur_poc: i32,
     /// Field POCs of the current picture (FFmpeg H264Picture.field_poc).
     pub cur_field_poc: [i32; 2],

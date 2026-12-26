@@ -17,6 +17,11 @@ info and main-data writing.
   sample rate, padding bit, channel mode) and MPEG-1 side info
   (32 bytes stereo, 17 mono).
 - Polyphase analysis + 18-point MDCT per granule, long blocks.
+- Joint stereo: an intensity-stereo region above 8 kHz (per-band panning
+  positions; the right channel is rebuilt from the left one) with a
+  least-squares fit test, and M/S as the fallback for frames where intensity
+  does not fit.  `mode_extension` carries the choice; the two are never
+  combined in one frame.
 - Huffman coding with the standard Layer III tables (all 15 code tables plus
   the quad tables), chosen per unit by cost; canonical code assignment matches
   `ff_vlc_init_from_lengths`.
@@ -37,7 +42,9 @@ info and main-data writing.
   matched exactly against the reference IMDCT. `Mpa3Encoder::set_mdct_gain`
   is the tuning hook for that work.
 - No short blocks / window switching (block_type 2, mixed blocks).
-- No joint stereo (MS / intensity), stereo is independent.
+- The joint-stereo decisions are heuristic: no masking model weighs the
+  M/S or intensity error against the saved bits, and the 8 kHz intensity
+  floor is a fixed constant tuned at 128 kbit/s.
 - No bit reservoir (`main_data_begin` is always 0), so each frame is limited
   to its own main data.
 - MPEG-2 / MPEG-2.5 LSF (22.05/24/16 kHz and below) are rejected.

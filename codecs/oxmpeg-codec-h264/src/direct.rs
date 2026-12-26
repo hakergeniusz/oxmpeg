@@ -981,3 +981,721 @@ pub fn init_direct_ref(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mvpred::NeighborInfo;
+    use crate::pps::Pps;
+    use crate::sps::Sps;
+
+    /// Minimal 4:2:0 8-bit frame context, mirroring conceal.rs's helper.
+    fn test_fdc(mb_width: u32, mb_height: u32) -> FrameDecodeContext {
+        let sps = Sps {
+            mb_width,
+            mb_height,
+            chroma_format_idc: 1,
+            ..Sps::default()
+        };
+        let pps = Pps {
+            pps_id: 0,
+            sps_id: 0,
+            bit_depth_luma: 8,
+            entropy_coding_mode_flag: false,
+            bottom_field_pic_order_in_frame_present: false,
+            num_slice_groups: 1,
+            fmo: Default::default(),
+            num_ref_idx_l0_default_active: 1,
+            num_ref_idx_l1_default_active: 1,
+            weighted_pred_flag: false,
+            weighted_bipred_idc: 0,
+            pic_init_qp: 26,
+            pic_init_qs: 26,
+            chroma_qp_index_offset: [0, 0],
+            chroma_qp_table: [crate::tables::CHROMA_QP_TABLE; 2].map(|row| {
+                let mut table = [0u8; crate::tables::QP_MAX_NUM + 1];
+                table[..row.len()].copy_from_slice(&row);
+                table
+            }),
+            deblocking_filter_parameters_present: true,
+            constrained_intra_pred: false,
+            redundant_pic_cnt_present: false,
+            transform_8x8_mode: false,
+            scaling_matrix4: [[16; 16]; 6],
+            scaling_matrix8: [[16; 64]; 6],
+            scaling_matrix_present: false,
+        };
+        FrameDecodeContext::new(&sps, &pps, None)
+    }
+
+    /// Frame context with the colocated picture arrays a temporal-direct test
+    /// needs: a 2x2 MB picture, all colocated MBs 16x16 inter, refs unset.
+    fn temporal_ctx() -> FrameDecodeContext {
+        let mut fdc = test_fdc(2, 2);
+        fdc.col.mb_kind = vec![MBK_16X16; 4];
+        fdc.col.raw_l0 = vec![-1; 16];
+        fdc.col.raw_l1 = vec![-1; 16];
+        fdc.col.mv_l0 = vec![[0, 0]; 16];
+        fdc.col.mv_l1 = vec![[0, 0]; 16];
+        fdc
+    }
+
+    // -- small helpers ------------------------------------------------------
+
+    #[test]
+    fn mid_pred_returns_median() {
+        assert_eq!(mid_pred(1, 5, 3), 3);
+        assert_eq!(mid_pred(5, 1, 3), 3);
+        assert_eq!(mid_pred(2, 2, 2), 2);
+        assert_eq!(mid_pred(-5, 0, 10), 0);
+        assert_eq!(mid_pred(i16::MIN, 0, i16::MAX), 0);
+    }
+
+    #[test]
+    fn clip_helpers_match_av_clip() {
+        assert_eq!(clip_int8(-1000), -128);
+        assert_eq!(clip_int8(1000), 127);
+        assert_eq!(clip_int8(-7), -7);
+        assert_eq!(clip_intp2_10(-2000), -1024);
+        assert_eq!(clip_intp2_10(2000), 1023);
+        assert_eq!(clip_intp2_10(77), 77);
+    }
+
+    #[test]
+    fn fill_2x2_maps_8x8_to_four_4x4_blocks() {
+        let mut out = [([0i16; 2], -1i8, [0i16; 2], -1i8); 16];
+        fill_2x2(&mut out, 0, [1, 2], 3, [4, 5], 6);
+        for idx in [0usize, 1, 4, 5] {
+            assert_eq!(out[idx], ([1, 2], 3, [4, 5], 6));
+        }
+        fill_2x2(&mut out, 3, [7, 8], 9, [10, 11], 12);
+        for idx in [10usize, 11, 14, 15] {
+            assert_eq!(out[idx], ([7, 8], 9, [10, 11], 12));
+        }
+        // Untouched blocks keep their previous value.
+        assert_eq!(out[2], ([0, 0], -1, [0, 0], -1));
+    }
+
+    #[test]
+    fn map_ref_handles_negative_and_out_of_range() {
+        let mut map = [0i32; 48];
+        for (i, v) in map.iter_mut().enumerate() {
+            *v = i as i32;
+        }
+        // A negative colocated ref maps to list-0 entry 0 (FFmpeg reads map[0]
+        // for LIST_NOT_USED through the unsigned index arithmetic).
+        assert_eq!(map_ref(&map, -1, 0), 0);
+        assert_eq!(map_ref(&map, 5, 0), 5);
+        assert_eq!(map_ref(&map, 5, 16), 21);
+        // Malformed input clamps instead of reading out of bounds.
+        assert_eq!(map_ref(&map, 127, 16), 47);
+    }
+
+    #[test]
+    fn scale_at_defaults_to_256_out_of_range() {
+        let mut dsf = [0i32; 32];
+        dsf[3] = 192;
+        assert_eq!(scale_at(&dsf, 3), 192);
+        assert_eq!(scale_at(&dsf, -1), 0); // max(0) -> index 0
+        assert_eq!(scale_at(&dsf, 99), 256);
+    }
+
+    #[test]
+    fn mvpred_median_uses_majority_then_single_match() {
+        let n = NeighborInfo {
+            mv_a: [20, 2],
+            ref_a: 2,
+            a_avail: true,
+            mv_b: [10, 1],
+            ref_b: 1,
+            b_avail: true,
+            mv_c: [7, 7],
+            ref_c: 0,
+            c_avail: true,
+        };
+        // Only C matches ref 0 -> C's MV.
+        assert_eq!(mvpred_median(&n, 0), [7, 7]);
+        // Only B matches ref 1 -> B's MV.
+        assert_eq!(mvpred_median(&n, 1), [10, 1]);
+        // All match ref 2 -> median of A/B/C.
+        let all = NeighborInfo {
+            ref_a: 2,
+            ref_b: 2,
+            ref_c: 2,
+            ..n
+        };
+        assert_eq!(mvpred_median(&all, 2), [10, 2]);
+    }
+
+    // -- get_scale_factor (spec 8.4.1.2.3) ---------------------------------
+
+    #[test]
+    fn get_scale_factor_zero_td_returns_256() {
+        // td = poc1 - poc0 == 0: no temporal distance, identity scale.
+        assert_eq!(get_scale_factor(4, 6, 6, false), 256);
+    }
+
+    #[test]
+    fn get_scale_factor_long_ref_returns_256() {
+        assert_eq!(get_scale_factor(4, 6, 2, true), 256);
+    }
+
+    #[test]
+    fn get_scale_factor_matches_tb_tx_formula() {
+        // td = 6-2 = 4, tb = 4-2 = 2, tx = (16384+2)/4 = 4096,
+        // ds = (2*4096+32) >> 6 = 128.
+        assert_eq!(get_scale_factor(4, 6, 2, false), 128);
+        // tb = 6: (6*4096+32)>>6 = 384.
+        assert_eq!(get_scale_factor(8, 6, 2, false), 384);
+        // Negative td mirrors the scale: poc0=6, poc1=2, poc=4.
+        // td = -4, tb = -2, tx = -4096, ds = ((-2)*-4096+32)>>6 = 128.
+        assert_eq!(get_scale_factor(4, 2, 6, false), 128);
+    }
+
+    #[test]
+    fn get_scale_factor_clips_tb_to_int8() {
+        // tb is clipped to 127: tx = 16384, ds = (127*16384+32)>>6 = 32512,
+        // then clipped to the int10 range 1023.
+        assert_eq!(get_scale_factor(1000, 1, 0, false), 1023);
+        // tb = 127 with negative td: tx = -16384 -> ds = -32512 -> -1024.
+        assert_eq!(get_scale_factor(1000, -1, 0, false), -1024);
+    }
+
+    // -- init_direct_ref (ff_h264_direct_ref_list_init / dist_scale_factor) --
+
+    #[test]
+    fn init_col_parity_picks_nearer_colocated_field() {
+        let col = ColPic {
+            field_poc: [10, 20],
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 3,
+            ..DirectCtx::default()
+        };
+        // |10-12| = 2 < |20-12| = 8 -> top field (0).
+        init_direct_ref(&col, &mut dct, false, true, true, 12, 1, 1);
+        assert_eq!(dct.col_parity, 0);
+
+        let mut dct = DirectCtx {
+            picture_structure: 3,
+            ..DirectCtx::default()
+        };
+        // |10-18| = 8 >= |20-18| = 2 -> bottom field (1).
+        init_direct_ref(&col, &mut dct, false, true, true, 18, 1, 1);
+        assert_eq!(dct.col_parity, 1);
+
+        let mut dct = DirectCtx {
+            picture_structure: 3,
+            ..DirectCtx::default()
+        };
+        // Tie (5 == 5): FFmpeg's >= keeps parity 1.
+        init_direct_ref(&col, &mut dct, false, true, true, 15, 1, 1);
+        assert_eq!(dct.col_parity, 1);
+    }
+
+    #[test]
+    fn init_col_parity_defaults_to_bottom_when_field_pocs_unavailable() {
+        let col = ColPic {
+            field_poc: [i32::MAX, i32::MAX],
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 3,
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, true, 0, 1, 1);
+        assert_eq!(dct.col_parity, 1);
+    }
+
+    #[test]
+    fn init_col_fieldoff_for_opposite_parity_field_ref() {
+        let col = ColPic {
+            reference: 2, // bottom field
+            mbaff: false,
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 1, // top field
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, true, 0, 0, 0);
+        assert_eq!(dct.col_fieldoff, 1); // 2 * 2 - 3
+
+        // Same parity: no offset.
+        let col = ColPic {
+            reference: 1,
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 1,
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, true, 0, 0, 0);
+        assert_eq!(dct.col_fieldoff, 0);
+
+        // MBAFF colocated picture: the offset does not apply.
+        let col = ColPic {
+            reference: 2,
+            mbaff: true,
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 1,
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, true, 0, 0, 0);
+        assert_eq!(dct.col_fieldoff, 0);
+    }
+
+    #[test]
+    fn init_dist_scale_factor_matches_spec() {
+        let col = ColPic {
+            poc: 6,
+            field_poc: [i32::MAX, i32::MAX],
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            l0_poc: vec![2],
+            l0_long: vec![false],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, false, 4, 1, 1);
+        // get_scale_factor(4, 6, 2): td=4, tb=2 -> 128.
+        assert_eq!(dct.dist_scale_factor[0], 128);
+    }
+
+    #[test]
+    fn init_dist_scale_factor_field_variants_and_parity_swap() {
+        let col = ColPic {
+            poc: 6,
+            field_poc: [6, 10],
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            cur_field_poc: [4, 8],
+            l0_poc: vec![2],
+            l0_field_poc: vec![[2, 6]],
+            l0_long: vec![false],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, true, true, false, 4, 1, 1);
+        // Frame view: get(4, 6, 2) -> 128.
+        assert_eq!(dct.dist_scale_factor[0], 128);
+        // Field 0 (index is i ^ field): i=0 -> [0]: get(4, 6, 2) = 128;
+        // i=1 -> [1]: get(4, 6, 6): td=0 -> 256.
+        assert_eq!(dct.dist_scale_factor_field[0][0], 128);
+        assert_eq!(dct.dist_scale_factor_field[0][1], 256);
+        // Field 1: i=0 -> [1]: get(8, 10, 2) = (6*2048+32)>>6 = 192;
+        // i=1 -> [0]: get(8, 10, 6): td=4, tb=2 -> 128.
+        assert_eq!(dct.dist_scale_factor_field[1][0], 128);
+        assert_eq!(dct.dist_scale_factor_field[1][1], 192);
+    }
+
+    #[test]
+    fn init_skips_scale_factors_for_non_b_or_spatial_slices() {
+        let col = ColPic {
+            poc: 6,
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            l0_poc: vec![2],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, false, false, 4, 1, 1);
+        assert_eq!(dct.dist_scale_factor[0], 0);
+
+        let mut dct = DirectCtx {
+            l0_poc: vec![2],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, true, 4, 1, 1);
+        assert_eq!(dct.dist_scale_factor[0], 0);
+    }
+
+    #[test]
+    fn init_colmap_frame_view_maps_encoded_pocs() {
+        let col = ColPic {
+            ref_enc_l0: vec![4, 8],
+            ref_enc_l1: vec![12],
+            field_poc: [i32::MAX, i32::MAX], // col_parity -> 1
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            l0_enc: vec![11, 7], // 8|3, 4|3
+            l0_poc: vec![0, 1],
+            l0_long: vec![false, false],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, false, 5, 2, 1);
+        assert_eq!(dct.map_col_to_list0[0][0], 1);
+        assert_eq!(dct.map_col_to_list0[0][1], 0);
+        // List 1 maps through the colocated L1 ref POCs (12|3 = 15): no
+        // current L0 entry matches, so the map stays zeroed.
+        assert_eq!(&dct.map_col_to_list0[1][..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn init_colmap_interlaced_field_uses_field_domain_pocs() {
+        // Frame picture of a field-coded colocated picture: interl = true,
+        // so a col POC with low bits 3 is split per field.
+        let col = ColPic {
+            ref_enc_l0: vec![7], // (7 & ~3) + rfield + 1 -> 5 / 6
+            reference: 2,
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            picture_structure: 2, // bottom field: sidx = ref1sidx = 1
+            l0_enc: vec![0, 6],
+            l0_poc: vec![0, 1],
+            l0_long: vec![false, false],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, false, true, false, 0, 2, 1);
+        // rfield 1 splits the col POC 7 into 6 and matches l0_enc[1].
+        assert_eq!(dct.map_col_to_list0[0][0], 1);
+    }
+
+    #[test]
+    fn init_colmap_mbaff_fills_field_map_with_parity_xor() {
+        let col = ColPic {
+            mbaff: true,
+            ref_enc_field_l0: [vec![5, 6], vec![5, 6]],
+            field_poc: [i32::MAX, i32::MAX], // col_parity = ref1sidx = 1
+            ..ColPic::default()
+        };
+        let mut dct = DirectCtx {
+            l0_enc: vec![0],
+            l0_enc_field: vec![6, 5], // [2*i + rfield]
+            l0_poc: vec![0],
+            l0_long: vec![false],
+            ..DirectCtx::default()
+        };
+        init_direct_ref(&col, &mut dct, true, true, false, 0, 1, 1);
+        // Field 1 map (the selected parity). rfield 0: col POC 5 matches
+        // l0_enc_field[1] -> cur_ref = 1 ^ 1 = 0 -> map[17]. rfield 1:
+        // col POC 6 matches l0_enc_field[0] -> cur_ref = 0 ^ 1 = 1 ->
+        // map[16] and (rfield == field) map[0].
+        assert_eq!(dct.map_col_to_list0_field[1][0][16], 0);
+        assert_eq!(dct.map_col_to_list0_field[1][0][17], 0);
+        assert_eq!(dct.map_col_to_list0_field[1][0][18], 1);
+        assert_eq!(dct.map_col_to_list0_field[1][0][19], 1);
+        assert_eq!(dct.map_col_to_list0_field[1][0][0], 0);
+        assert_eq!(dct.map_col_to_list0_field[1][0][1], 1);
+        // Field 0 map is also filled (frame_mbaff): rfield 0 vs field 0
+        // writes map[0] = 1 for col POC 5.
+        assert_eq!(dct.map_col_to_list0_field[0][0][0], 1);
+        assert_eq!(dct.map_col_to_list0_field[0][0][16], 1);
+    }
+
+    // -- derive_partition (spec 8.4.1.2.2) ---------------------------------
+
+    #[test]
+    fn derive_partition_follows_colocated_mb_type() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.direct_8x8_inference_flag = true;
+        // Colocated 16x16 or intra -> B_16x16.
+        assert_eq!(derive_partition(&fdc, false, MBK_16X16, true), (true, true));
+        assert_eq!(derive_partition(&fdc, false, MBK_INTRA, true), (true, true));
+        // 16x8/8x16 colocated keeps that partition: not 16x16, still 8x8 sub.
+        assert_eq!(derive_partition(&fdc, false, MBK_16X8, true), (false, true));
+        assert_eq!(derive_partition(&fdc, false, MBK_8X16, true), (false, true));
+        // B_8x8 never derives 16x16.
+        assert_eq!(derive_partition(&fdc, true, MBK_16X16, true), (false, true));
+        // Non-single-col path leaves the defaults.
+        assert_eq!(
+            derive_partition(&fdc, false, MBK_16X16, false),
+            (false, true)
+        );
+        // direct_8x8_inference_flag = 0 -> B_SUB_4x4.
+        fdc.direct_8x8_inference_flag = false;
+        assert_eq!(derive_partition(&fdc, true, MBK_8X8, true), (false, false));
+        // ... but a 16x16 colocated MB still wins over the inference flag.
+        assert_eq!(derive_partition(&fdc, false, MBK_16X16, true), (true, true));
+    }
+
+    // -- ColView addressing ------------------------------------------------
+
+    #[test]
+    fn col_view_ref_at_uses_padded_row_math() {
+        let col = ColPic {
+            raw_l0: (0..48).map(|i| i as i8).collect(),
+            ..ColPic::default()
+        };
+        let view = ColView {
+            col: &col,
+            w: 3,
+            base_mb: 4, // mb (1,1)
+            b8: 2,
+            b4: 12,
+            ref_off: 0,
+            mv_y4_off: 0,
+        };
+        // Padded index: 4*mb_xy + x8 + y8*2 = 4*(1 + 1*4) + 1 = 21
+        // -> padded row 1, rem 5 -> MB (1,1), 8x8 block 1
+        // -> unpadded 4*4 + 1 = 17.
+        assert_eq!(view.ref_at(0, 1, 0), 17);
+        assert_eq!(view.ref_at(0, 0, 1), 18);
+    }
+
+    #[test]
+    fn col_view_ref_at_field_view_crosses_rows() {
+        let col = ColPic {
+            raw_l0: (0..48).map(|i| i as i8).collect(),
+            ..ColPic::default()
+        };
+        let view = ColView {
+            col: &col,
+            w: 3,
+            base_mb: 4,
+            b8: 2 + 4 * 4, // field view of a frame: 2 + 4 * mb_stride
+            b4: 72,
+            ref_off: 0,
+            mv_y4_off: 0,
+        };
+        // o8 = 1 + 18 = 19; padded index 4*4 + 19 = 35 -> row 2, rem 7
+        // -> MB 7, block 3 -> 31.
+        assert_eq!(view.ref_at(0, 1, 1), 31);
+    }
+
+    #[test]
+    fn col_view_mv_at_inverts_flat_layout() {
+        let col = ColPic {
+            mv_l0: (0..256).map(|i| [i as i16, 0]).collect(),
+            ..ColPic::default()
+        };
+        let view = ColView {
+            col: &col,
+            w: 3,
+            base_mb: 4,
+            b8: 2,
+            b4: 12,
+            ref_off: 0,
+            mv_y4_off: 0,
+        };
+        // f = 4*1 + 16*3*1 + 2 + 1*12 = 66 -> row 5, col 6
+        // -> MB 4, blk 6 -> 70.
+        assert_eq!(view.mv_at(0, 2, 1), [70, 0]);
+    }
+
+    // -- spatial direct (spec 8.4.1.2.2) -----------------------------------
+
+    #[test]
+    fn spatial_direct_without_neighbors_uses_zero_mv_ref0() {
+        let mut fdc = test_fdc(2, 2);
+        // Every MB belongs to slice 0, but no neighbour has been decoded.
+        fdc.slice_table.fill(0);
+        let r = pred_direct(&fdc, 1, 1, true, false, [false; 4]);
+        assert_eq!(r.mb_kind, MBK_16X16);
+        for b in r.blocks {
+            assert_eq!(b, ([0, 0], 0, [0, 0], 0));
+        }
+    }
+
+    #[test]
+    fn spatial_direct_takes_min_reference_and_single_matching_mv() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.slice_table.fill(0);
+        fdc.mv_ctx.set(0, 1, 3, [20, 2], 2); // A: left MB, right column
+        fdc.mv_ctx.set(1, 0, 12, [10, 1], 1); // B: top MB, bottom row
+        fdc.mv_ctx.set(0, 0, 15, [7, 7], 0); // C falls back to top-left D
+        let r = pred_direct(&fdc, 1, 1, true, false, [false; 4]);
+        // ref = min(2, 1, 0) = 0; only C matches -> C's MV.
+        assert_eq!(r.blocks[0].1, 0);
+        assert_eq!(r.blocks[0].0, [7, 7]);
+    }
+
+    #[test]
+    fn spatial_direct_uses_median_when_several_neighbors_match() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.slice_table.fill(0);
+        fdc.mv_ctx.set(0, 1, 3, [20, 2], 1);
+        fdc.mv_ctx.set(1, 0, 12, [10, 4], 1);
+        fdc.mv_ctx.set(0, 0, 15, [7, 9], 1);
+        let r = pred_direct(&fdc, 1, 1, true, false, [false; 4]);
+        // ref = 1 and all three match -> mid_pred per component.
+        assert_eq!(r.blocks[0].1, 1);
+        assert_eq!(r.blocks[0].0, [10, 4]);
+    }
+
+    #[test]
+    fn spatial_direct_zeroes_mv_when_colocated_is_zero() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.slice_table.fill(0);
+        fdc.mv_ctx.set(0, 1, 3, [10, 0], 0);
+        fdc.col.mb_kind = vec![MBK_16X16; 4];
+        fdc.col.raw_l0 = vec![0; 16];
+        fdc.col.mv_l0 = vec![[0, 1]; 64];
+        let r = pred_direct(&fdc, 1, 1, true, false, [false; 4]);
+        // Only A is available; ref 0; colocated ref 0 with |MV| <= 1
+        // clears the MV since ref[0] == 0.
+        assert_eq!(r.blocks[0], ([0, 0], 0, [0, 0], -1));
+    }
+
+    #[test]
+    fn spatial_direct_keeps_mv_when_colocated_is_not_zero() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.slice_table.fill(0);
+        fdc.mv_ctx.set(0, 1, 3, [10, 0], 0);
+        fdc.col.mb_kind = vec![MBK_16X16; 4];
+        fdc.col.raw_l0 = vec![0; 16];
+        fdc.col.mv_l0 = vec![[2, 0]; 64];
+        let r = pred_direct(&fdc, 1, 1, true, false, [false; 4]);
+        assert_eq!(r.blocks[0].0, [10, 0]);
+    }
+
+    // -- temporal direct (spec 8.4.1.2.3) ----------------------------------
+
+    #[test]
+    fn temporal_16x16_scales_colocated_mv() {
+        let mut fdc = temporal_ctx();
+        fdc.col.raw_l0[0] = 0;
+        fdc.col.mv_l0[0] = [16, 8];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 128;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        assert_eq!(r.mb_kind, MBK_16X16);
+        // mx = (128*16+128)>>8 = 8, my = (128*8+128)>>8 = 4,
+        // L1 = scaled - colocated.
+        for b in r.blocks {
+            assert_eq!(b, ([8, 4], 0, [-8, -4], 0));
+        }
+    }
+
+    #[test]
+    fn temporal_16x16_scales_with_other_distance() {
+        let mut fdc = temporal_ctx();
+        fdc.col.raw_l0[0] = 0;
+        fdc.col.mv_l0[0] = [16, 8];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 192;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        // mx = (192*16+128)>>8 = 12, my = (192*8+128)>>8 = 6.
+        assert_eq!(r.blocks[0], ([12, 6], 0, [-4, -2], 0));
+    }
+
+    #[test]
+    fn temporal_16x16_negative_scale_factor() {
+        let mut fdc = temporal_ctx();
+        fdc.col.raw_l0[0] = 0;
+        fdc.col.mv_l0[0] = [16, 8];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = -128;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        // mx = (-128*16+128)>>8 = -8, my = (-128*8+128)>>8 = -4.
+        assert_eq!(r.blocks[0], ([-8, -4], 0, [-24, -12], 0));
+    }
+
+    #[test]
+    fn temporal_16x16_maps_colocated_list1_ref() {
+        let mut fdc = temporal_ctx();
+        fdc.col.raw_l0[0] = -1;
+        fdc.col.raw_l1[0] = 1;
+        fdc.col.mv_l1[0] = [4, 6];
+        fdc.dct.map_col_to_list0[1][1] = 5;
+        fdc.dct.dist_scale_factor[5] = 64;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        // mx = (64*4+128)>>8 = 1, my = (64*6+128)>>8 = 2.
+        assert_eq!(r.blocks[0], ([1, 2], 5, [-3, -4], 0));
+    }
+
+    #[test]
+    fn temporal_16x16_intra_colocated_uses_zero() {
+        let mut fdc = temporal_ctx();
+        fdc.col.mb_kind[0] = MBK_INTRA;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        assert_eq!(r.blocks[0], ([0, 0], 0, [0, 0], 0));
+    }
+
+    #[test]
+    fn temporal_without_colocated_motion_data_returns_zero() {
+        let mut fdc = test_fdc(2, 2);
+        fdc.col.mv_l0.clear();
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        assert_eq!(r.mb_kind, MBK_16X16);
+        for b in r.blocks {
+            assert_eq!(b, ([0, 0], 0, [0, 0], 0));
+        }
+    }
+
+    #[test]
+    fn temporal_8x8_scales_each_colocated_block() {
+        let mut fdc = temporal_ctx();
+        fdc.direct_8x8_inference_flag = true; // sub_mb_type IS_SUB_8X8
+        fdc.col.mb_kind[0] = MBK_8X8;
+        // Per-8x8 colocated refs all point at ref 0.
+        for i in 0..4 {
+            fdc.col.raw_l0[i] = 0;
+        }
+        // Distinct colocated MVs at each 8x8's top-left 4x4 block.
+        fdc.col.mv_l0[0] = [16, 8];
+        fdc.col.mv_l0[3] = [8, 16];
+        fdc.col.mv_l0[12] = [32, 4];
+        fdc.col.mv_l0[15] = [4, 32];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 128;
+        let r = pred_direct(&fdc, 0, 0, false, false, [false; 4]);
+        // scale 128: mx = (128*m+128)>>8 = m/2 rounded down per component.
+        assert_eq!(r.blocks[0], ([8, 4], 0, [-8, -4], 0));
+        assert_eq!(r.blocks[2], ([4, 8], 0, [-4, -8], 0));
+        assert_eq!(r.blocks[8], ([16, 2], 0, [-16, -2], 0));
+        assert_eq!(r.blocks[10], ([2, 16], 0, [-2, -16], 0));
+    }
+
+    #[test]
+    fn temporal_8x8_without_inference_scales_per_4x4() {
+        let mut fdc = temporal_ctx();
+        fdc.direct_8x8_inference_flag = false;
+        fdc.col.mb_kind[0] = MBK_8X8;
+        for i in 0..4 {
+            fdc.col.raw_l0[i] = 0;
+        }
+        for (i, m) in fdc.col.mv_l0.iter_mut().enumerate() {
+            let (x, y) = (i % 4, i / 4);
+            *m = [((x + 1) * 8) as i16, ((y + 1) * 4) as i16];
+        }
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 128;
+        let r = pred_direct(&fdc, 0, 0, false, true, [true; 4]);
+        // 4x4 block (1,0): colocated MV [16, 4] -> [8, 2], L1 [-8, -2].
+        assert_eq!(r.blocks[1], ([8, 2], 0, [-8, -2], 0));
+        // 4x4 block (3,2): colocated MV [32, 12] -> [16, 6], L1 [-16, -6].
+        assert_eq!(r.blocks[11], ([16, 6], 0, [-16, -6], 0));
+    }
+
+    #[test]
+    fn temporal_field_frame_mismatch_truncates_half_y() {
+        // Current MB interlaced, colocated frame: y_shift = 0, so the
+        // colocated MV's y is halved with C truncation before scaling.
+        let mut fdc = temporal_ctx();
+        fdc.mb_field = true;
+        fdc.col.mb_kind[0] = MBK_8X8; // not interlaced
+        fdc.col.raw_l0[0] = 0;
+        fdc.col.mv_l0[0] = [16, 7];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 128;
+        let r = pred_direct(&fdc, 0, 0, false, true, [true; 4]);
+        // my_col = 7*1/2 = 3, mx = 8, my = (128*3+128)>>8 = 2.
+        assert_eq!(r.blocks[0], ([8, 2], 0, [-8, -1], 0));
+        assert_eq!(r.mb_kind, MBK_8X8 | MBK_INTERLACED);
+    }
+
+    #[test]
+    fn temporal_field_frame_mismatch_doubles_y_for_frame_current() {
+        // Current MB frame, colocated interlaced: y_shift = 2.
+        let mut fdc = temporal_ctx();
+        fdc.dct.col_parity = 0; // AFR/FR -> AFL/FL picks the top col MB row
+        fdc.col.mb_kind[0] = MBK_8X8 | MBK_INTERLACED;
+        fdc.col.raw_l0[0] = 0;
+        fdc.col.mv_l0[0] = [16, 7];
+        fdc.dct.map_col_to_list0[0][0] = 0;
+        fdc.dct.dist_scale_factor[0] = 128;
+        let r = pred_direct(&fdc, 0, 0, false, true, [true; 4]);
+        // my_col = 7*4/2 = 14, mx = 8, my = (128*14+128)>>8 = 7.
+        assert_eq!(r.blocks[0], ([8, 7], 0, [-8, -7], 0));
+    }
+}

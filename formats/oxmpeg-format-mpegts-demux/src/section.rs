@@ -9,6 +9,7 @@ pub enum SectionKind {
     Pat,
     Pmt,
     Sdt,
+    Eit,
 }
 
 /// `MpegTSSectionFilter` in FFmpeg `mpegts.c` (the fields used here).

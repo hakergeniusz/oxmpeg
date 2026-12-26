@@ -19,19 +19,69 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_ALAW: u16 = 0x0006;
 const WAVE_FORMAT_MULAW: u16 = 0x0007;
 
+/// Metadata key carrying the raw payload of a `DISP` chunk as lowercase hex.
+/// The chunk starts with a 32-bit display type (1 = text, 2 = BMP picture,
+/// 3 = TIFF picture, ...) followed by the displayable data. FFmpeg's WAV
+/// demuxer ignores `DISP` entirely, so oxmpeg keeps the bytes verbatim and
+/// re-emits them on mux: title text and artwork survive a demux/mux round trip
+/// byte for byte.
+pub(crate) const DISP_KEY: &str = "DISP";
+
+/// Metadata key carrying the raw payload of an `inst` instrument chunk as
+/// lowercase hex. FFmpeg's WAV demuxer ignores `inst` entirely, so oxmpeg
+/// keeps the bytes verbatim and re-emits them on mux: the instrument
+/// definition survives a demux/mux round trip byte for byte.
+pub(crate) const INST_KEY: &str = "inst";
+
+/// Lowercase hex encoding, used to carry binary chunk payloads through the
+/// string-typed [`oxmpeg_core::metadata::Metadata`] container.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Inverse of [`encode_hex`]; `None` for odd lengths or non-hex characters.
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some(((hi as u8) << 4) | lo as u8)
+        })
+        .collect()
+}
+
 // --- WAV Muxer ---
 
-/// Reverse mapping from CodecId to WAV format tag and bits per sample.
-fn codec_id_to_wav_format(codec_id: CodecId) -> Option<(u16, u16)> {
+/// Reverse mapping from CodecId to WAV format tag, bits per sample and
+/// whether the samples are big-endian. Big-endian codecs are written as RIFX
+/// (big-endian RIFF) because a RIFF header can only describe little-endian
+/// PCM. FFmpeg's wav muxer rejects these codecs outright, so RIFX output is
+/// an oxmpeg extension (see DIVERGENCES.md).
+fn codec_id_to_wav_format(codec_id: CodecId) -> Option<(u16, u16, bool)> {
     match codec_id {
-        CodecId::PcmU8 => Some((WAVE_FORMAT_PCM, 8)),
-        CodecId::PcmS16le => Some((WAVE_FORMAT_PCM, 16)),
-        CodecId::PcmS24le => Some((WAVE_FORMAT_PCM, 24)),
-        CodecId::PcmS32le => Some((WAVE_FORMAT_PCM, 32)),
-        CodecId::PcmF32le => Some((WAVE_FORMAT_IEEE_FLOAT, 32)),
-        CodecId::PcmF64le => Some((WAVE_FORMAT_IEEE_FLOAT, 64)),
-        CodecId::PcmAlaw => Some((WAVE_FORMAT_ALAW, 8)),
-        CodecId::PcmMulaw => Some((WAVE_FORMAT_MULAW, 8)),
+        CodecId::PcmU8 => Some((WAVE_FORMAT_PCM, 8, false)),
+        CodecId::PcmS16le => Some((WAVE_FORMAT_PCM, 16, false)),
+        CodecId::PcmS24le => Some((WAVE_FORMAT_PCM, 24, false)),
+        CodecId::PcmS32le => Some((WAVE_FORMAT_PCM, 32, false)),
+        CodecId::PcmF32le => Some((WAVE_FORMAT_IEEE_FLOAT, 32, false)),
+        CodecId::PcmF64le => Some((WAVE_FORMAT_IEEE_FLOAT, 64, false)),
+        CodecId::PcmS16be => Some((WAVE_FORMAT_PCM, 16, true)),
+        CodecId::PcmS24be => Some((WAVE_FORMAT_PCM, 24, true)),
+        CodecId::PcmS32be => Some((WAVE_FORMAT_PCM, 32, true)),
+        CodecId::PcmF32be => Some((WAVE_FORMAT_IEEE_FLOAT, 32, true)),
+        CodecId::PcmF64be => Some((WAVE_FORMAT_IEEE_FLOAT, 64, true)),
+        CodecId::PcmAlaw => Some((WAVE_FORMAT_ALAW, 8, false)),
+        CodecId::PcmMulaw => Some((WAVE_FORMAT_MULAW, 8, false)),
         _ => None,
     }
 }
@@ -58,24 +108,50 @@ struct WavFmt {
     byte_rate: u32,
     block_align: u16,
     bits_per_sample: u16,
+    /// RIFX: every integer in the header is big-endian.
+    big_endian: bool,
 }
 
 impl WavFmt {
-    /// The 16-byte WAVEFORMATEX payload shared by RIFF and Wave64.
-    fn write_payload(&self, io: &mut BufferedIo) -> Result<()> {
-        io.write_u16le(self.format_tag)?;
-        io.write_u16le(self.channels)?;
-        io.write_u32le(self.sample_rate)?;
-        io.write_u32le(self.byte_rate)?;
-        io.write_u16le(self.block_align)?;
-        io.write_u16le(self.bits_per_sample)?;
-        Ok(())
+    /// The WAVEFORMATEX payload shared by RIFF and Wave64. FFmpeg's
+    /// `ff_put_wav_header()` appends a zero `cbSize` for every non-PCM codec
+    /// (a plain PCMWAVEFORMAT has no cbSize field). RIFX stores every field
+    /// big-endian.
+    fn payload(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(18);
+        if self.big_endian {
+            out.extend_from_slice(&self.format_tag.to_be_bytes());
+            out.extend_from_slice(&self.channels.to_be_bytes());
+            out.extend_from_slice(&self.sample_rate.to_be_bytes());
+            out.extend_from_slice(&self.byte_rate.to_be_bytes());
+            out.extend_from_slice(&self.block_align.to_be_bytes());
+            out.extend_from_slice(&self.bits_per_sample.to_be_bytes());
+            if self.format_tag != WAVE_FORMAT_PCM {
+                out.extend_from_slice(&0u16.to_be_bytes()); // cbSize
+            }
+        } else {
+            out.extend_from_slice(&self.format_tag.to_le_bytes());
+            out.extend_from_slice(&self.channels.to_le_bytes());
+            out.extend_from_slice(&self.sample_rate.to_le_bytes());
+            out.extend_from_slice(&self.byte_rate.to_le_bytes());
+            out.extend_from_slice(&self.block_align.to_le_bytes());
+            out.extend_from_slice(&self.bits_per_sample.to_le_bytes());
+            if self.format_tag != WAVE_FORMAT_PCM {
+                out.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+            }
+        }
+        out
     }
 
     fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        let payload = self.payload();
         io.write_bytes(b"fmt ")?;
-        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
-        self.write_payload(io)
+        if self.big_endian {
+            io.write_u32be(payload.len() as u32)?;
+        } else {
+            io.write_u32le(payload.len() as u32)?;
+        }
+        io.write_bytes(&payload)
     }
 }
 
@@ -96,8 +172,21 @@ struct WavMuxer {
     ds64_pos: u64,
     /// RF64 output mode.
     rf64: Rf64Mode,
+    /// RIFX output: big-endian header fields for big-endian PCM codecs.
+    big_endian: bool,
     /// Format fields, kept for the RF64 auto-mode header rewrite.
     fmt: Option<WavFmt>,
+    /// Raw payload of a `DISP` chunk (displayable text/artwork), re-emitted
+    /// verbatim before the data chunk when set.
+    disp: Option<Vec<u8>>,
+    /// RF64 auto-mode promotion limit. Production uses the 32-bit size limit
+    /// of the RIFF fields; unit tests lower it to exercise the rewrite path
+    /// with real data instead of faking `data_size`.
+    #[cfg(test)]
+    rf64_threshold: u64,
+    /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
+    /// before the data chunk when set.
+    inst: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -112,10 +201,26 @@ impl WavMuxer {
             fmt_pos: 0,
             ds64_pos: 0,
             rf64: Rf64Mode::Never,
+            big_endian: false,
             fmt: None,
+            disp: None,
+            #[cfg(test)]
+            rf64_threshold: u64::from(u32::MAX),
+            inst: None,
             options: Vec::new(),
         }
     }
+}
+
+/// Write a RIFF chunk: fourcc, 32-bit payload size, payload, word padding.
+fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> {
+    io.write_bytes(id)?;
+    io.write_u32le(payload.len() as u32)?;
+    io.write_bytes(payload)?;
+    if !payload.len().is_multiple_of(2) {
+        io.write_u8(0)?;
+    }
+    Ok(())
 }
 
 impl Muxer for WavMuxer {
@@ -125,8 +230,9 @@ impl Muxer for WavMuxer {
         }
 
         let params = &streams[0].codec_params;
-        let (format_tag, bits_per_sample) =
+        let (format_tag, bits_per_sample, big_endian) =
             codec_id_to_wav_format(params.codec_id).ok_or(Error::InvalidArgument)?;
+        self.big_endian = big_endian;
 
         let nb_channels = params.channel_layout.nb_channels as u16;
         let sample_rate = params.sample_rate;
@@ -139,8 +245,14 @@ impl Muxer for WavMuxer {
             byte_rate,
             block_align,
             bits_per_sample,
+            big_endian,
         };
         self.fmt = Some(fmt);
+
+        // RIFX has no 64-bit size extension: the RF64 machinery is RIFF-only.
+        if big_endian && self.rf64 != Rf64Mode::Never {
+            return Err(Error::InvalidArgument);
+        }
 
         // RF64 auto mode cannot patch the header on a non-seekable output
         // (wav_init() in wavenc.c demotes it to "never").
@@ -148,7 +260,14 @@ impl Muxer for WavMuxer {
             self.rf64 = Rf64Mode::Never;
         }
 
-        if self.rf64 == Rf64Mode::Always {
+        if big_endian {
+            // RIFX: same layout as RIFF, every integer big-endian. FFmpeg's
+            // demuxer accepts it; its muxer refuses to write it.
+            io.write_bytes(b"RIFX")?;
+            self.riff_size_pos = 4;
+            io.write_u32be(u32::MAX)?;
+            io.write_bytes(b"WAVE")?;
+        } else if self.rf64 == Rf64Mode::Always {
             // RF64 header: the real sizes live in ds64.
             io.write_bytes(b"RF64")?;
             self.riff_size_pos = 4;
@@ -186,10 +305,30 @@ impl Muxer for WavMuxer {
             }
         }
 
+        // Display chunk (text or artwork), captured from the input and kept
+        // verbatim. FFmpeg's WAV muxer has no equivalent, so this is an
+        // oxmpeg-only passthrough; it goes before data like other header
+        // chunks and never overlaps the RF64 auto-mode rewrite region.
+        if let Some(disp) = &self.disp {
+            write_chunk(io, b"DISP", disp)?;
+        }
+
+        // Instrument chunk (MIDI note/velocity mapping), captured from the
+        // input and kept verbatim. FFmpeg's WAV muxer has no equivalent, so
+        // this is an oxmpeg-only passthrough; it goes before data like other
+        // header chunks and never overlaps the RF64 auto-mode rewrite region.
+        if let Some(inst) = &self.inst {
+            write_chunk(io, b"inst", inst)?;
+        }
+
         // data chunk header
         io.write_bytes(b"data")?;
         self.data_size_pos = io.tell()?;
-        io.write_u32le(u32::MAX)?; // placeholder for data size
+        if big_endian {
+            io.write_u32be(u32::MAX)?; // placeholder for data size
+        } else {
+            io.write_u32le(u32::MAX)?;
+        }
         self.data_offset = io.tell()?;
 
         io.flush()?;
@@ -219,7 +358,12 @@ impl Muxer for WavMuxer {
         let file_size = io.tell()?;
         let riff_size = file_size.saturating_sub(8);
         // Same trigger as wavenc.c: the size fields no longer fit in 32 bits.
-        let needs_rf64 = riff_size > u64::from(u32::MAX) || self.data_size > u64::from(u32::MAX);
+        // Unit tests lower the limit to reach the rewrite with real data.
+        #[cfg(test)]
+        let limit = self.rf64_threshold;
+        #[cfg(not(test))]
+        let limit = u64::from(u32::MAX);
+        let needs_rf64 = riff_size > limit || self.data_size > limit;
         let samples = match &self.fmt {
             Some(fmt) if fmt.block_align > 0 => self.data_size / u64::from(fmt.block_align),
             _ => 0,
@@ -258,7 +402,11 @@ impl Muxer for WavMuxer {
             _ => {
                 if self.data_size < u64::from(u32::MAX) {
                     io.seek(self.data_size_pos)?;
-                    io.write_u32le(self.data_size as u32)?;
+                    if self.big_endian {
+                        io.write_u32be(self.data_size as u32)?;
+                    } else {
+                        io.write_u32le(self.data_size as u32)?;
+                    }
                 }
                 if riff_size > u64::from(u32::MAX) {
                     tracing::warn!(
@@ -267,7 +415,11 @@ impl Muxer for WavMuxer {
                     );
                 } else {
                     io.seek(self.riff_size_pos)?;
-                    io.write_u32le(riff_size as u32)?;
+                    if self.big_endian {
+                        io.write_u32be(riff_size as u32)?;
+                    } else {
+                        io.write_u32le(riff_size as u32)?;
+                    }
                 }
             }
         }
@@ -289,6 +441,20 @@ impl Muxer for WavMuxer {
         };
         self.options.retain(|(k, _)| k != key);
         self.options.push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        if key.eq_ignore_ascii_case(DISP_KEY) {
+            // The demuxer stores the raw chunk payload as hex; anything else
+            // is rejected rather than silently muxing garbage.
+            self.disp = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        }
+        if key.eq_ignore_ascii_case(INST_KEY) {
+            // The demuxer stores the raw chunk payload as hex; anything else
+            // is rejected rather than silently muxing garbage.
+            self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        }
         Ok(())
     }
 

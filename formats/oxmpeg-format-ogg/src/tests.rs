@@ -17,6 +17,8 @@ use crate::demuxer::OggDemuxerFactory;
 struct MemIo {
     data: Vec<u8>,
     pos: usize,
+    /// `false` models a pipe: no seeking, like a non-seekable AVIOContext.
+    seekable: bool,
 }
 
 impl IoContext for MemIo {
@@ -31,6 +33,9 @@ impl IoContext for MemIo {
         Ok(buf.len())
     }
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        if !self.seekable {
+            return Err(Error::InvalidArgument);
+        }
         self.pos = match pos {
             SeekFrom::Start(p) => p as usize,
             SeekFrom::Current(p) => (self.pos as i64 + p).max(0) as usize,
@@ -45,7 +50,7 @@ impl IoContext for MemIo {
         Ok(self.data.len() as u64)
     }
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 }
 
@@ -109,7 +114,20 @@ fn flac_streaminfo() -> Vec<u8> {
 }
 
 fn buffered_io(data: Vec<u8>) -> BufferedIo {
-    BufferedIo::new(Box::new(MemIo { data, pos: 0 }))
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: true,
+    }))
+}
+
+/// Like [`buffered_io`], but the source refuses to seek, like a pipe.
+fn pipe_io(data: Vec<u8>) -> BufferedIo {
+    BufferedIo::new(Box::new(MemIo {
+        data,
+        pos: 0,
+        seekable: false,
+    }))
 }
 
 fn vorbis_id_header() -> Vec<u8> {
@@ -358,6 +376,47 @@ fn invalid_crc_page_is_rejected() {
     let mut demuxer = OggDemuxerFactory.create().unwrap();
     // No valid page can be assembled, so header parsing must fail.
     assert!(demuxer.read_header(&mut io).is_err());
+}
+
+#[test]
+fn corrupted_payload_byte_is_rejected() {
+    // Keep the stored CRC field intact and corrupt the body instead: the
+    // recomputed CRC must disagree with the stored one.
+    let mut page = make_page(0, 2, 0, 1, 0, &flac_streaminfo());
+    let body = 27 + 1; // header + one lacing value
+    page[body] ^= 0xff;
+    let mut io = buffered_io(page);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    assert!(demuxer.read_header(&mut io).is_err());
+}
+
+#[test]
+fn large_corrupted_page_in_a_pipe_is_skipped() {
+    // The page is larger than BufferedIo's 32 KiB read buffer, so a
+    // non-seekable source cannot rewind to it unless the page tail is pushed
+    // back into the buffer (FFmpeg's ffio_ensure_seekback + avio_seek).
+    let serial = 0x99;
+    let mut data = Vec::new();
+    let mut bad = make_page(0, 2, 0, serial, 0, &vec![0x55u8; 40_000]);
+    bad[22] ^= 0xff; // corrupt the stored CRC
+    data.extend(bad);
+    // The valid stream that follows must still be demuxed.
+    data.extend(make_page(0, 2, 0, serial, 0, &flac_streaminfo()));
+    data.extend(make_page(0, 0, 0, serial, 1, b"\x04comment"));
+    data.extend(make_page(
+        0,
+        4,
+        256,
+        serial,
+        2,
+        &[0xff, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+
+    let mut io = pipe_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Flac);
 }
 
 // ---------------------------------------------------------------------------

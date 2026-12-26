@@ -210,6 +210,13 @@ pub fn decode_band_types(
     Ok(())
 }
 
+/// Decode one raw scalefactor Huffman symbol, as the CCE gain parsing does
+/// with `get_vlc2(gb, ff_vlc_scalefactors, 7, 3)`.
+pub fn decode_scalefactor_symbol(gb: &mut BitReader<'_>) -> Result<i32> {
+    let sym = scalefactor_huffman().decode(gb).ok_or(Error::InvalidData)?;
+    Ok(i32::from(sym))
+}
+
 /// Decode scalefactors (`decode_scalefactors`, table 4.47).
 pub fn decode_scalefactors(
     gb: &mut BitReader<'_>,

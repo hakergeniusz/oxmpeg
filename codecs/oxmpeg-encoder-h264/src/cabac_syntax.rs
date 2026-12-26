@@ -21,6 +21,7 @@ use oxmpeg_codec_h264::cabac_tables::{
 use oxmpeg_codec_h264::mb::{compute_mbaff_neighbors, mbaff_skip_neighbors};
 
 use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
+use crate::mb::mb_qp_delta;
 
 /// H.264 block categories (`ctxBlockCat`, Table 9-42) for 4:2:0 8-bit.
 pub const CAT_LUMA_DC: usize = 0;
@@ -693,8 +694,13 @@ impl CabacSlice {
     }
 
     /// Code `mb_qp_delta` for the given macroblock QP.
+    ///
+    /// QP is constant within a slice today, so the delta is 0. The delta is
+    /// clamped to the H.264 7.4.5 range so a future per-MB QP mode cannot
+    /// write an out-of-range value, and `last_qp` follows the QP the decoder
+    /// reconstructs.
     pub fn qp_delta(&mut self, qp: i32) {
-        let delta = qp - self.last_qp;
+        let delta = mb_qp_delta(self.last_qp, qp);
         let ctx0 = usize::from(self.last_delta != 0);
         if delta == 0 {
             self.writer.encode_bin(&mut self.ctx[60 + ctx0], false);
@@ -713,7 +719,7 @@ impl CabacSlice {
             self.writer.encode_bin(&mut self.ctx[60 + ctx], false);
         }
         self.last_delta = delta;
-        self.last_qp = qp;
+        self.last_qp += delta;
     }
 
     /// Code `mb_skip_flag` of a P macroblock. `field` is the pair's
@@ -1449,5 +1455,26 @@ mod tests {
         assert!(slice.mb_field[1], "top row of the skipped pair");
         assert!(slice.mb_field[3], "bottom row of the skipped pair");
         assert!(slice.effective_field);
+    }
+
+    /// The running QP follows the deltas the CABAC writer emits: for a QP
+    /// sequence that per-MB adaptation could produce, `last_qp` lands exactly
+    /// on the requested QP and every delta stays in the H.264 7.4.5 range.
+    #[test]
+    fn qp_delta_tracks_the_running_qp() {
+        let mut slice = CabacSlice::new(4, 4, 0, true, 0);
+        let mut last = 0;
+        // Every step is within -26..=25.
+        for qp in [25, 0, 25, 50, 24, 49] {
+            slice.qp_delta(qp);
+            let delta = slice.last_qp - last;
+            assert!(
+                (crate::mb::MB_QP_DELTA_MIN..=crate::mb::MB_QP_DELTA_MAX).contains(&delta),
+                "last {last} -> {qp}: delta {delta}"
+            );
+            last += delta;
+            assert_eq!(slice.last_qp, qp);
+            assert!((0..=51).contains(&last), "running QP {last}");
+        }
     }
 }
