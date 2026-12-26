@@ -25,7 +25,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{DISP_KEY, INST_KEY, encode_hex};
 
@@ -877,7 +877,16 @@ impl Demuxer for WavDemuxer {
             if layout.nb_channels == channels as i32 {
                 layout
             } else {
-                default_channel_layout(channels)
+                // riffdec.c: "ignore WAVEFORMATEXTENSIBLE layout if different
+                // from channel count", keeping the count as an unspecified
+                // layout.
+                warn!(
+                    channel_mask,
+                    channels,
+                    mask_channels = layout.nb_channels,
+                    "WAV: channel mask does not match channel count, ignoring it"
+                );
+                ChannelLayout::unspec(channels as i32)
             }
         } else {
             default_channel_layout(channels)
@@ -1077,6 +1086,7 @@ inventory::submit!(&WavDemuxerFactory as &dyn DemuxerFactory);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxmpeg_core::channel_layout::{Channel, ChannelOrder};
 
     #[test]
     fn pcm_packet_size_matches_ffmpeg() {
@@ -1136,6 +1146,114 @@ mod tests {
         fmt.extend_from_slice(&bits.to_le_bytes());
         fmt.resize(fmt.len() + extra, 0);
         fmt
+    }
+
+    /// 40-byte WAVEFORMATEXTENSIBLE fmt payload with the given speaker mask.
+    fn extensible_fmt(channels: u16, sample_rate: u32, bits: u16, mask: u32) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        fmt.extend_from_slice(&block_align.to_le_bytes());
+        fmt.extend_from_slice(&bits.to_le_bytes());
+        fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        fmt.extend_from_slice(&bits.to_le_bytes()); // wValidBitsPerSample
+        fmt.extend_from_slice(&mask.to_le_bytes()); // dwChannelMask
+        // SubFormat GUID for PCM: 00000001-0000-0010-8000-00aa00389b71.
+        fmt.extend_from_slice(&1u32.to_le_bytes());
+        fmt.extend_from_slice(&0x0010_0000u32.to_le_bytes());
+        fmt.extend_from_slice(&0xAA00_0080u32.to_le_bytes());
+        fmt.extend_from_slice(&0x719B_3800u32.to_le_bytes());
+        fmt
+    }
+
+    /// Demux an extensible WAV carrying `mask` for `channels` channels.
+    fn demux_layout(mask: u32, channels: u16) -> ChannelLayout {
+        let wav = make_wav(&extensible_fmt(channels, 48000, 16, mask), None, &[0u8; 64]);
+        let (header, _) = demux_bytes(&wav);
+        header.streams[0].codec_params.channel_layout.clone()
+    }
+
+    fn native(channels: &[Channel]) -> ChannelLayout {
+        ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: channels.len() as i32,
+            channels: channels.to_vec(),
+        }
+    }
+
+    #[test]
+    fn extensible_channel_masks_map_to_layouts() {
+        use Channel::*;
+
+        // 5.1 (back): FL FR FC LFE BL BR.
+        assert_eq!(
+            demux_layout(0x3F, 6),
+            native(&[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                LowFrequency,
+                BackLeft,
+                BackRight
+            ])
+        );
+        // 5.1(side): FL FR FC LFE SL SR.
+        assert_eq!(
+            demux_layout(0x60F, 6),
+            native(&[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                LowFrequency,
+                SideLeft,
+                SideRight
+            ])
+        );
+        // 7.1: FL FR FC LFE BL BR SL SR.
+        assert_eq!(
+            demux_layout(0x63F, 8),
+            native(&[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                LowFrequency,
+                BackLeft,
+                BackRight,
+                SideLeft,
+                SideRight
+            ])
+        );
+        // quad: FL FR BL BR.
+        assert_eq!(
+            demux_layout(0x33, 4),
+            native(&[FrontLeft, FrontRight, BackLeft, BackRight])
+        );
+        // A non-standard but well defined mask keeps its exact channels.
+        let weird = demux_layout(0xF, 4);
+        assert_eq!(
+            weird,
+            native(&[FrontLeft, FrontRight, FrontCenter, LowFrequency])
+        );
+        assert_eq!(weird.to_string(), "3.1");
+    }
+
+    #[test]
+    fn extensible_mask_mismatch_falls_back_to_channel_count() {
+        // The mask says 5.1 but the header claims two channels: riffdec.c
+        // ignores the WAVEFORMATEXTENSIBLE layout and keeps the count as an
+        // unspecified layout.
+        let layout = demux_layout(0x3F, 2);
+        assert_eq!(layout.order, ChannelOrder::Unspec);
+        assert_eq!(layout.nb_channels, 2);
+
+        // Reserved mask bits carry no channel we know: only two of the three
+        // bits map, so the 3-channel count wins and the layout is unspecified.
+        let layout = demux_layout(0x40003, 3);
+        assert_eq!(layout.order, ChannelOrder::Unspec);
+        assert_eq!(layout.nb_channels, 3);
     }
 
     fn test_pcm() -> Vec<u8> {

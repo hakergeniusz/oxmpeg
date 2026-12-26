@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+use oxmpeg_core::channel_layout::{ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
@@ -18,6 +19,7 @@ const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_ALAW: u16 = 0x0006;
 const WAVE_FORMAT_MULAW: u16 = 0x0007;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Metadata key carrying the raw payload of a `DISP` chunk as lowercase hex.
 /// The chunk starts with a 32-bit display type (1 = text, 2 = BMP picture,
@@ -98,7 +100,7 @@ enum Rf64Mode {
     Always,
 }
 
-/// The 16-byte `fmt ` payload, shared by the header writer and the RF64
+/// The `fmt ` payload, shared by the header writer and the RF64
 /// conversion in [`WavMuxer::write_trailer`].
 #[derive(Clone, Copy)]
 struct WavFmt {
@@ -110,6 +112,12 @@ struct WavFmt {
     bits_per_sample: u16,
     /// RIFX: every integer in the header is big-endian.
     big_endian: bool,
+    /// `dwChannelMask` of a WAVEFORMATEXTENSIBLE fmt chunk (0 when the
+    /// stream layout has no WAV speaker mask).
+    channel_mask: u32,
+    /// Write a 40-byte WAVEFORMATEXTENSIBLE fmt chunk, like
+    /// `ff_put_wav_header()`.
+    extensible: bool,
 }
 
 impl WavFmt {
@@ -143,15 +151,64 @@ impl WavFmt {
         out
     }
 
-    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
-        let payload = self.payload();
-        io.write_bytes(b"fmt ")?;
+    /// The 16-byte WAVEFORMATEX payload with the stored format tag.
+    fn write_payload(&self, io: &mut BufferedIo) -> Result<()> {
+        self.write_base(io, self.format_tag)
+    }
+
+    /// One header integer in the file's byte order (RIFX is big-endian).
+    fn write_u16(&self, io: &mut BufferedIo, value: u16) -> Result<()> {
         if self.big_endian {
-            io.write_u32be(payload.len() as u32)?;
+            io.write_u16be(value)
         } else {
-            io.write_u32le(payload.len() as u32)?;
+            io.write_u16le(value)
         }
-        io.write_bytes(&payload)
+    }
+
+    fn write_u32(&self, io: &mut BufferedIo, value: u32) -> Result<()> {
+        if self.big_endian {
+            io.write_u32be(value)
+        } else {
+            io.write_u32le(value)
+        }
+    }
+
+    /// The 16-byte WAVEFORMATEX payload with an explicit format tag.
+    fn write_base(&self, io: &mut BufferedIo, format_tag: u16) -> Result<()> {
+        self.write_u16(io, format_tag)?;
+        self.write_u16(io, self.channels)?;
+        self.write_u32(io, self.sample_rate)?;
+        self.write_u32(io, self.byte_rate)?;
+        self.write_u16(io, self.block_align)?;
+        self.write_u16(io, self.bits_per_sample)?;
+        Ok(())
+    }
+
+    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        io.write_bytes(b"fmt ")?;
+        if self.extensible {
+            // WAVEFORMATEXTENSIBLE: the base fields, cbSize, valid bits,
+            // dwChannelMask and the SubFormat GUID.
+            self.write_u32(io, 40)?;
+            self.write_base(io, WAVE_FORMAT_EXTENSIBLE)?;
+            self.write_u16(io, 22)?; // cbSize
+            self.write_u16(io, self.bits_per_sample)?; // wValidBitsPerSample
+            self.write_u32(io, self.channel_mask)?; // dwChannelMask
+            // KSDATAFORMAT_SUBTYPE_<format_tag>, in the header byte order.
+            self.write_u32(io, u32::from(self.format_tag))?;
+            self.write_u32(io, 0x0010_0000)?;
+            self.write_u32(io, 0xAA00_0080)?;
+            self.write_u32(io, 0x719B_3800)?;
+        } else if self.format_tag == WAVE_FORMAT_PCM {
+            self.write_u32(io, 16)?; // WAVEFORMATEX
+            self.write_payload(io)?;
+        } else {
+            // ff_put_wav_header() appends a zero cbSize for non-PCM codecs.
+            self.write_u32(io, 18)?;
+            self.write_payload(io)?;
+            self.write_u16(io, 0)?; // cbSize
+        }
+        Ok(())
     }
 }
 
@@ -234,10 +291,23 @@ impl Muxer for WavMuxer {
             codec_id_to_wav_format(params.codec_id).ok_or(Error::InvalidArgument)?;
         self.big_endian = big_endian;
 
-        let nb_channels = params.channel_layout.nb_channels as u16;
+        let layout = &params.channel_layout;
+        let nb_channels = layout.nb_channels as u16;
         let sample_rate = params.sample_rate;
         let block_align = nb_channels * (bits_per_sample / 8);
         let byte_rate = sample_rate * block_align as u32;
+        // ff_put_wav_header(): WAVEFORMATEXTENSIBLE for a native layout other
+        // than mono/stereo, for sample rates above 48 kHz, and for PCM wider
+        // than 16 bits (IEEE float keeps its own tag). RIFX always keeps
+        // WAVEFORMATEX: parse_waveformatex() reads the SubFormat GUID's first
+        // two bytes big-endian for RIFX, so a standard little-endian GUID
+        // would demux as codec tag 0x0100 (CodecId::None).
+        let extensible = !big_endian
+            && ((layout.order == ChannelOrder::Native
+                && *layout != ChannelLayout::mono()
+                && *layout != ChannelLayout::stereo())
+                || sample_rate > 48000
+                || (bits_per_sample > 16 && format_tag != WAVE_FORMAT_IEEE_FLOAT));
         let fmt = WavFmt {
             format_tag,
             channels: nb_channels,
@@ -246,6 +316,8 @@ impl Muxer for WavMuxer {
             block_align,
             bits_per_sample,
             big_endian,
+            channel_mask: layout.wav_channel_mask().unwrap_or(0),
+            extensible,
         };
         self.fmt = Some(fmt);
 
