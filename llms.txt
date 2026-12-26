@@ -23,7 +23,7 @@
 ## Measured conformance (verified 2026-12-12, see `STATUS.md`)
 
 - H.264, four suites combined: 281/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135, JVT-FR-EXT 69/69).
-- HEVC, native port: 221/227 (97.8%) with reference flags `-reinit_filter 0 -noautorotate -an`.
+- HEVC, native port: 221/227 (97.4%) with reference flags `-reinit_filter 0 -noautorotate -an`.
 - VP9: 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error).
 - AV1 FATE: 4/4.
 - Opus: SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (9.80 dB PCM SNR vs FFmpeg native decoder is a libswresample difference).
@@ -45,7 +45,7 @@
 ## Known caveats
 
 - HEVC 221/227 is native-only via `OXMPEG_DECODER=hevc`; default adapter sweep is 190/227.
-- The 6 remaining HEVC vectors: 3 the reference cannot decode, 2 damaged-stream vectors with thread-dependent reference output.
+- The 6 remaining HEVC vectors: 3 the reference cannot decode, 1 truncated damaged stream with thread-dependent reference output, and 2 12-bit 4:4:4 vectors where FFmpeg output changed after the pinned reference.
 - H.264 CAVLC 50/52: FM2_SVA_B/C are FMO; FFmpeg cannot decode them (0 frames) while Oxmpeg matches JM 19.0/ITU golden MD5s (reference limitation).
 - Do not treat stale test counts as nextest measurements; `#[test]` occurrence count is only an upper bound.
 
