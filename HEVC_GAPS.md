@@ -53,7 +53,7 @@ file are native (`OXMPEG_DECODER=hevc`): the recorded sweep logs pass
 `MVHEVCS_E/F` at 48 frames, which only the native decoder reproduces (the
 adapter emits 96). At `3492364c` a default sweep measures 190/227.
 
-## Thread dependence of the two damaged streams, measured (2026-12-17)
+## Thread dependence of the two damaged streams (measured 2026-12-17)
 
 Vectors `hevc/tile_row_order_damaged.hevc` (6 frames, 256x192) and
 `hevc/two_first_slice.mp4` (1920x1080, truncated, 34 reference frames).
@@ -611,8 +611,8 @@ system n9.1 ffmpeg gives 81/227 because its RExt 12-bit 4:4:4 decoding differs
 `0xe49d741e`/`0xd93c96fd`). Always pin
 `REF_FFMPEG=<ffmpeg-src>/ffmpeg_g` for parity sweeps.
 
-An initial CCLM attempt did measure no parity change, but it was measured
-before the accompanying fixes landed (see the next section); the combined
+An initial CCLM attempt measured no parity change, but it ran before the
+accompanying fixes landed (see the next section); the combined
 change set is now committed and lifts the sweep to **87/227** (see "2026-12-06:
 QP prediction latch + CCLM residual path" below). The CCLM residual handling
 itself mirrors FFmpeg's `ff_hevc_hls_residual_coding`: `(res_scale *
@@ -667,7 +667,7 @@ CABAC states diverge, upstream of CCLM entirely:
   no stale latch; Oxmpeg's `chroma_modes[0]` was 0 after its split. The CABAC
   state had already diverged before this CU.
 
-This means a CCLM-only fix cannot move this vector: the transform trees differ.
+A CCLM-only fix cannot move this vector: the transform trees differ.
 Next step is a per-bin CABAC comparison at the first CU where the states split
 (use `-loglevel debug`/`TU_TRACE` style instrumentation on both decoders, then
 remove it). All temporary traces/counters were reverted after measurement.
@@ -720,7 +720,7 @@ Two changes landed together against `5af2515`:
    intra mode (`intra_pred_mode_c` for chroma), transform-skip intra 4x4
    rotation (`dsp_template.c`), and the coefficient decode paths use the
    `cabac_bypass_bits` bulk helper (`decode_coeff_abs_level_remaining`,
-   `decode_coeff_sign_flag`) instead of per-bin bypass reads — the bulk path
+   `decode_coeff_sign_flag`) instead of per-bin bypass reads - the bulk path
    leaves a different `low` behind and is not optional (see cabac.c).
 
 Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
@@ -732,7 +732,7 @@ Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
   `WPP_HIGH_TP_444_8BIT_RExt_Apple_2.bit`; no previously-passing vector was
   lost).
 - `QMATRIX_A_RExt_Sony_1.bit` remains failing overall (frame 6 onwards
-  diverges; bins inside residual coding still desync — see the 2026-12-05
+  diverges; bins inside residual coding still desync - see the 2026-12-05
   bin-level note above; the CCLM work fixed frames 0-5 of it).
 - A previously tried odd-pointer CABAC init branch is **not** included: it
   made parity worse (`frame-packing-persistence.hevc`,
