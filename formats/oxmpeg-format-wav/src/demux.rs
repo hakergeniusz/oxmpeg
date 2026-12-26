@@ -73,6 +73,8 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    /// `PAD ` alignment filler: skipped, no metadata (wavdec.c has no case).
+    Pad,
     Other,
 }
 
@@ -683,6 +685,7 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    b"PAD " => ChunkKind::Pad,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -778,6 +781,14 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(INST_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::Pad {
+                // 'PAD ' is an alignment filler chunk (some mastering tools
+                // pad the data chunk to a sector boundary). FFmpeg's
+                // wav_read_header() has no case for it: the switch falls
+                // through to the default and skips it, keeping no metadata.
+                // The generic seek below skips the payload and the pad byte
+                // of an odd-sized chunk, so the next chunk stays aligned.
+                debug!(size = payload_size, "WAV: skipping 'PAD ' filler chunk");
             } else if kind == ChunkKind::Fact && sample_count == 0 {
                 if self.w64 {
                     if payload_size >= 8 {
@@ -1380,6 +1391,25 @@ mod tests {
         out
     }
 
+    /// Build a RIFF/WAVE file from an ordered list of chunks.
+    fn riff_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, payload) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+            if !payload.len().is_multiple_of(2) {
+                body.push(0);
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&body);
+        out
+    }
+
     #[test]
     fn rifx_demux_maps_big_endian_pcm() {
         let pcm = test_pcm();
@@ -1446,6 +1476,39 @@ mod tests {
         let (header, packets) = demux_bytes(&bytes);
         assert_eq!(header.streams[0].duration, 1024);
         assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    fn packet_signature(packets: &[Packet]) -> Vec<(i64, i64, Vec<u8>)> {
+        packets
+            .iter()
+            .map(|p| (p.pts, p.duration, p.data.data().to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn pad_chunk_is_skipped() {
+        // 'PAD ' is an alignment filler chunk: FFmpeg's wav_read_header() has
+        // no case for it and skips it without keeping metadata. Even and odd
+        // payload sizes (odd ones carry a RIFF word pad byte) must not shift
+        // the following data chunk.
+        let pcm = test_pcm();
+        let fmt = pcm_fmt(2, 48000, 16, 0);
+        let plain = riff_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", pcm.as_slice())]);
+        let (plain_header, plain_packets) = demux_bytes(&plain);
+        for pad_len in [0usize, 4, 7, 1024] {
+            let pad = vec![0u8; pad_len];
+            let wav = riff_chunks(&[
+                (b"fmt ", fmt.as_slice()),
+                (b"PAD ", pad.as_slice()),
+                (b"data", pcm.as_slice()),
+            ]);
+            let (header, packets) = demux_bytes(&wav);
+            assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16le);
+            assert_eq!(header.streams[0].duration, plain_header.streams[0].duration);
+            assert!(header.metadata.is_empty(), "PAD must not become metadata");
+            assert_eq!(packet_signature(&packets), packet_signature(&plain_packets));
+            assert_eq!(collect_pcm(&packets), pcm);
+        }
     }
 
     fn adpcm_ima_fmt(
