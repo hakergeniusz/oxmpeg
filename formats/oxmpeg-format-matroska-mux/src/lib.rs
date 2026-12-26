@@ -694,35 +694,24 @@ impl MatroskaMuxer {
             put_uint(&mut atom, ID_CHAPTER_UID, uid);
             put_uint(&mut atom, ID_CHAPTER_TIME_START, start as u64);
             put_uint(&mut atom, ID_CHAPTER_TIME_END, end as u64);
-            if let Some(title) = chapter.metadata.get("title") {
-                // Get language from chapter metadata, falling back to "und" when
-                // empty/whitespace-only. This mirrors FFmpeg's mkv_write_chapters()
-                // default behavior.
-                let lang = chapter
-                    .metadata
-                    .get("language")
-                    .filter(|lang| !lang.trim().is_empty())
-                    .unwrap_or("und");
-
+            let title = chapter.metadata.get("title");
+            let language = chapter.metadata.get("language");
+            if title.is_some() || language.is_some() {
                 let mut display = Vec::new();
-                put_binary(&mut display, ID_CHAP_STRING, title.as_bytes());
-
-                // ID_CHAP_LANGUAGE_IETF (0x437D) is part of the Matroska EBML spec
-                // and only valid when DocTypeVersion >= 4. WebM uses DocTypeVersion 2
-                // and does not support 0x437D. Per the Matroska spec and review
-                // findings: in Webm mode, always write "und" in the legacy 0x437C
-                // element and never write 0x437D. In Matroska mode, write both 0x437C
-                // and 0x437D with the chapter's language (or "und" if empty/missing).
-                if self.mode == Mode::Matroska {
-                    // Matroska mode: write both legacy 0x437C and IETF 0x437D.
-                    put_binary(&mut display, ID_CHAP_LANGUAGE, lang.as_bytes());
-                    put_binary(&mut display, ID_CHAP_LANGUAGE_IETF, lang.as_bytes());
-                } else {
-                    // Webm mode: DocTypeVersion 2 does not support 0x437D.
-                    // Always write "und" in the legacy 0x437C element, consistent with
-                    // the WebM specification and the review's finding that en-US etc.
-                    // should not be written into 0x437C for WebM output.
-                    put_binary(&mut display, ID_CHAP_LANGUAGE, b"und");
+                put_binary(&mut display, ID_CHAP_STRING, title.unwrap_or("").as_bytes());
+                // ChapLanguage is legacy ISO 639-2 only; BCP 47 tags belong in
+                // ChapLanguageBCP47 (ChapLanguageIETF), which demuxers prefer.
+                let is_iso639_2 = language.is_some_and(|lang| {
+                    lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_alphabetic())
+                });
+                match language {
+                    Some(lang) if !is_iso639_2 => {
+                        put_binary(&mut display, ID_CHAP_LANGUAGE_IETF, lang.as_bytes());
+                    }
+                    _ => {
+                        let lang = language.unwrap_or("und");
+                        put_binary(&mut display, ID_CHAP_LANGUAGE, lang.as_bytes());
+                    }
                 }
                 put_id(&mut atom, ID_CHAPTER_DISPLAY);
                 put_length(&mut atom, display.len() as u64);
@@ -2171,6 +2160,203 @@ mod tests {
         let mut needle = vec![0x46, 0x60, 0x8a];
         needle.extend_from_slice(b"image/jpeg");
         assert!(bytes.windows(needle.len()).any(|w| w == needle));
+    }
+
+    fn mux_chapter_bytes(title: Option<&str>, language: Option<&str>) -> Vec<u8> {
+        let (io, shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MatroskaMuxer::new(Mode::Matroska);
+        let streams = [audio_stream(CodecId::PcmS16le, 8000, 1)];
+        muxer.write_header(&mut io, &streams).unwrap();
+
+        let mut chapter = Chapter::new(1, Rational::new(1, 1000), 0, 1000);
+        if let Some(title) = title {
+            chapter.metadata.set("title", title);
+        }
+        if let Some(lang) = language {
+            chapter.metadata.set("language", lang);
+        }
+        muxer.set_chapters(&[chapter]).unwrap();
+
+        let mut packet = Packet::from_slice(b"audio");
+        packet.stream_index = 0;
+        packet.pts = 0;
+        packet.dts = 0;
+        packet.duration = 1;
+        packet.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &packet).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        shared.lock().unwrap().clone()
+    }
+
+    /// Collect ChapterDisplay payloads from the chapter masters only.
+    fn chapter_display_elements(bytes: &[u8]) -> Vec<Vec<u8>> {
+        fn walk(buf: &[u8], out: &mut Vec<Vec<u8>>) {
+            let mut pos = 0;
+            while pos < buf.len() {
+                let Some(id_len) =
+                    (1..=4).find(|n| pos + n <= buf.len() && (buf[pos] & (0x80 >> (n - 1))) != 0)
+                else {
+                    break;
+                };
+                let mut id = 0u32;
+                for &b in &buf[pos..pos + id_len] {
+                    id = (id << 8) | u32::from(b);
+                }
+                let size_start = pos + id_len;
+                if size_start >= buf.len() {
+                    break;
+                }
+                let first = buf[size_start];
+                let mut size_len = 1;
+                while size_len <= 8 && (first & (0x80 >> (size_len - 1))) == 0 {
+                    size_len += 1;
+                }
+                if size_len > 8 || size_start + size_len > buf.len() {
+                    break;
+                }
+                let mut size = usize::from(first) & (0xFFusize >> size_len);
+                for &b in &buf[size_start + 1..size_start + size_len] {
+                    size = (size << 8) | usize::from(b);
+                }
+                let data_start = size_start + size_len;
+                let data_end = data_start.saturating_add(size).min(buf.len());
+                let payload = &buf[data_start..data_end];
+                if id == ID_CHAPTER_DISPLAY {
+                    out.push(payload.to_vec());
+                }
+                if matches!(
+                    id,
+                    ID_SEGMENT | ID_CHAPTERS | ID_EDITION_ENTRY | ID_CHAPTER_ATOM
+                ) {
+                    walk(payload, out);
+                }
+                pos = data_end;
+            }
+        }
+
+        let mut out = Vec::new();
+        walk(bytes, &mut out);
+        out
+    }
+
+    fn display_children(display: &[u8]) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < display.len() {
+            let id_len = (1..=4)
+                .find(|n| display[pos] & (0x80 >> (n - 1)) != 0)
+                .unwrap();
+            let mut id = 0u32;
+            for &b in &display[pos..pos + id_len] {
+                id = (id << 8) | u32::from(b);
+            }
+            let size_start = pos + id_len;
+            let first = display[size_start];
+            let mut size_len = 1;
+            while size_len <= 8 && (first & (0x80 >> (size_len - 1))) == 0 {
+                size_len += 1;
+            }
+            let mut size = usize::from(first) & (0xFFusize >> size_len);
+            for &b in &display[size_start + 1..size_start + size_len] {
+                size = (size << 8) | usize::from(b);
+            }
+            let data_start = size_start + size_len;
+            out.push((
+                id,
+                String::from_utf8(display[data_start..data_start + size].to_vec()).unwrap(),
+            ));
+            pos = data_start + size;
+        }
+        out
+    }
+
+    #[test]
+    fn chapter_language_preserved_or_defaults_to_und() {
+        let with_lang = mux_chapter_bytes(Some("Intro"), Some("pol"));
+        let mut expected_pol = Vec::new();
+        put_binary(&mut expected_pol, ID_CHAP_LANGUAGE, b"pol");
+        assert!(
+            with_lang
+                .windows(expected_pol.len())
+                .any(|w| w == expected_pol),
+            "chapter language metadata should be preserved"
+        );
+
+        let without_lang = mux_chapter_bytes(Some("Intro"), None);
+        let mut expected_und = Vec::new();
+        put_binary(&mut expected_und, ID_CHAP_LANGUAGE, b"und");
+        assert!(
+            without_lang
+                .windows(expected_und.len())
+                .any(|w| w == expected_und),
+            "missing chapter language should fall back to und"
+        );
+    }
+
+    #[test]
+    fn chapter_bcp47_language_uses_chap_language_ietf() {
+        for tag in ["en-US", "zh-Hant"] {
+            let bytes = mux_chapter_bytes(Some("Intro"), Some(tag));
+            let displays = chapter_display_elements(&bytes);
+            assert_eq!(displays.len(), 1);
+            let children = display_children(&displays[0]);
+            assert_eq!(
+                children,
+                vec![
+                    (ID_CHAP_STRING, "Intro".to_string()),
+                    (ID_CHAP_LANGUAGE_IETF, tag.to_string()),
+                ]
+            );
+            let mut ietf_element = Vec::new();
+            put_binary(&mut ietf_element, ID_CHAP_LANGUAGE_IETF, tag.as_bytes());
+            assert!(bytes.windows(ietf_element.len()).any(|w| w == ietf_element));
+            let mut legacy_wrong = Vec::new();
+            put_binary(&mut legacy_wrong, ID_CHAP_LANGUAGE, tag.as_bytes());
+            assert!(
+                !bytes
+                    .windows(legacy_wrong.len())
+                    .any(|w| w == legacy_wrong.as_slice()),
+                "BCP 47 tag must never appear inside legacy 0x437C"
+            );
+        }
+    }
+
+    #[test]
+    fn chapter_language_only_writes_chapter_display_and_iso639_2_stays_legacy() {
+        let bytes = mux_chapter_bytes(None, Some("en-US"));
+        let displays = chapter_display_elements(&bytes);
+        assert_eq!(
+            displays.len(),
+            1,
+            "language-only chapter needs ChapterDisplay"
+        );
+        let children = display_children(&displays[0]);
+        assert_eq!(
+            children,
+            vec![
+                (ID_CHAP_STRING, String::new()),
+                (ID_CHAP_LANGUAGE_IETF, "en-US".to_string()),
+            ]
+        );
+
+        for tag in ["pol", "POL", "und"] {
+            let bytes = mux_chapter_bytes(None, Some(tag));
+            let displays = chapter_display_elements(&bytes);
+            assert_eq!(displays.len(), 1);
+            let children = display_children(&displays[0]);
+            assert_eq!(
+                children,
+                vec![
+                    (ID_CHAP_STRING, String::new()),
+                    (ID_CHAP_LANGUAGE, tag.to_string()),
+                ]
+            );
+        }
+
+        let without_title_or_lang = mux_chapter_bytes(None, None);
+        assert!(chapter_display_elements(&without_title_or_lang).is_empty());
     }
 
     #[test]
