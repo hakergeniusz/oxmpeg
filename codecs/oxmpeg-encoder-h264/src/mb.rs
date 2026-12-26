@@ -356,6 +356,35 @@ fn chroma_qp(qp: u8) -> u8 {
     }
 }
 
+/// Lower bound of `mb_qp_delta` (H.264 7.4.5): `-(26 + QpBdOffsetY / 2)`.
+/// The encoder is 8-bit only, so `QpBdOffsetY` is 0.
+pub(crate) const MB_QP_DELTA_MIN: i32 = -26;
+
+/// Upper bound of `mb_qp_delta` (H.264 7.4.5).
+pub(crate) const MB_QP_DELTA_MAX: i32 = 25;
+
+/// Clamps an `mb_qp_delta` to the H.264 7.4.5 range.
+fn clamp_mb_qp_delta(delta: i32) -> i32 {
+    delta.clamp(MB_QP_DELTA_MIN, MB_QP_DELTA_MAX)
+}
+
+/// `mb_qp_delta` that takes the running QP from `last_qp` to `qp`.
+///
+/// A QP pair inside 0..=51 can still differ by more than one delta may
+/// express (the range is asymmetric: -26..=25), so an out-of-range jump is a
+/// caller bug: a per-MB QP mode must clamp the QP it quantizes at before
+/// coding. It is a debug assertion here, and the release build writes the
+/// clamped value rather than an invalid bitstream.
+pub(crate) fn mb_qp_delta(last_qp: i32, qp: i32) -> i32 {
+    let delta = qp - last_qp;
+    debug_assert_eq!(
+        clamp_mb_qp_delta(delta),
+        delta,
+        "mb_qp_delta {delta} outside H.264 7.4.5 range for {last_qp} -> {qp}"
+    );
+    clamp_mb_qp_delta(delta)
+}
+
 /// Gathers the `N` top samples, `N` left samples and the top-left sample for
 /// intra prediction, using 128 (`Pixel::MID`) for unavailable neighbours,
 /// exactly like the decoder's `gather_top`/`gather_left`/`gather_top_left`.
@@ -1057,6 +1086,12 @@ pub struct MbCoder {
     /// `None` outside PAFF field pictures, where the frame/MBAFF-field
     /// index domains apply.
     paff_ref_list: Option<Vec<(usize, u8)>>,
+    /// Macroblock rows the encoder forces to intra coding even in P pictures
+    /// (intra refresh): one flag per macroblock in raster order. Inter
+    /// candidates are not tried for a forced macroblock, so the band is
+    /// guaranteed to be intra; the intra modes still compete by
+    /// rate-distortion among themselves.
+    forced_intra: Option<Vec<bool>>,
 }
 
 /// How MBAFF macroblock pairs choose between frame and field decoding.
@@ -1167,7 +1202,19 @@ impl MbCoder {
             field_inter_mbs: 0,
             direct8_ok: true,
             paff_ref_list: None,
+            forced_intra: None,
         }
+    }
+
+    /// Writes `mb_qp_delta` (H.264 7.4.5) and advances the running QP.
+    ///
+    /// QP is constant within a slice, so the delta is 0 today. Clamping keeps
+    /// a future per-MB QP mode from writing a value outside the spec range,
+    /// and the running QP follows the QP the decoder reconstructs.
+    fn write_mb_qp_delta(&mut self, bw: &mut BitWriter) {
+        let delta = mb_qp_delta(self.last_qp, i32::from(self.qp));
+        bw.put_se(delta);
+        self.last_qp += delta;
     }
 
     /// Enables MBAFF pair syntax: CAVLC then writes
@@ -1197,6 +1244,22 @@ impl MbCoder {
     /// MBAFF field index domain.
     pub fn set_paff_ref_list(&mut self, list: Vec<(usize, u8)>) {
         self.paff_ref_list = Some(list);
+    }
+
+    /// Forces the macroblocks selected by `mask` (raster order) to intra
+    /// coding: intra refresh codes a moving band of macroblock rows as intra
+    /// in P pictures so the picture is progressively refreshed without IDR
+    /// bitrate spikes.
+    pub fn set_forced_intra(&mut self, mask: Vec<bool>) {
+        debug_assert_eq!(mask.len(), self.is_intra.len());
+        self.forced_intra = Some(mask);
+    }
+
+    /// Whether the macroblock at `(mb_x, mb_y)` is forced to intra coding.
+    fn is_forced_intra(&self, mb_x: usize, mb_y: usize) -> bool {
+        self.forced_intra
+            .as_ref()
+            .is_some_and(|mask| mask[mb_y * self.mb_width + mb_x])
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -2159,8 +2222,7 @@ impl MbCoder {
         let cbp = coded.luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma blocks in H.264 block scan order (DC is coded in its block).
@@ -2311,8 +2373,7 @@ impl MbCoder {
         let cbp = luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // 8x8 luma coefficients, four 4x4 scans each, in H.264 block scan
@@ -2683,8 +2744,7 @@ impl MbCoder {
             + 12 * u32::from(coded.luma_cbp != 0);
         bw.put_ue(mb_type + mb_type_offset);
         bw.put_ue(u32::from(coded.chroma_mode));
-        bw.put_se(i32::from(self.qp) - self.last_qp);
-        self.last_qp = i32::from(self.qp);
+        self.write_mb_qp_delta(bw);
 
         // Luma DC in the macroblock's coefficient scan order.
         let scan = coeff_scan_4x4(self.is_field(mb_x, mb_y));
@@ -2886,6 +2946,9 @@ impl MbCoder {
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let skip_mv = mvpred::predict_mv_skip_full(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
         );
@@ -2895,7 +2958,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -2904,23 +2967,26 @@ impl MbCoder {
         let mut best_ssd = skip_ssd;
 
         // P_L0_16x16 trial.
-        let state = self.save_state(bw, recon, mb_x, mb_y);
-        let start = bw.bits_written();
-        let inter_ssd = self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = bw.bits_written() - start;
-        self.restore_state(bw, recon, mb_x, mb_y, state);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let inter_ssd =
+                self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // P_16x8 / P_8x16 trials: two 16x8 or 8x16 partitions, each with its
         // own MV and directional median predictor (H.264 8.4.1.3.2).
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, ssd, parts) =
                     self.try_p16(bw, source, recon, refs, mb_x, mb_y, best_mv, split);
@@ -2953,7 +3019,8 @@ impl MbCoder {
         // P_8x8 decision that already wins with plain 8x8 partitions, so a
         // marginal split cannot drag the picture below the 16x16 coding.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8
+        if !forced
+            && self.p8x8
             && !self.is_field(mb_x, mb_y)
             && let (p8_cost, p8_ssd, plans) =
                 self.try_p8x8(bw, source, recon, refs, mb_x, mb_y, best_mv, false)
@@ -5065,8 +5132,7 @@ impl MbCoder {
             bw.put_bit(false); // transform_size_8x8_flag: inter uses 4x4 here
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma residual blocks in H.264 block scan order.
@@ -5112,8 +5178,7 @@ impl MbCoder {
             bw.put_bit(true); // transform_size_8x8_flag
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         let mb_width = self.mb_width;
@@ -5868,6 +5933,9 @@ impl MbCoder {
         }
         self.sync_mv_field(mb_x, mb_y);
         cabac.set_cur_field(self.is_field(mb_x, mb_y));
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
@@ -5879,7 +5947,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -5889,19 +5957,21 @@ impl MbCoder {
         let mut best_mode = 0u8;
 
         // P_L0_16x16 trial.
-        let checkpoint = cabac.checkpoint(mb_x, mb_y);
-        let start = cabac.bits_written();
-        let state = self.save_samples(recon, mb_x, mb_y);
-        let inter_ssd =
-            self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = cabac.bits_written() - start;
-        self.restore_samples(recon, mb_x, mb_y, state);
-        cabac.rollback(checkpoint);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let inter_ssd =
+                self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // I_16x16 trial.
@@ -5924,7 +5994,7 @@ impl MbCoder {
         // sub-partitions. Its reconstruction must also beat the incumbent to
         // win, so a marginal rate win cannot lower PSNR.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p8x8 && !self.is_field(mb_x, mb_y) {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
@@ -5997,7 +6067,7 @@ impl MbCoder {
         // P_16x8 / P_8x16 trials.
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, _, parts) =
                     self.try_p16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, split);
@@ -8506,5 +8576,37 @@ fn copy_mb(
         let row = chroma_v.at(cx, j);
         recon.cb[row..row + 8].copy_from_slice(&source.cb[row..row + 8]);
         recon.cr[row..row + 8].copy_from_slice(&source.cr[row..row + 8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H.264 7.4.5 bounds `mb_qp_delta` to -26..=25: every QP pair whose
+    /// difference already fits passes through unchanged.
+    #[test]
+    fn mb_qp_delta_passes_every_in_range_qp_pair() {
+        for last in 0..=51 {
+            for qp in 0..=51 {
+                let delta = qp - last;
+                if (MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&delta) {
+                    assert_eq!(mb_qp_delta(last, qp), delta, "{last} -> {qp}");
+                }
+            }
+        }
+    }
+
+    /// An out-of-range delta is clamped to the spec bounds (the release path;
+    /// debug builds assert first).
+    #[test]
+    fn out_of_range_mb_qp_delta_is_clamped() {
+        assert_eq!(clamp_mb_qp_delta(26), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(51), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(-27), MB_QP_DELTA_MIN);
+        assert_eq!(clamp_mb_qp_delta(-51), MB_QP_DELTA_MIN);
+        for delta in -100..=100 {
+            assert!((MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&clamp_mb_qp_delta(delta)));
+        }
     }
 }

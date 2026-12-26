@@ -107,6 +107,14 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         PixelFormat::Argb | PixelFormat::Rgba | PixelFormat::Abgr | PixelFormat::Bgra => {
             FormatInfo::new(0, 0, [4, 0, 0, 0], false)
         }
+        // Packed 32-bit RGB with a padding byte: 0RGB, RGB0, 0BGR, BGR0.
+        PixelFormat::Xrgb | PixelFormat::Rgbx | PixelFormat::Xbgr | PixelFormat::Bgrx => {
+            FormatInfo::new(0, 0, [4, 0, 0, 0], false)
+        }
+        // Packed 16-bit RGB: RGB565, RGB555, RGB444.
+        PixelFormat::Rgb565 | PixelFormat::Rgb555 | PixelFormat::Rgb444 => {
+            FormatInfo::new(0, 0, [2, 0, 0, 0], false)
+        }
         PixelFormat::Gray8 | PixelFormat::MonoWhite | PixelFormat::MonoBlack => {
             FormatInfo::new(0, 0, [1, 0, 0, 0], false)
         }

@@ -15,5 +15,10 @@ oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-encoder-flac = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+
 [lints]
 workspace = true

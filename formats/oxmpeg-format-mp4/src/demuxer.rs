@@ -175,17 +175,25 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
-    // Step 4: Mark keyframes from stss (1-indexed).
-    // If stss is absent, all samples are keyframes.
+    // Step 4: Mark keyframes from stss, mirroring mov_build_index() in
+    // FFmpeg's mov.c. Entries are 1-indexed, but a table whose first entry is
+    // 0 is treated as 0-indexed (`key_off`), and the cursor advances only when
+    // an entry matches, so a malformed unsorted table marks the same samples
+    // FFmpeg would. If stss is absent (or present but empty), every sample is
+    // a sync sample (ISO/IEC 14496-12 8.6.6).
     if sync_samples.is_empty() {
         for s in &mut samples {
             s.is_keyframe = true;
         }
     } else {
-        for &sync_idx in sync_samples {
-            let idx = sync_idx.saturating_sub(1) as usize;
-            if idx < samples.len() {
-                samples[idx].is_keyframe = true;
+        let key_off = usize::from(sync_samples[0] > 0);
+        let mut stss_index = 0;
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i + key_off == sync_samples[stss_index] as usize {
+                s.is_keyframe = true;
+                if stss_index + 1 < sync_samples.len() {
+                    stss_index += 1;
+                }
             }
         }
     }
@@ -203,9 +211,37 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
     samples
 }
 
+/// Use the `cslg` summary as a decode-timeline baseline hint: move DTS back by
+/// the composition-to-decode shift and add the same amount to every
+/// composition offset. Composition times (`dts + cts_offset`) are unchanged,
+/// but the offsets become non-negative and DTS starts at `-shift`, matching
+/// FFmpeg's `dts_shift` handling of negative `ctts` values in
+/// `mov_build_index()` (mov.c). Only a positive shift is applied; a missing or
+/// zero-shift `cslg` leaves the sample table untouched.
+fn apply_cslg_shift(samples: &mut [SampleEntry], cslg: Option<&boxes::Cslg>) {
+    let Some(cslg) = cslg else { return };
+    let shift = cslg.composition_to_dts_shift;
+    if shift <= 0 {
+        return;
+    }
+    let shift_i32 = i32::try_from(shift).unwrap_or(i32::MAX);
+    for sample in samples {
+        sample.dts = sample.dts.saturating_sub(shift);
+        sample.cts_offset = sample.cts_offset.saturating_add(shift_i32);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Track parsing state (temporary, used during read_header)
 // ---------------------------------------------------------------------------
+
+/// One `tfra` entry of the `mfra` index (ISO 14496-12 8.16.6): the earliest
+/// presentation time of a fragment and the file offset of its `moof`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MfraEntry {
+    time: u64,
+    moof_offset: u64,
+}
 
 struct TrackParseState {
     handler_type: [u8; 4],
@@ -227,6 +263,8 @@ struct TrackParseState {
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
+    /// Composition-to-decode summary from cslg, when present.
+    cslg: Option<boxes::Cslg>,
     /// Per-sample dependency bytes from sdtp, in sample order.
     sdtp: Vec<u8>,
     /// Edit list entries from `edts/elst`, if present.
@@ -238,6 +276,8 @@ struct TrackParseState {
     title: Option<String>,
     /// Samples collected from `moof` fragments, appended after the moov ones.
     frag_samples: Vec<SampleEntry>,
+    /// Random access index entries from the file-level `mfra`, if present.
+    mfra_entries: Vec<MfraEntry>,
 }
 
 impl TrackParseState {
@@ -258,11 +298,13 @@ impl TrackParseState {
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
             ctts: Vec::new(),
+            cslg: None,
             sdtp: Vec::new(),
             elst: Vec::new(),
             language: None,
             title: None,
             frag_samples: Vec::new(),
+            mfra_entries: Vec::new(),
         }
     }
 
@@ -327,6 +369,30 @@ struct Mp4TrackState {
     /// Description index used by the last emitted sample (FFmpeg's
     /// `MOVStreamContext::last_stsd_index`).
     last_stsd_index: usize,
+    /// Random access index entries from the file-level `mfra`, if present.
+    mfra_entries: Vec<MfraEntry>,
+}
+
+impl Mp4TrackState {
+    /// First sample of the fragment whose earliest presentation time is at or
+    /// before `timestamp`, using the `mfra` random access index. `None` when
+    /// there is no index or it does not land inside the sample table.
+    fn mfra_sample_for(&self, timestamp: i64) -> Option<usize> {
+        if self.mfra_entries.is_empty() || self.samples.is_empty() {
+            return None;
+        }
+        let timestamp = timestamp.max(0) as u64;
+        let entry = self
+            .mfra_entries
+            .partition_point(|e| e.time <= timestamp)
+            .saturating_sub(1);
+        let moof_offset = self.mfra_entries[entry].moof_offset;
+        // Samples are stored in fragment order and their payload offsets come
+        // after the moof that describes them, so the first sample at or past
+        // the moof offset starts the indexed fragment.
+        let idx = self.samples.partition_point(|s| s.offset < moof_offset);
+        (idx < self.samples.len()).then_some(idx)
+    }
 }
 
 pub struct Mp4Demuxer {
@@ -409,6 +475,23 @@ impl Demuxer for Mp4Demuxer {
         // described by the moof/trun boxes that follow (or precede) it.
         if fragmented {
             scan_fragments(io, file_size, &trex, &mut track_states)?;
+            // FFmpeg disables advanced edit lists for fragmented MP4: the edit
+            // list only shifts the fragment timestamps by its media time
+            // (`MOVStreamContext::time_offset`).
+            for tps in &mut track_states {
+                let (time_offset, _) =
+                    fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                if time_offset != 0 {
+                    for sample in &mut tps.frag_samples {
+                        sample.dts = sample.dts.saturating_sub(time_offset);
+                    }
+                }
+            }
+            // The random access index sits after every fragment; read it from
+            // the end so seek() can jump straight to a fragment start.
+            if io.is_seekable() {
+                read_mfra(io, file_size, &mut track_states)?;
+            }
         }
 
         // Build streams and sample indices from parsed tracks
@@ -439,6 +522,7 @@ impl Demuxer for Mp4Demuxer {
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
             let mut samples = build_sample_index(&tps.sample_tables());
+            apply_cslg_shift(&mut samples, tps.cslg.as_ref());
             samples.extend_from_slice(&tps.frag_samples);
 
             let nb_frames = samples.len() as i64;
@@ -522,20 +606,46 @@ impl Demuxer for Mp4Demuxer {
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
 
-                // Edit list: trim encoder priming and padding from the
-                // decoded samples (FFmpeg's mov_fix_index skip_samples).
-                apply_edit_list(
-                    &mut samples,
-                    &tps.elst,
-                    movie_timescale,
-                    tps.timescale,
-                    stsd.sample_rate,
-                );
+                if fragmented {
+                    // The edit list's media time is the AAC decoder's
+                    // initial padding (mov_read_header): hand it over as the
+                    // first packets' trim, like FFmpeg's skip_samples.
+                    if codec_id == CodecId::Aac {
+                        let (_, start_time) =
+                            fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                        let mut priming =
+                            rescale_samples(start_time, stsd.sample_rate, tps.timescale);
+                        for sample in samples.iter_mut() {
+                            if priming == 0 {
+                                break;
+                            }
+                            let take = priming.min(sample.duration);
+                            sample.trim_start = sample.trim_start.saturating_add(take);
+                            priming -= take;
+                        }
+                    }
+                } else {
+                    // Edit list: trim encoder priming and padding from the
+                    // decoded samples (FFmpeg's mov_fix_index skip_samples).
+                    apply_edit_list(
+                        &mut samples,
+                        &tps.elst,
+                        movie_timescale,
+                        tps.timescale,
+                        stsd.sample_rate,
+                    );
+                }
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
-                stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
-                    .map_or(track_duration, |total| track_duration.min(total));
+                // The simple fragmented edit list does not shorten the
+                // stream; the fragments carry its duration.
+                stream.duration = if fragmented {
+                    track_duration
+                } else {
+                    edit_list_total(&tps.elst, movie_timescale, tps.timescale)
+                        .map_or(track_duration, |total| track_duration.min(total))
+                };
                 stream.nb_frames = nb_frames;
                 apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
@@ -569,6 +679,7 @@ impl Demuxer for Mp4Demuxer {
                 timescale: tps.timescale,
                 stsd_entries: tps.stsd_entries.clone(),
                 last_stsd_index: primary_stsd_index,
+                mfra_entries: tps.mfra_entries.clone(),
             });
         }
 
@@ -686,10 +797,15 @@ impl Demuxer for Mp4Demuxer {
             .find(|t| t.stream_index == stream_index)
             .ok_or(Error::StreamNotFound)?;
 
-        // Binary search for the nearest keyframe at or before the target timestamp
-        let target_sample = match track.samples.binary_search_by_key(&timestamp, |s| s.dts) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
+        // Prefer the mfra random access index when present: it names the
+        // first sample of the fragment covering the timestamp. Fall back to
+        // a binary search over the sample table.
+        let target_sample = match track.mfra_sample_for(timestamp) {
+            Some(i) => i,
+            None => match track.samples.binary_search_by_key(&timestamp, |s| s.dts) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            },
         };
 
         // Walk backwards to find a keyframe
@@ -1277,6 +1393,12 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
                 tps.fixed_sample_size = fixed;
                 tps.sample_sizes = per_sample;
             }
+            b"stz2" => {
+                // Compact sample sizes: same per-sample table as stsz.
+                let (fixed, per_sample) = boxes::parse_stz2(io)?;
+                tps.fixed_sample_size = fixed;
+                tps.sample_sizes = per_sample;
+            }
             b"stco" => {
                 tps.chunk_offsets = boxes::parse_stco(io)?;
             }
@@ -1288,6 +1410,9 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"ctts" => {
                 tps.ctts = boxes::parse_ctts(io)?;
+            }
+            b"cslg" => {
+                tps.cslg = boxes::parse_cslg(io, payload_size)?;
             }
             b"sdtp" => {
                 // Payload minus the 4-byte version/flags header is one byte
@@ -1374,6 +1499,107 @@ fn scan_fragments(
             break;
         }
         pos = box_end;
+    }
+    Ok(())
+}
+
+/// Read the trailing `mfra` random access index and attach its `tfra` entries
+/// to the matching tracks (`mov_read_mfra()` in FFmpeg's mov.c).
+///
+/// The box is located from the end of the file: its last four bytes hold the
+/// total `mfra` size. A file without one, or with a malformed trailer, is left
+/// without entries: the index only speeds up seeking, decoding does not need
+/// it. The I/O position is restored afterwards.
+fn read_mfra(io: &mut BufferedIo, file_size: u64, tracks: &mut [TrackParseState]) -> Result<()> {
+    if file_size < 4 {
+        return Ok(());
+    }
+    let original_pos = io.tell()?;
+    io.seek(file_size - 4)?;
+    let mfra_size = u64::from(io.read_u32be()?);
+    if mfra_size == 0 || mfra_size > file_size {
+        io.seek(original_pos)?;
+        return Ok(());
+    }
+    let start = file_size - mfra_size;
+    io.seek(start)?;
+    let header = boxes::read_box_header(io)?;
+    if &header.box_type != b"mfra" {
+        io.seek(original_pos)?;
+        return Ok(());
+    }
+    let end = if header.size == 0 {
+        file_size
+    } else {
+        (start + header.size).min(file_size)
+    };
+    while io.tell()? + 8 <= end {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end);
+        if &header.box_type == b"tfra" {
+            parse_tfra(io, box_end, tracks)?;
+        }
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    io.seek(original_pos)?;
+    Ok(())
+}
+
+/// Parse one `tfra` box (`read_tfra()` in FFmpeg's mov.c): a track ID, the
+/// byte widths of the traf/trun/sample numbers, and (time, moof offset)
+/// entries. Version 1 entries use 64-bit time and offset, version 0 32-bit.
+fn parse_tfra(io: &mut BufferedIo, end_pos: u64, tracks: &mut [TrackParseState]) -> Result<()> {
+    ensure_box_budget(io, end_pos, 4)?;
+    let (version, _flags) = boxes::read_full_box_header(io)?;
+    ensure_box_budget(io, end_pos, 12)?;
+    let track_id = io.read_u32be()?;
+    let field_length = io.read_u32be()?;
+    let item_count = io.read_u32be()?;
+
+    // The low bits of field_length give the number of bytes of each number,
+    // minus one (ISO 14496-12 8.16.6.2).
+    let number_sizes = [
+        ((field_length >> 4) & 3) + 1, // traf number
+        ((field_length >> 2) & 3) + 1, // trun number
+        (field_length & 3) + 1,        // sample number
+    ];
+    let entry_size =
+        if version == 1 { 16 } else { 8 } + number_sizes.iter().map(|&s| u64::from(s)).sum::<u64>();
+    // Bound the count by the room left in the box before looping over it.
+    if u64::from(item_count).saturating_mul(entry_size) > end_pos.saturating_sub(io.tell()?) {
+        return Err(Error::InvalidData);
+    }
+
+    let mut entries = Vec::with_capacity(item_count as usize);
+    for _ in 0..item_count {
+        let time = if version == 1 {
+            io.read_u64be()?
+        } else {
+            u64::from(io.read_u32be()?)
+        };
+        let moof_offset = if version == 1 {
+            io.read_u64be()?
+        } else {
+            u64::from(io.read_u32be()?)
+        };
+        for &size in &number_sizes {
+            io.skip(u64::from(size))?;
+        }
+        entries.push(MfraEntry { time, moof_offset });
+    }
+
+    if let Some(track) = tracks.iter_mut().find(|t| t.track_id == track_id) {
+        track.mfra_entries.extend(entries);
+        // Entries follow fragment order, which is ascending for a normal
+        // stream; sort anyway so the seek lookup can rely on binary search.
+        track.mfra_entries.sort_by_key(|e| e.time);
     }
     Ok(())
 }
@@ -1892,6 +2118,42 @@ fn edit_list_total(elst: &[boxes::ElstEntry], movie_timescale: u32, timescale: u
     )
 }
 
+/// Edit-list times of a fragmented track, mirroring FFmpeg's
+/// `mov_build_index()` when `advanced_editlist` is disabled (it always is for
+/// fragmented MP4): `(time_offset, start_time)` in track timescale units.
+///
+/// `time_offset` is the media time of the first non-empty edit minus the
+/// duration of a leading empty edit; fragment timestamps are shifted by it.
+/// `start_time` is that media time itself, exposed as the AAC decoder's
+/// initial padding.
+fn fragment_edit_times(
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+) -> (i64, i64) {
+    if elst.is_empty() || movie_timescale == 0 || timescale == 0 {
+        return (0, 0);
+    }
+    let mut empty_duration = 0i64;
+    let mut start_time = 0i64;
+    let mut edit_start_index = 0usize;
+    for (i, edit) in elst.iter().enumerate() {
+        if i == 0 && edit.media_time == -1 {
+            // The first empty edit is the stream start relative to the
+            // presentation; its duration is in movie timescale units.
+            empty_duration = rescale_units(
+                edit.duration,
+                i64::from(timescale),
+                i64::from(movie_timescale),
+            );
+            edit_start_index = 1;
+        } else if i == edit_start_index && edit.media_time >= 0 {
+            start_time = edit.media_time;
+        }
+    }
+    (start_time.saturating_sub(empty_duration), start_time)
+}
+
 /// Translate an edit list into per-sample priming/padding trims.
 ///
 /// Mirrors FFmpeg's mov_fix_index(): samples before an edit's media time are
@@ -2023,7 +2285,7 @@ inventory::submit!(&Mp4DemuxerFactory as &dyn DemuxerFactory);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::muxer::Mp4Muxer;
+    use crate::muxer::{FragmentOptions, Mp4Muxer, Mp4MuxerOptions};
     use oxmpeg_codec::decoder::CodecParameters;
     use oxmpeg_core::buffer::Buffer;
     use oxmpeg_core::rational::Rational;
@@ -2045,6 +2307,23 @@ mod tests {
         height: u32,
         packets: &[(Vec<u8>, i64, i64, i64, bool)], // (data, pts, dts, duration, is_key)
     ) {
+        mux_test_mp4_with_options(
+            path,
+            width,
+            height,
+            packets,
+            crate::muxer::Mp4MuxerOptions::default(),
+        );
+    }
+
+    /// Same as [`mux_test_mp4`] but with explicit muxer options.
+    fn mux_test_mp4_with_options(
+        path: &str,
+        width: u32,
+        height: u32,
+        packets: &[(Vec<u8>, i64, i64, i64, bool)], // (data, pts, dts, duration, is_key)
+        options: crate::muxer::Mp4MuxerOptions,
+    ) {
         let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
         params.width = width;
         params.height = height;
@@ -2052,7 +2331,7 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::new();
+        let mut muxer = Mp4Muxer::with_options(options);
         let file_io = FileIo::create(path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
         muxer.write_header(&mut io, &[stream]).unwrap();
@@ -2144,6 +2423,73 @@ mod tests {
         assert!(short.iter().all(|s| !s.is_disposable));
     }
 
+    #[test]
+    fn test_sample_index_marks_stss_sync_samples() {
+        // Five samples, stss (1-indexed) at positions 1 and 4.
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let sync = [1u32, 4];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [true, false, false, true, false]
+        );
+
+        // Absent stss: every sample is a sync sample.
+        let absent = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert!(absent.iter().all(|s| s.is_keyframe));
+    }
+
+    #[test]
+    fn test_sample_index_stss_ffmpeg_quirks() {
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let build = |sync: &[u32]| {
+            build_sample_index(&SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: sync,
+                ctts: &[],
+                sdtp: &[],
+            })
+            .iter()
+            .map(|s| s.is_keyframe)
+            .collect::<Vec<_>>()
+        };
+
+        // mov_build_index() treats a table whose first entry is 0 as
+        // 0-indexed (key_off = 0), so [0, 3] marks samples 1 and 4.
+        assert_eq!(build(&[0, 3]), [true, false, false, true, false]);
+        // The stss cursor only advances on a match: an unsorted [4, 2] marks
+        // sample 4, then never finds the already-passed 2.
+        assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
+    }
+
     fn sample(dts: i64, duration: u32) -> SampleEntry {
         SampleEntry {
             offset: 0,
@@ -2184,6 +2530,39 @@ mod tests {
         assert_eq!(samples[2].trim_end, 0);
         // Frame 3 is past the edit end: dropped.
         assert_eq!(samples[3].trim_start, 1024);
+    }
+
+    /// Fragmented edit lists only shift timestamps: media time minus a
+    /// leading empty edit is the offset, media time itself is the padding.
+    #[test]
+    fn test_fragment_edit_times() {
+        // AAC priming: one open-ended edit at 1024.
+        let priming = [boxes::ElstEntry {
+            duration: 0,
+            media_time: 1024,
+        }];
+        assert_eq!(fragment_edit_times(&priming, 1000, 44100), (1024, 1024));
+
+        // Start delay: empty edit of 1 s (movie timescale 1000) then the
+        // real edit at 0. The offset is negative, so timestamps move forward.
+        let delay = [
+            boxes::ElstEntry {
+                duration: 1000,
+                media_time: -1,
+            },
+            boxes::ElstEntry {
+                duration: 0,
+                media_time: 0,
+            },
+        ];
+        assert_eq!(
+            fragment_edit_times(&delay, 1000, 44100),
+            (-44100, 0),
+            "the empty edit is rescaled to track timescale"
+        );
+
+        // No edit list: no shift.
+        assert_eq!(fragment_edit_times(&[], 1000, 44100), (0, 0));
     }
 
     #[test]
@@ -2479,6 +2858,71 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
+    /// Fragmented file with a trailing mfra: the index is parsed at header
+    /// time and seek() uses it to land on the fragment start.
+    #[test]
+    fn test_demux_fragmented_seek_uses_mfra() {
+        let path = "/tmp/oxmpeg_test_mp4_frag_seek.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            fragment: Some(FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..6i64 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0x40 + i as u8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1;
+            // Keyframes at 0 and 3: two fragments of three samples.
+            if i == 0 || i == 3 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+
+        // The trailing mfra was parsed: one entry per fragment start.
+        let entries = demuxer.tracks[0].mfra_entries.clone();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].time, 0);
+        assert_eq!(entries[1].time, 3);
+        // Timestamp 4 falls in the second fragment, whose first sample is 3.
+        assert_eq!(demuxer.tracks[0].mfra_sample_for(4), Some(3));
+
+        demuxer.seek(&mut io, 0, 4, SeekFlags::BACKWARD).unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.dts, 3);
+        assert!(pkt.flags.contains(PacketFlags::KEY));
+
+        demuxer.seek(&mut io, 0, 0, SeekFlags::BACKWARD).unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.dts, 0);
+        assert!(pkt.flags.contains(PacketFlags::KEY));
+
+        std::fs::remove_file(path).ok();
+    }
+
     #[test]
     fn test_demux_cts_offsets() {
         let path = "/tmp/oxmpeg_test_mp4_demux_cts.mp4";
@@ -2537,9 +2981,12 @@ mod tests {
         }
 
         assert_eq!(read_pkts.len(), 4);
-        // Verify DTS is monotonically increasing
+        // The cslg shift (1, from the -1 ctts entry) moves the decode
+        // baseline back: DTS starts at -1 and stays monotonic, while the
+        // composition offsets are raised by 1 and PTS is unchanged. This
+        // mirrors FFmpeg's dts_shift handling of negative ctts.
         for (i, pkt) in read_pkts.iter().enumerate() {
-            assert_eq!(pkt.dts, i as i64, "dts mismatch at {i}");
+            assert_eq!(pkt.dts, i as i64 - 1, "dts mismatch at {i}");
         }
         // Verify PTS matches what we wrote
         assert_eq!(read_pkts[0].pts, 1); // I: pts=1, dts=0
@@ -2603,5 +3050,63 @@ mod tests {
         assert_eq!(count, 3);
 
         std::fs::remove_file(path).ok();
+    }
+
+    /// stz2 (compact sample sizes) parses into the same packets as the stsz
+    /// equivalent of the same stream.
+    #[test]
+    fn test_demux_stz2_matches_stsz() {
+        let stsz_path = "/tmp/oxmpeg_test_mp4_stz2_stsz.mp4";
+        let stz2_path = "/tmp/oxmpeg_test_mp4_stz2_compact.mp4";
+        let packets: Vec<(Vec<u8>, i64, i64, i64, bool)> = vec![
+            (vec![1u8; 64], 0, 0, 1, true),
+            (vec![2u8; 32], 1, 1, 1, false),
+            (vec![3u8; 100], 2, 2, 1, false),
+        ];
+        mux_test_mp4(stsz_path, 320, 240, &packets);
+        mux_test_mp4_with_options(
+            stz2_path,
+            320,
+            240,
+            &packets,
+            crate::muxer::Mp4MuxerOptions {
+                compact_sample_sizes: true,
+                ..Default::default()
+            },
+        );
+
+        // The compact file really is 8-bit stz2 (sizes 32..100), not stsz.
+        let data = std::fs::read(stz2_path).unwrap();
+        let pos = data
+            .windows(4)
+            .position(|w| w == b"stz2")
+            .expect("stz2 box");
+        assert_eq!(data[pos + 11], 8, "expected an 8-bit stz2 field");
+        assert!(!data.windows(4).any(|w| w == b"stsz"));
+
+        let read_packets = |path: &str| -> Vec<(Vec<u8>, i64, i64, i64, bool)> {
+            let mut demuxer = Mp4Demuxer::new();
+            let file_io = FileIo::open(path).expect("open file");
+            let mut io = BufferedIo::new(Box::new(file_io));
+            demuxer.read_header(&mut io).unwrap();
+            let mut out = Vec::new();
+            while let Ok(pkt) = demuxer.read_packet(&mut io) {
+                out.push((
+                    pkt.data.data().to_vec(),
+                    pkt.pts,
+                    pkt.dts,
+                    pkt.duration,
+                    pkt.flags.contains(PacketFlags::KEY),
+                ));
+            }
+            out
+        };
+
+        let from_stsz = read_packets(stsz_path);
+        let from_stz2 = read_packets(stz2_path);
+        assert_eq!(from_stz2, from_stsz, "stz2 packets differ from stsz");
+
+        std::fs::remove_file(stsz_path).ok();
+        std::fs::remove_file(stz2_path).ok();
     }
 }

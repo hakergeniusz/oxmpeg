@@ -134,6 +134,7 @@ impl InputContext {
     ) -> Result<Self> {
         let source = open_url(path, ProtocolFlags::READ)?;
         let mut io = BufferedIo::new(source);
+        io.set_name(path);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
@@ -181,6 +182,9 @@ impl InputContext {
         let mut demuxer = factory
             .create()
             .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        // Demuxers that follow references to other resources (HLS, concat)
+        // resolve relative paths against the URL the input was opened from.
+        demuxer.set_input_url(path);
         for (key, value) in options {
             demuxer.set_option(key, value)?;
         }
@@ -482,11 +486,14 @@ impl OutputContext {
         options: &[(String, String)],
         chapters: &[Chapter],
     ) -> Result<Self> {
-        let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let mut muxer = factory.create()?;
-        muxer.set_output_url(path)?;
-        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
-        Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
+        Self::create_with_options_metadata_and_chapters(
+            path,
+            format_name,
+            streams,
+            options,
+            &[],
+            chapters,
+        )
     }
 
     /// Create an output file with muxer options, container metadata and

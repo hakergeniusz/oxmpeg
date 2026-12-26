@@ -3,7 +3,9 @@
 //
 // WebM is a subset of the Matroska container format. Video, audio and
 // subtitle tracks (SubRip, ASS/SSA, WebVTT, VobSub, DVB) are exposed as
-// streams; other track kinds are skipped.
+// streams; other track kinds are skipped. Matroska attachments (fonts,
+// cover art) become attachment streams whose file bytes live in
+// CodecPrivate/extradata.
 //
 // Format reference: https://www.matroska.org/technical/elements.html
 // EBML spec: https://matroska-org.github.io/libebml/specs.html
@@ -87,6 +89,7 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
+const REFERENCE_BLOCK: u32 = 0xFB;
 const DISCARD_PADDING: u32 = 0x75A2;
 
 // EBML global elements (can appear anywhere)
@@ -135,7 +138,18 @@ const TAG_ATTACHMENT_UID: u32 = 0x63C6;
 
 // Other top-level elements to skip
 const CUES: u32 = 0x1C53_BB6B;
+
+// Attachments (fonts, cover art): matroska.h MATROSKA_ID_*
 const ATTACHMENTS: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_DESCRIPTION: u32 = 0x467E;
+const FILE_NAME: u32 = 0x466E;
+const FILE_MIME_TYPE: u32 = 0x4660;
+const FILE_DATA: u32 = 0x465C;
+
+/// Upper bound for one attachment's FileData. Fonts and cover art are a few
+/// hundred kilobytes; the cap keeps a corrupt size from allocating up front.
+const MAX_ATTACHMENT_SIZE: u64 = 64 * 1024 * 1024;
 
 // Cues (the seek index written by most muxers)
 const CUE_POINT: u32 = 0xBB;
@@ -661,6 +675,26 @@ impl MatroskaTags {
 }
 
 // ---------------------------------------------------------------------------
+// Attachment info parsed from the Attachments element
+// ---------------------------------------------------------------------------
+
+/// One `AttachedFile`, mirroring FFmpeg's `MatroskaAttachment`
+/// (libavformat/matroskadec.h). Exposed as an attachment stream: the file
+/// bytes become CodecPrivate/extradata, the name, mime type and description
+/// become stream metadata.
+#[derive(Debug, Clone, Default)]
+struct MatroskaAttachment {
+    /// FileName: original name, exposed as stream metadata.
+    filename: String,
+    /// FileMimeType: exposed as stream metadata.
+    mime: String,
+    /// FileDescription: exposed as the stream title.
+    description: String,
+    /// FileData: the raw attached bytes.
+    data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
@@ -697,6 +731,8 @@ pub struct WebmDemuxer {
     tags_seen: bool,
     /// Tag groups parsed from the Tags element.
     tags: Vec<MatroskaTags>,
+    /// Attachments parsed from the Attachments element.
+    attachments: Vec<MatroskaAttachment>,
     /// Cluster seek index, built lazily on the first seek: (timestamp in
     /// timecode units, absolute byte position of the Cluster element),
     /// sorted by timestamp. Comes from the Cues element when present,
@@ -820,6 +856,7 @@ impl WebmDemuxer {
             metadata: Metadata::new(),
             tags_seen: false,
             tags: Vec::new(),
+            attachments: Vec::new(),
             cluster_index: Vec::new(),
             index_built: false,
             skip_before: None,
@@ -833,7 +870,9 @@ impl WebmDemuxer {
     ///
     /// Params: raw block `data` (track VINT, 16-bit timecode delta, flags
     /// byte, laces), byte `pos`, optional `block_duration` in timestamp
-    /// units, and `discard_padding_ns` (positive trims the end, negative
+    /// units, `is_keyframe` (None for a SimpleBlock, whose keyframe bit is
+    /// authoritative; Some for a BlockGroup, whose ReferenceBlock presence
+    /// decides), and `discard_padding_ns` (positive trims the end, negative
     /// trims the start).
     /// Returns: one packet per lace for a wanted track (a single packet when
     /// the block is not laced), or an empty vector when the block belongs to
@@ -843,6 +882,7 @@ impl WebmDemuxer {
         data: &[u8],
         pos: u64,
         block_duration: Option<u64>,
+        is_keyframe: Option<bool>,
         discard_padding_ns: i64,
     ) -> Result<Vec<Packet>> {
         // Parse track number (VINT with size encoding).
@@ -855,9 +895,13 @@ impl WebmDemuxer {
         // Timecode delta: signed 16-bit big-endian.
         let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
 
-        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 0 invisible.
+        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 3 invisible, bit 0
+        // discardable. FFmpeg's matroska_parse_block only reads the keyframe
+        // bit, and only for SimpleBlocks: invisible and discardable blocks
+        // keep their normal packet flags. For a BlockGroup the caller passes
+        // the keyframe decision instead (ReferenceBlock presence).
         let flags_byte = data[vint_len + 2];
-        let keyframe = flags_byte & 0x80 != 0;
+        let keyframe = is_keyframe.unwrap_or(flags_byte & 0x80 != 0);
         let lacing = (flags_byte >> 1) & 0x03;
 
         // Split the block body into laces; a plain block is one lace.
@@ -880,7 +924,8 @@ impl WebmDemuxer {
         // therefore counts once per lace (FFmpeg: `default_duration * laces`).
         // It is split across the laces below.
         let duration = if let Some(duration) = block_duration {
-            duration as i64
+            // FFmpeg clamps BlockDuration to INT64_MAX before using it.
+            duration.min(i64::MAX as u64) as i64
         } else if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
             && track.default_duration_ns > 0
             && self.timecode_scale_ns > 0
@@ -958,19 +1003,27 @@ impl WebmDemuxer {
             pkt.duration = ((total * (n_i + 1) / laces_i) - (total * n_i / laces_i)) as i64;
 
             // Matroska DiscardPadding is in nanoseconds and trims decoded
-            // samples at the end (or the start when negative), matching
-            // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping. FFmpeg attaches it
+            // samples at the end (or the start when negative). FFmpeg maps it
+            // to AV_PKT_DATA_SKIP_SAMPLES side data; we fill the convenience
+            // trim fields and attach the same side data. FFmpeg attaches it
             // to every lace of the block, so do the same.
             if discard_padding_ns != 0
                 && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
                 && track.sample_rate > 0
             {
                 let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
+                let mut side = [0u8; 10];
                 if samples >= 0 {
                     pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+                    side[4..8].copy_from_slice(&pkt.trim_end.to_le_bytes());
                 } else {
                     pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                    side[0..4].copy_from_slice(&pkt.trim_start.to_le_bytes());
                 }
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::SkipSamples,
+                    data: side.to_vec(),
+                });
             }
 
             trace!(
@@ -1051,6 +1104,23 @@ impl WebmDemuxer {
         }
 
         Ok(())
+    }
+
+    /// Time base shared by every output stream: TimecodeScale is in
+    /// nanoseconds per timestamp unit, so `time_base = scale / 1e9`,
+    /// reduced. With the default 1_000_000 ns/unit this is 1/1000.
+    fn stream_time_base(&self) -> Result<Rational> {
+        let tb_num = self.timecode_scale_ns as i64;
+        let tb_den = 1_000_000_000i64;
+        let g = gcd(tb_num, tb_den);
+        let reduced_num = tb_num / g;
+        let reduced_den = tb_den / g;
+        // Guard against values that don't fit in i32 (would require a
+        // TimecodeScale > ~2.1 billion which is extremely unusual).
+        if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
+            return Err(Error::InvalidData);
+        }
+        Ok(Rational::new(reduced_num as i32, reduced_den as i32))
     }
 
     /// Parse the Info element to extract TimecodeScale.
@@ -1586,6 +1656,66 @@ impl WebmDemuxer {
         for chapter in chapters {
             mkv_metadata_conv(&mut chapter.metadata);
         }
+    }
+
+    /// Parse the Attachments master element and append each AttachedFile.
+    /// Reference: matroska_read_header() -> matroska_parse_attachments().
+    fn parse_attachments(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            if child_id == ATTACHED_FILE {
+                if child_size == SIZE_UNKNOWN {
+                    return Err(Error::InvalidData);
+                }
+                self.parse_attached_file(io, child_size)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one AttachedFile into `self.attachments`.
+    fn parse_attached_file(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut attachment = MatroskaAttachment::default();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                FILE_NAME => attachment.filename = read_string(io, child_size)?,
+                FILE_MIME_TYPE => attachment.mime = read_string(io, child_size)?,
+                FILE_DESCRIPTION => attachment.description = read_string(io, child_size)?,
+                FILE_DATA => {
+                    if child_size == SIZE_UNKNOWN || child_size > MAX_ATTACHMENT_SIZE {
+                        return Err(Error::InvalidData);
+                    }
+                    let expected = child_size as usize;
+                    attachment.data = io.read_up_to(expected)?;
+                    if attachment.data.len() != expected {
+                        return Err(Error::Eof);
+                    }
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        trace!(
+            filename = %attachment.filename,
+            mime = %attachment.mime,
+            size = attachment.data.len(),
+            "Matroska attachment"
+        );
+        self.attachments.push(attachment);
+        Ok(())
     }
 
     /// `avpriv_new_chapter()`: reject a chapter whose end precedes its start,
@@ -2133,6 +2263,7 @@ impl Demuxer for WebmDemuxer {
         self.skip_before = None;
         self.pending_packets.clear();
         self.ready_packets.clear();
+        self.attachments.clear();
         self.seek_keyframe_stream = None;
         if seg_size != SIZE_UNKNOWN {
             self.segment_end = Some(seg_data_start + seg_size);
@@ -2189,7 +2320,13 @@ impl Demuxer for WebmDemuxer {
                     }
                     self.parse_tags(io, child_size)?;
                 }
-                CUES | ATTACHMENTS => {
+                ATTACHMENTS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_attachments(io, child_size)?;
+                }
+                CUES => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -2214,7 +2351,7 @@ impl Demuxer for WebmDemuxer {
             }
         }
 
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.attachments.is_empty() {
             warn!("no supported tracks found");
             return Err(Error::InvalidData);
         }
@@ -2249,6 +2386,24 @@ impl Demuxer for WebmDemuxer {
                         _ => {}
                     }
                 }
+            }
+            io.seek(resume)?;
+        }
+
+        // Attachments sit after the clusters in files written by some muxers
+        // (including Oxmpeg, which writes them in the trailer). Follow the
+        // SeekHead entry for them like the Chapters lookup above.
+        if self.attachments.is_empty()
+            && io.is_seekable()
+            && let Some(&(_, position)) =
+                self.seek_entries.iter().find(|(id, _)| *id == ATTACHMENTS)
+        {
+            let resume = io.tell()?;
+            io.seek(seg_data_start + position)?;
+            let id = read_element_id(io)?;
+            let size = read_vint_size(io)?;
+            if id == ATTACHMENTS && size != SIZE_UNKNOWN {
+                self.parse_attachments(io, size)?;
             }
             io.seek(resume)?;
         }
@@ -2307,27 +2462,28 @@ impl Demuxer for WebmDemuxer {
             }
 
             let mut stream = Stream::new(track.stream_index, params);
-
-            // Time base: TimecodeScale is in nanoseconds per timestamp unit.
-            // With default 1_000_000 ns/unit, timestamps are in milliseconds,
-            // so time_base = 1/1000.
-            //
-            // General formula: time_base = timecode_scale_ns / 1_000_000_000
-            // We reduce to avoid overflow. For the common case (1_000_000):
-            //   time_base = Rational(1, 1000)
-            let tb_num = self.timecode_scale_ns as i64;
-            let tb_den = 1_000_000_000i64;
-            let g = gcd(tb_num, tb_den);
-            let reduced_num = tb_num / g;
-            let reduced_den = tb_den / g;
-            // Guard against values that don't fit in i32 (would require a
-            // TimecodeScale > ~2.1 billion which is extremely unusual).
-            if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
-                return Err(Error::InvalidData);
-            }
-            stream.time_base = Rational::new(reduced_num as i32, reduced_den as i32);
+            stream.time_base = self.stream_time_base()?;
             stream.metadata = track.metadata.clone();
+            streams.push(stream);
+        }
 
+        // Attachments become streams after every track, like FFmpeg's
+        // matroska_read_header(): the file bytes live in CodecPrivate, which
+        // becomes extradata (no packets are emitted for them).
+        for attachment in &self.attachments {
+            let mut params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+            params.extradata = attachment.data.clone();
+            let mut stream = Stream::new(streams.len(), params);
+            stream.time_base = self.stream_time_base()?;
+            if !attachment.filename.is_empty() {
+                stream.metadata.set("filename", attachment.filename.clone());
+            }
+            if !attachment.mime.is_empty() {
+                stream.metadata.set("mimetype", attachment.mime.clone());
+            }
+            if !attachment.description.is_empty() {
+                stream.metadata.set("title", attachment.description.clone());
+            }
             streams.push(stream);
         }
 
@@ -2427,7 +2583,7 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    let packets = self.emit_block(&data, pos, None, 0)?;
+                    let packets = self.emit_block(&data, pos, None, None, 0)?;
                     if let Some(pkt) = self.deliver_block(packets) {
                         return Ok(pkt);
                     }
@@ -2445,6 +2601,7 @@ impl Demuxer for WebmDemuxer {
                     let mut block: Option<Vec<u8>> = None;
                     let mut block_duration: Option<u64> = None;
                     let mut discard_padding_ns: i64 = 0;
+                    let mut has_reference = false;
                     while io.tell()? < group_end {
                         let child_id = read_element_id(io)?;
                         let child_size = read_vint_size(io)?;
@@ -2462,6 +2619,12 @@ impl Demuxer for WebmDemuxer {
                             }
                             BLOCK_DURATION => {
                                 block_duration = Some(read_uint(io, child_size)?);
+                            }
+                            REFERENCE_BLOCK => {
+                                // FFmpeg: a non-simple block is a keyframe
+                                // only when it has no ReferenceBlock.
+                                has_reference = true;
+                                skip_element(io, child_size)?;
                             }
                             DISCARD_PADDING => {
                                 if child_size == 0 || child_size > 8 {
@@ -2481,8 +2644,13 @@ impl Demuxer for WebmDemuxer {
                         }
                     }
                     if let Some(block) = block {
-                        let packets =
-                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?;
+                        let packets = self.emit_block(
+                            &block,
+                            pos,
+                            block_duration,
+                            Some(!has_reference),
+                            discard_padding_ns,
+                        )?;
                         if let Some(pkt) = self.deliver_block(packets) {
                             return Ok(pkt);
                         }
@@ -3127,6 +3295,45 @@ mod tests {
     }
 
     #[test]
+    fn attachments_are_exposed_as_attachment_streams() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&element(&[0x46, 0x7E], b"My Font"));
+        file.extend_from_slice(&element(&[0x46, 0x6E], b"font.ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x60], b"font/ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x5C], b"OTTO font bytes"));
+        // FileUID is not exposed: it is skipped.
+        file.extend_from_slice(&element(&[0x46, 0xAE], &[0u8; 8]));
+        let attachments = element(&[0x61, 0xA7], &file);
+
+        let mut out = element(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &element(&[0x42, 0x82], b"matroska"),
+        );
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+        out.extend_from_slice(&element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 320, 240),
+        ));
+        // Attachments are written after the clusters by Oxmpeg; here they sit
+        // between Tracks and the end of the segment.
+        out.extend_from_slice(&element(&[0x19, 0x41, 0xA4, 0x69], &attachments));
+
+        let header = read_header(out);
+        assert_eq!(header.streams.len(), 2);
+        let attachment = &header.streams[1];
+        assert_eq!(attachment.codec_params.media_type, MediaType::Attachment);
+        assert_eq!(attachment.codec_params.codec_id, CodecId::None);
+        assert_eq!(
+            attachment.codec_params.extradata,
+            b"OTTO font bytes".to_vec()
+        );
+        assert_eq!(attachment.metadata.get("filename"), Some("font.ttf"));
+        assert_eq!(attachment.metadata.get("mimetype"), Some("font/ttf"));
+        assert_eq!(attachment.metadata.get("title"), Some("My Font"));
+        assert_eq!(attachment.time_base, header.streams[0].time_base);
+    }
+
+    #[test]
     fn pcm_track_bitdepth_selects_codec() {
         let header = read_header(matroska_file(&[audio_entry(
             1,
@@ -3440,6 +3647,109 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Block flag tests
+    // -----------------------------------------------------------------------
+
+    /// A raw Block/SimpleBlock payload with an explicit flags byte.
+    fn plain_block(track: u64, delta: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push(flags);
+        data.extend_from_slice(payload);
+        data
+    }
+
+    fn skip_samples_side_data(pkt: &Packet) -> Option<&[u8]> {
+        pkt.side_data
+            .iter()
+            .find(|side| side.data_type == PacketSideDataType::SkipSamples)
+            .map(|side| side.data.as_slice())
+    }
+
+    #[test]
+    fn simple_block_key_bit_sets_key_flag() {
+        // 0x80 set means key, and the mapping is not inverted.
+        let key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x80, b"k")));
+        let packets = demux_packets(key);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+
+        let non_key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x00, b"n")));
+        let packets = demux_packets(non_key);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn simple_block_invisible_and_discardable_bits_keep_flags() {
+        // FFmpeg's matroska demuxer only reads the keyframe bit out of the
+        // SimpleBlock flags byte: invisible (0x08) and discardable (0x01)
+        // do not set AV_PKT_FLAG_DISCARD or drop the packet.
+        let bytes = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x09, b"x")));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+        assert!(!packets[0].flags.contains(PacketFlags::DISCARD));
+        assert_eq!(packets[0].data.data(), b"x");
+    }
+
+    #[test]
+    fn block_group_without_reference_block_is_key() {
+        // The Block flags byte is 0 (it is undefined for a Block), yet a
+        // BlockGroup with no ReferenceBlock is a keyframe in FFmpeg.
+        let group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_with_reference_block_is_not_key() {
+        // A ReferenceBlock wins even when the Block flags byte has 0x80 set:
+        // FFmpeg ignores the flags byte for non-simple blocks.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x80, b"g"));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_discard_padding_becomes_skip_samples_side_data() {
+        // 1 ms at 48 kHz is 48 samples of end trim.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&uint_element(&[0x9B], 100));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &1_000_000i64.to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.duration, 100);
+        assert_eq!(pkt.trim_end, 48);
+        assert_eq!(pkt.trim_start, 0);
+        let mut expected = [0u8; 10];
+        expected[4..8].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
+    }
+
+    #[test]
+    fn block_group_negative_discard_padding_trims_the_start() {
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &(-1_000_000i64).to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.trim_start, 48);
+        assert_eq!(pkt.trim_end, 0);
+        let mut expected = [0u8; 10];
+        expected[0..4].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
+    }
+
+    // -----------------------------------------------------------------------
     // Seek tests
     // -----------------------------------------------------------------------
 
@@ -3455,9 +3765,13 @@ mod tests {
         element(&[0xA3], &block_payload(track, delta, keyframe, payload))
     }
 
+    /// BlockGroup holding a non-key video block: the ReferenceBlock makes it
+    /// non-key regardless of the (ignored) Block flags byte, matching
+    /// FFmpeg's matroska_parse_block.
     fn block_group(track: u64, delta: i16, payload: &[u8]) -> Vec<u8> {
         let mut group = element(&[0xA1], &block_payload(track, delta, false, payload));
         group.extend_from_slice(&uint_element(&[0x9B], 33));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
         element(&[0xA0], &group)
     }
 

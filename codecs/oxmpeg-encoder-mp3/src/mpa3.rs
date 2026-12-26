@@ -7,7 +7,7 @@
 //! bitstream (header, side info, main data).
 //!
 //! Current scope: MPEG-1 only (44.1/48/32 kHz), mono or stereo, long blocks,
-//! CBR, no joint stereo.  Each granule/channel gets per-scalefactor-band
+//! CBR, M/S and intensity joint stereo.  Each granule/channel gets per-scalefactor-band
 //! scalefactors from a minimal psychoacoustic model (band energy relative to
 //! the loudest band) and a global gain chosen to spend the frame budget.  The
 //! bit reservoir is not used (`main_data_begin` is 0 and every frame is
@@ -35,6 +35,36 @@ const MPA_MAX_CHANNELS: usize = 2;
 /// Bits reserved as ancillary padding at the end of the main data.
 const MAIN_DATA_SAFETY_BITS: usize = 64;
 
+/// `mode_extension` bit 1: M/S stereo (`MODE_EXT_MS_STEREO`).  MPEG-1
+/// joint stereo has no per-band `ms_used` field (that is MPEG-2 LSF), so the
+/// flag applies to the whole frame.
+const MODE_EXT_MS: u32 = 2;
+
+/// `mode_extension` bit 0: intensity stereo (`MODE_EXT_I_STEREO`).
+const MODE_EXT_IS: u32 = 1;
+
+/// Intensity stereo covers the spectrum above this frequency: the ear is
+/// insensitive to the detail it drops there and the saved right-channel bits
+/// go to the lower bands.
+const IS_FLOOR_HZ: f64 = 8_000.0;
+
+/// Largest least-squares intensity error, relative to the region's energy,
+/// at which intensity stereo is still used.
+const IS_MAX_ERR: f64 = 0.2;
+
+/// Intensity-stereo panning table of the reference decoder (`is_table` in
+/// `mpegaudiodec_float.c`): the left and right gains applied to the left
+/// channel's line for right-channel scalefactor `sf`.  Row 0 scales the left
+/// output, row 1 the right; `sf == 7` terminates the intensity region.
+const IS_TABLE: [[f64; 7]; 2] = [
+    [
+        0.0, 0.21132487, 0.36602539, 0.5, 0.63397462, 0.78867513, 1.0,
+    ],
+    [
+        1.0, 0.78867513, 0.63397462, 0.5, 0.36602539, 0.21132487, 0.0,
+    ],
+];
+
 /// Largest quantized magnitude written into a big-value table: table 16
 /// (linbits 13) tops out at 15 + 8191.
 const MAX_QUANT: f64 = 8190.0;
@@ -57,6 +87,27 @@ struct SfPlan {
     slen1: u8,
     slen2: u8,
     compress: u8,
+}
+
+impl SfPlan {
+    /// Choose the cheapest `scalefac_compress` covering the plan's
+    /// scalefactors (ISO 11172-3 Table B.5).
+    fn select_compress(&mut self) {
+        let need1 = bits_needed(self.sf[..11].iter().copied().max().unwrap_or(0));
+        let need2 = bits_needed(self.sf[11..].iter().copied().max().unwrap_or(0));
+        let mut best = u32::MAX;
+        for (c, &(s1, s2)) in SCF_COMPRESS_SLEN.iter().enumerate() {
+            if s1 >= need1 && s2 >= need2 {
+                let cost = 11 * s1 as u32 + 10 * s2 as u32;
+                if cost < best {
+                    best = cost;
+                    self.compress = c as u8;
+                    self.slen1 = s1;
+                    self.slen2 = s2;
+                }
+            }
+        }
+    }
 }
 
 /// One granule/channel's planned bitstream payload.
@@ -83,6 +134,16 @@ impl UnitPlan {
             count1table: 0,
         }
     }
+}
+
+/// Intensity-stereo plan for one frame.
+struct IsPlan {
+    /// First band of the intensity region: bands `start..` are not coded in
+    /// the right channel.
+    start: usize,
+    /// Right-channel scalefactor overrides, `[granule][band]`.  Band 20 also
+    /// governs band 21, which shares its scalefactor.
+    sf: [[u8; SFB_LONG]; 2],
 }
 
 /// One encoder's state.
@@ -258,6 +319,49 @@ impl Mpa3Encoder {
             }
         }
 
+        // The reference decoder's stereo processing (`compute_stereo`)
+        // runs after huffman decoding and before antialiasing, so the
+        // encoder applies its inverse here, on the antialiased lines.
+        //
+        // At most one of the two joint-stereo tools is used per frame: with
+        // M/S the decoded channels hold mid/side, and intensity stereo -
+        // which rebuilds both channels from channel 0 - would then be
+        // applied to mid instead of left.  Measured at 128 kbit/s stereo,
+        // intensity above 8 kHz beats M/S whenever it applies, so it is
+        // tried first and M/S covers the frames it declines.
+        let mut mode_ext = 0u32;
+        let is = if self.channels == 2 {
+            self.is_plan(&lines)
+        } else {
+            None
+        };
+        if let Some(p) = &is {
+            mode_ext |= MODE_EXT_IS;
+            // The right channel's spectral data is not coded in the
+            // intensity region: the decoder regenerates it from the left
+            // channel and the right channel's scalefactors.
+            let first = self.band_offset(p.start);
+            for gr in 0..2 {
+                lines[gr][1][first..].fill(0.0);
+            }
+        } else if self.channels == 2 && self.ms_decision(&lines, GRANULE_SIZE) {
+            mode_ext |= MODE_EXT_MS;
+            // Both reference decoders reconstruct l = (m + s) / sqrt(2)
+            // and r = (m - s) / sqrt(2) (FFmpeg halves the dequantized
+            // values through a -2 global-gain correction, symphonia applies
+            // the factor in its butterfly), so the transform carries the
+            // 1/sqrt(2) itself.
+            let scale = std::f64::consts::FRAC_1_SQRT_2;
+            for gr in 0..2 {
+                for i in 0..GRANULE_SIZE {
+                    let l = lines[gr][0][i];
+                    let r = lines[gr][1][i];
+                    lines[gr][0][i] = (l + r) * scale;
+                    lines[gr][1][i] = (l - r) * scale;
+                }
+            }
+        }
+
         // 3. Plan each granule/channel against its share of the frame budget.
         let units = 2 * self.channels;
         let mut plans = [
@@ -266,11 +370,16 @@ impl Mpa3Encoder {
         ];
         let mut used = 0usize;
         let mut main = BitWriter::new();
+        let no_override = [0u8; SFB_LONG];
         for gr in 0..2 {
             for ch in 0..self.channels {
                 let done = gr * self.channels + ch;
                 let budget = capacity.saturating_sub(used) / (units - done);
-                let plan = self.plan_unit(&lines[gr][ch], budget);
+                let sf_override = match (&is, ch) {
+                    (Some(p), 1) => &p.sf[gr],
+                    _ => &no_override,
+                };
+                let plan = self.plan_unit(&lines[gr][ch], budget, sf_override);
                 used += plan.bits.bit_count();
                 main.append(&plan.bits);
                 plans[gr][ch] = plan;
@@ -279,14 +388,14 @@ impl Mpa3Encoder {
 
         // 4. Header, side info, main data.
         let mut bw = BitWriter::new();
-        self.write_header(&mut bw, padding);
+        self.write_header(&mut bw, padding, mode_ext);
         self.write_side_info(&mut bw, &plans);
         bw.append(&main);
         bw.finish(frame_bytes)
     }
 
     /// The four-byte MPEG-1 Layer III header.
-    fn write_header(&self, bw: &mut BitWriter, padding: bool) {
+    fn write_header(&self, bw: &mut BitWriter, padding: bool, mode_ext: u32) {
         bw.put_bits(11, 0x7ff);
         bw.put_bits(2, 3); // MPEG-1
         bw.put_bits(2, 1); // layer III
@@ -295,11 +404,156 @@ impl Mpa3Encoder {
         bw.put_bits(2, self.freq_index as u32);
         bw.put_bits(1, padding as u32);
         bw.put_bits(1, 0); // private bit
-        bw.put_bits(2, if self.channels == 2 { 0 } else { 3 }); // stereo / mono
-        bw.put_bits(2, 0); // mode extension
+        // Stereo always uses joint stereo mode and expresses M/S or intensity
+        // through `mode_extension` (an extension of 0 is plain stereo).  The
+        // mode field is part of a stream's identity for demuxers, so keeping
+        // it constant avoids a mid-stream "format" change when the per-frame
+        // stereo decision flips.  Mono is mode 3.
+        let mode = if self.channels == 1 { 3 } else { 1 };
+        bw.put_bits(2, mode);
+        bw.put_bits(2, mode_ext);
         bw.put_bits(1, 0); // copyright
         bw.put_bits(1, 1); // original
         bw.put_bits(2, 0); // emphasis
+    }
+
+    /// M/S decision, aggregated over the scalefactor bands of both granules.
+    ///
+    /// MPEG-1 signals a single M/S flag per frame, so the per-band preference
+    /// cannot be transmitted; instead the estimated cost of the two
+    /// representations is summed and M/S is enabled when it is lower.  A
+    /// band's cost is the sum over its lines of `log2(1 + |x|)`, a proxy for
+    /// the Huffman bits the quantizer will spend.  `limit` excludes the lines
+    /// covered by the intensity-stereo region.
+    fn ms_decision(
+        &self,
+        lines: &[[[f64; GRANULE_SIZE]; MPA_MAX_CHANNELS]; 2],
+        limit: usize,
+    ) -> bool {
+        let widths = BAND_SIZE_LONG[self.freq_index];
+        let mut cost_lr = 0f64;
+        let mut cost_ms = 0f64;
+        for gr_lines in lines {
+            let mut line = 0usize;
+            for &w in widths.iter() {
+                let end = (line + w as usize).min(limit);
+                for i in line..end {
+                    let l = gr_lines[0][i];
+                    let r = gr_lines[1][i];
+                    cost_lr += (1.0 + l.abs()).log2() + (1.0 + r.abs()).log2();
+                    cost_ms += (1.0 + (l + r).abs()).log2() + (1.0 + (l - r).abs()).log2();
+                }
+                line += w as usize;
+                if line >= limit {
+                    break;
+                }
+            }
+        }
+        cost_ms < cost_lr
+    }
+
+    /// Offset of the first line of a scalefactor band.
+    fn band_offset(&self, band: usize) -> usize {
+        BAND_SIZE_LONG[self.freq_index][..band]
+            .iter()
+            .map(|&w| w as usize)
+            .sum()
+    }
+
+    /// Intensity-stereo plan, when the top of the spectrum can be rebuilt
+    /// from the left channel alone.
+    ///
+    /// The reference decoder walks the bands from the top down and applies
+    /// intensity to every right-channel band that is zero, scaling the left
+    /// channel by the panning factor of the band's scalefactor (see
+    /// [`IS_TABLE`]).  The encoder therefore zeroes the right channel from
+    /// `start` up, stores the panning scalefactors there, and has to make the
+    /// walk stop at the boundary: bands between a granule's highest non-zero
+    /// right-channel band and `start` get `is_pos` 6, which keeps the left
+    /// channel and zeroes the right one (already zero there).
+    ///
+    /// The region starts at [`IS_FLOOR_HZ`]: up there the ear is insensitive
+    /// to the phase and level detail intensity stereo drops, and the saved
+    /// right-channel bits go to the lower bands.  It is only used when the
+    /// least-squares intensity error of the region over both granules stays
+    /// below [`IS_MAX_ERR`] times its energy.
+    fn is_plan(&self, lines: &[[[f64; GRANULE_SIZE]; MPA_MAX_CHANNELS]; 2]) -> Option<IsPlan> {
+        let widths = BAND_SIZE_LONG[self.freq_index];
+        let mut offsets = [0usize; SFB_LONG + 2];
+        for b in 0..=SFB_LONG {
+            offsets[b + 1] = offsets[b] + widths[b] as usize;
+        }
+        // First band whose start is at or above `hz`.
+        let band_at = |hz: f64| {
+            let line = (hz * GRANULE_SIZE as f64 / self.sample_rate as f64) as usize;
+            offsets
+                .iter()
+                .enumerate()
+                .take(SFB_LONG + 1)
+                .find(|&(_, &off)| off >= line)
+                .map_or(SFB_LONG, |(b, _)| b)
+        };
+        let floor = band_at(IS_FLOOR_HZ);
+        if floor == 0 || floor > SFB_LONG - 1 {
+            return None;
+        }
+        // One past the highest non-zero right-channel band, per granule.
+        let top = |gr: usize| {
+            (0..=SFB_LONG)
+                .rev()
+                .find(|&b| {
+                    lines[gr][1][offsets[b]..offsets[b + 1]]
+                        .iter()
+                        .any(|&x| x != 0.0)
+                })
+                .map_or(0, |b| b + 1)
+        };
+        let tops = [top(0), top(1)];
+        if tops == [0, 0] {
+            // Nothing is coded in the right channel; intensity saves nothing.
+            return None;
+        }
+        // Least-squares intensity error and energy of the region over both
+        // granules.  Band 20 carries the scalefactor of band 21 as well, so
+        // it is fitted over both.
+        let mut err = 0f64;
+        let mut energy = 0f64;
+        for b in floor..SFB_LONG {
+            let end = if b == SFB_LONG - 1 {
+                GRANULE_SIZE
+            } else {
+                offsets[b + 1]
+            };
+            for gr in 0..2 {
+                let l = &lines[gr][0][offsets[b]..end];
+                let r = &lines[gr][1][offsets[b]..end];
+                let (_, e) = is_fit(l, r);
+                err += e;
+                energy += l.iter().chain(r.iter()).map(|x| x * x).sum::<f64>();
+            }
+        }
+        if energy > 0.0 && err > IS_MAX_ERR * energy {
+            return None;
+        }
+        let mut sf = [[0u8; SFB_LONG]; 2];
+        for (gr, sf_gr) in sf.iter_mut().enumerate() {
+            for (b, sf_b) in sf_gr.iter_mut().enumerate() {
+                if b >= floor {
+                    let end = if b == SFB_LONG - 1 {
+                        GRANULE_SIZE
+                    } else {
+                        offsets[b + 1]
+                    };
+                    *sf_b = best_is_sf(
+                        &lines[gr][0][offsets[b]..end],
+                        &lines[gr][1][offsets[b]..end],
+                    );
+                } else if b >= tops[gr] {
+                    *sf_b = 6;
+                }
+            }
+        }
+        Some(IsPlan { start: floor, sf })
     }
 
     /// MPEG-1 side info: 32 bytes stereo, 17 mono.
@@ -336,7 +590,16 @@ impl Mpa3Encoder {
     /// band).  The global gain is then binary-searched for the smallest value
     /// whose Huffman payload still fits the budget, i.e. the best quality the
     /// budget allows.
-    fn plan_unit(&self, lines: &[f64; GRANULE_SIZE], budget: usize) -> UnitPlan {
+    ///
+    /// `sf_override` forces minimum scalefactor values per band; the
+    /// intensity-stereo right channel uses it to signal the panning of the
+    /// bands whose spectral data is not coded.
+    fn plan_unit(
+        &self,
+        lines: &[f64; GRANULE_SIZE],
+        budget: usize,
+        sf_override: &[u8; SFB_LONG],
+    ) -> UnitPlan {
         let budget = budget.min(4095);
         let mut pow43 = [0f64; GRANULE_SIZE];
         for (p, &x) in pow43.iter_mut().zip(lines.iter()) {
@@ -344,17 +607,14 @@ impl Mpa3Encoder {
         }
         let max_abs = lines.iter().fold(0.0f64, |m, x| m.max(x.abs())) / self.mdct_gain;
         if max_abs <= f64::MIN_POSITIVE {
-            return self.encode_unit(
-                &pow43,
-                lines,
-                210,
-                &SfPlan {
-                    sf: [0; SFB_LONG],
-                    slen1: 0,
-                    slen2: 0,
-                    compress: 0,
-                },
-            );
+            let mut sfp = SfPlan {
+                sf: *sf_override,
+                slen1: 0,
+                slen2: 0,
+                compress: 0,
+            };
+            sfp.select_compress();
+            return self.encode_unit(&pow43, lines, 210, &sfp);
         }
 
         // Band gains: the global gain at which a band's maximum hits the
@@ -387,21 +647,9 @@ impl Mpa3Encoder {
             if band_gain[b].is_finite() {
                 sfp.sf[b] = ((g_ref - band_gain[b]) / 2.0).ceil().clamp(0.0, 7.0) as u8;
             }
+            sfp.sf[b] = sfp.sf[b].max(sf_override[b]);
         }
-        let need1 = bits_needed(sfp.sf[..11].iter().copied().max().unwrap_or(0));
-        let need2 = bits_needed(sfp.sf[11..].iter().copied().max().unwrap_or(0));
-        let mut best_sf_bits = u32::MAX;
-        for (c, &(s1, s2)) in SCF_COMPRESS_SLEN.iter().enumerate() {
-            if s1 >= need1 && s2 >= need2 {
-                let cost = 11 * s1 as u32 + 10 * s2 as u32;
-                if cost < best_sf_bits {
-                    best_sf_bits = cost;
-                    sfp.compress = c as u8;
-                    sfp.slen1 = s1;
-                    sfp.slen2 = s2;
-                }
-            }
-        }
+        sfp.select_compress();
 
         // Search upward for the smallest global gain that fits the budget,
         // starting from the finest useful one: below it every band already
@@ -587,5 +835,59 @@ fn bits_needed(v: u8) -> u8 {
         1 => 1,
         2..=3 => 2,
         _ => 3,
+    }
+}
+
+/// Right-channel scalefactor that best reproduces a band through the
+/// intensity-stereo table, and the resulting least-squares error.
+fn is_fit(l: &[f64], r: &[f64]) -> (u8, f64) {
+    let mut best = 6u8;
+    let mut best_err = f64::INFINITY;
+    for sf in 0..IS_TABLE[0].len() as u8 {
+        let v1 = IS_TABLE[0][sf as usize];
+        let v2 = IS_TABLE[1][sf as usize];
+        let mut err = 0f64;
+        for (&lv, &rv) in l.iter().zip(r.iter()) {
+            let dl = lv * (1.0 - v1);
+            let dr = rv - lv * v2;
+            err += dl * dl + dr * dr;
+        }
+        if err < best_err {
+            best_err = err;
+            best = sf;
+        }
+    }
+    (best, best_err)
+}
+
+/// Right-channel scalefactor that best reproduces a band through the
+/// intensity-stereo table.
+fn best_is_sf(l: &[f64], r: &[f64]) -> u8 {
+    is_fit(l, r).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intensity_table_is_a_panning_pair() {
+        // k_l + k_r = 1 for every intensity position (ISO 11172-3, 2.4.3.4.9.3).
+        for sf in 0..IS_TABLE[0].len() {
+            let (v1, v2) = (IS_TABLE[0][sf], IS_TABLE[1][sf]);
+            assert!((v1 + v2 - 1.0).abs() < 1e-6, "sf {sf}");
+        }
+    }
+
+    #[test]
+    fn best_is_sf_matches_the_level_ratio() {
+        let l = [0.5, -0.25, 0.75];
+        // Silent right channel: keep the left channel untouched.
+        assert_eq!(best_is_sf(&l, &[0.0; 3]), 6);
+        // Right as loud as left: the equal split.
+        assert_eq!(best_is_sf(&l, &l), 3);
+        // Right at the 0.268 table ratio.
+        let r: Vec<f64> = l.iter().map(|x| x * 0.268).collect();
+        assert_eq!(best_is_sf(&l, &r), 5);
     }
 }

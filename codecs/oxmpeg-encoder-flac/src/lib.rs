@@ -18,9 +18,9 @@
 //!   residuals with exact per-partition parameter search including
 //!   escape partitions.
 //! - Stereo decorrelation (independent, left/side, right/side,
-//!   mid/side) estimated per frame like FFmpeg, or forced with the
-//!   `ch_mode` option; the 33 bps side-channel path is used at
-//!   32 bps sources.
+//!   mid/side) chosen per frame by exact subframe bit counts, or
+//!   forced with the `ch_mode` option; the 33 bps side-channel path is
+//!   used at 32 bps sources.
 //! - Input formats S16/S16p (16 bps) and S32/S32p (32 bps by
 //!   default, or 24 bps with `bits_per_raw_sample=24`; see `new`).
 //!
@@ -197,6 +197,38 @@ fn max_frame_size(blocksize: usize, channels: usize, bps: u32) -> usize {
         count += (channels * bps as usize * blocksize).div_ceil(8);
     }
     count + 2
+}
+
+/// Decorrelated channels ready to write: the wasted-shifted samples
+/// and their subframe plans.
+struct PlannedChannels {
+    shifted: Vec<Vec<i64>>,
+    plans: Vec<Plan>,
+}
+
+/// Channel signals and effective bits per sample for a forced stereo
+/// decorrelation mode (0 independent, 1 left/side, 2 right/side,
+/// 3 mid/side).
+fn decorrelated_channels(
+    mode: u32,
+    left: &[i64],
+    right: &[i64],
+    bps: u32,
+) -> (Vec<Vec<i64>>, Vec<u32>) {
+    let side: Vec<i64> = left.iter().zip(right).map(|(&l, &r)| l - r).collect();
+    match mode {
+        1 => (vec![left.to_vec(), side], vec![bps, bps + 1]),
+        2 => (vec![side, right.to_vec()], vec![bps + 1, bps]),
+        3 => {
+            let mid: Vec<i64> = left
+                .iter()
+                .zip(right)
+                .map(|(&l, &r)| (l + r) >> 1)
+                .collect();
+            (vec![mid, side], vec![bps, bps + 1])
+        }
+        _ => (vec![left.to_vec(), right.to_vec()], vec![bps, bps]),
+    }
 }
 
 /// Resolved encoder options (FFmpeg `CompressionOptions` subset).
@@ -637,10 +669,18 @@ impl FlacEncoder {
     /// complete FLAC frame packet.
     fn encode_block(&mut self, block: Vec<Vec<i64>>) -> Vec<u8> {
         let n = block[0].len();
-        let (ch_mode, channels_data, obits) = self.decorrelate(&block);
-        let mut bytes = self.encode_frame_bytes(&channels_data, ch_mode, &obits, false);
+        let (ch_mode, channels_data, obits, planned) = self.decorrelate(&block);
+        let PlannedChannels { shifted, plans } = match planned {
+            Some(planned) => planned,
+            None => {
+                let (shifted, plans) = self.plan_frame(&channels_data, &obits, false);
+                PlannedChannels { shifted, plans }
+            }
+        };
+        let mut bytes = self.write_frame(ch_mode, &shifted, &plans);
         if bytes.len() > max_frame_size(n, self.channels, self.bps) {
-            bytes = self.encode_frame_bytes(&channels_data, ch_mode, &obits, true);
+            let (shifted, plans) = self.plan_frame(&channels_data, &obits, true);
+            bytes = self.write_frame(ch_mode, &shifted, &plans);
         }
         let size = bytes.len() as u32;
         self.min_framesize = Some(self.min_framesize.map_or(size, |v| v.min(size)));
@@ -651,74 +691,113 @@ impl FlacEncoder {
     }
 
     /// Stereo decorrelation (FFmpeg `channel_decorrelation`), or
-    /// independent channels for non-stereo streams. Returns the
-    /// effective bits per sample per channel (side channel gets one
-    /// extra bit; at 32 bps that is the 33 bps path).
-    fn decorrelate(&self, block: &[Vec<i64>]) -> (u32, Vec<Vec<i64>>, Vec<u32>) {
+    /// independent channels for non-stereo streams. Returns the mode,
+    /// the per-channel signals, their effective bits per sample (the
+    /// side channel gets one extra bit; at 32 bps that is the 33 bps
+    /// path) and, when the exact search already planned the winning
+    /// pair, those plans.
+    ///
+    /// With `ch_mode` unset this searches all four assignments exactly:
+    /// each candidate signal (left, right, mid, side) is planned once
+    /// and the assignment with the smallest total subframe bits wins.
+    /// FFmpeg instead estimates the mode from second-order residual
+    /// magnitudes (`estimate_stereo_mode`); the exact search only
+    /// changes the choice, never the bitstream's validity.
+    fn decorrelate(
+        &self,
+        block: &[Vec<i64>],
+    ) -> (u32, Vec<Vec<i64>>, Vec<u32>, Option<PlannedChannels>) {
         let bps = self.bps;
         if self.channels != 2 {
-            return (0, block.to_vec(), vec![bps; self.channels]);
+            return (0, block.to_vec(), vec![bps; self.channels], None);
         }
         let left = &block[0];
         let right = &block[1];
-        let mode = if self.options.ch_mode >= 0 {
-            Some(self.options.ch_mode as u32)
-        } else {
-            let max_rice = if bps > 17 { 30 } else { 14 };
-            Some(subframe::estimate_stereo_mode(left, right, max_rice))
-        };
-        let mode = mode.unwrap_or(0);
-        let side: Vec<i64> = left.iter().zip(right).map(|(&l, &r)| l - r).collect();
-        match mode {
-            1 => (1, vec![left.clone(), side], vec![bps, bps + 1]),
-            2 => (2, vec![side, right.clone()], vec![bps + 1, bps]),
-            3 => {
-                let mid: Vec<i64> = left
-                    .iter()
-                    .zip(right)
-                    .map(|(&l, &r)| (l + r) >> 1)
-                    .collect();
-                (3, vec![mid, side], vec![bps, bps + 1])
-            }
-            _ => (0, block.to_vec(), vec![bps, bps]),
+        if self.options.ch_mode >= 0 {
+            let mode = self.options.ch_mode as u32;
+            let (channels_data, obits) = decorrelated_channels(mode, left, right, bps);
+            return (mode, channels_data, obits, None);
         }
-    }
 
-    /// Write one full frame: header (with CRC-8), subframes, CRC-16
-    /// footer. `verbatim_only` forces VERBATIM subframes.
-    fn encode_frame_bytes(
-        &self,
-        channels_data: &[Vec<i64>],
-        ch_mode: u32,
-        obits: &[u32],
-        verbatim_only: bool,
-    ) -> Vec<u8> {
-        let blocksize = channels_data[0].len();
         let sub_opts = self.options.subframe_options();
-        let mut shifted: Vec<Vec<i64>> = Vec::with_capacity(self.channels);
-        let mut plans: Vec<Plan> = Vec::with_capacity(self.channels);
-        for ch in 0..self.channels {
-            let chan_obits = obits[ch];
-            // The 33 bps path collects no wasted bits in this
-            // encoder (the decoder's 33 bps wasted reconstruction is
-            // a special case best avoided), matching the values the
-            // estimator already produced.
-            let wasted = if chan_obits == 33 {
-                0
-            } else {
-                subframe::wasted_bits(&channels_data[ch], chan_obits)
-            };
-            let samples = subframe::shift_samples(&channels_data[ch], wasted);
-            let plan = subframe::plan(
-                &samples,
-                chan_obits - wasted,
-                wasted,
-                &sub_opts,
-                verbatim_only,
-            );
+        let signals = [
+            left.clone(),
+            right.clone(),
+            left.iter()
+                .zip(right)
+                .map(|(&l, &r)| (l + r) >> 1)
+                .collect(),
+            left.iter().zip(right).map(|(&l, &r)| l - r).collect(),
+        ];
+        // L, R and M keep the stream bps; the side channel needs one
+        // more bit.
+        let signal_obits = [bps, bps, bps, bps + 1];
+        let mut planned: Vec<Option<(Vec<i64>, Plan)>> = signals
+            .iter()
+            .zip(signal_obits)
+            .map(|(samples, obits)| Some(subframe::plan_channel(samples, obits, &sub_opts, false)))
+            .collect();
+        let bits = |i: usize| planned[i].as_ref().expect("candidate planned once").1.bits;
+        // Scores in FFmpeg order: independent, left/side, right/side,
+        // mid/side.
+        let score = [
+            bits(0) + bits(1),
+            bits(0) + bits(3),
+            bits(1) + bits(3),
+            bits(2) + bits(3),
+        ];
+        let mut best = 0usize;
+        for mode in 1..4 {
+            if score[mode] < score[best] {
+                best = mode;
+            }
+        }
+        let (indexes, obits): ([usize; 2], [u32; 2]) = match best {
+            1 => ([0, 3], [bps, bps + 1]),
+            2 => ([3, 1], [bps + 1, bps]),
+            3 => ([2, 3], [bps, bps + 1]),
+            _ => ([0, 1], [bps, bps]),
+        };
+        let channels_data = indexes.iter().map(|&i| signals[i].clone()).collect();
+        let mut shifted = Vec::with_capacity(2);
+        let mut plans = Vec::with_capacity(2);
+        for &i in &indexes {
+            let (samples, plan) = planned[i].take().expect("candidate planned once");
             shifted.push(samples);
             plans.push(plan);
         }
+        (
+            best as u32,
+            channels_data,
+            obits.to_vec(),
+            Some(PlannedChannels { shifted, plans }),
+        )
+    }
+
+    /// Plan every channel of one frame (wasted bits plus the subframe
+    /// search) and return the shifted samples with their plans.
+    fn plan_frame(
+        &self,
+        channels_data: &[Vec<i64>],
+        obits: &[u32],
+        verbatim_only: bool,
+    ) -> (Vec<Vec<i64>>, Vec<Plan>) {
+        let sub_opts = self.options.subframe_options();
+        let mut shifted = Vec::with_capacity(self.channels);
+        let mut plans = Vec::with_capacity(self.channels);
+        for ch in 0..self.channels {
+            let (samples, plan) =
+                subframe::plan_channel(&channels_data[ch], obits[ch], &sub_opts, verbatim_only);
+            shifted.push(samples);
+            plans.push(plan);
+        }
+        (shifted, plans)
+    }
+
+    /// Write one full frame: header (with CRC-8), planned subframes,
+    /// CRC-16 footer.
+    fn write_frame(&self, ch_mode: u32, shifted: &[Vec<i64>], plans: &[Plan]) -> Vec<u8> {
+        let blocksize = shifted[0].len();
 
         let estimate = blocksize * self.channels * 4 + 64;
         let mut w = BitWriter::with_capacity(estimate);
@@ -992,6 +1071,28 @@ mod tests {
             write_utf8(&mut w, value);
             assert_eq!(w.finish().len(), expected_len, "value={value:#x}");
         }
+    }
+
+    #[test]
+    fn stereo_search_prefers_cheapest_assignment() {
+        let mut builder = EncoderBuilder::new(CodecId::Flac, MediaType::Audio);
+        builder.sample_rate = 44100;
+        builder.sample_format = SampleFormat::S16;
+        builder.channel_layout = oxmpeg_core::channel_layout::ChannelLayout::unspec(2);
+        builder.time_base = Rational::new(1, 44100);
+        let enc = FlacEncoder::new(&builder).unwrap();
+
+        // Identical channels: the side channel is all zero, so any
+        // decorrelated mode beats independent.
+        let left: Vec<i64> = (0..1024).map(|i| ((i * i) % 251) as i64 - 125).collect();
+        let (mode, _, _, _) = enc.decorrelate(&[left.clone(), left.clone()]);
+        assert_ne!(mode, 0);
+
+        // Negated channels: the mid channel is all zero, so mid/side
+        // is strictly cheapest.
+        let right: Vec<i64> = left.iter().map(|v| -v).collect();
+        let (mode, _, _, _) = enc.decorrelate(&[left, right]);
+        assert_eq!(mode, 3);
     }
 
     #[test]

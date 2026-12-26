@@ -12,6 +12,9 @@ Every 8/10/12-bit AV1 layout maps onto an existing oxmpeg `PixelFormat`:
 Both AV1 post-decode steps are performed inside rav1d before a picture reaches this
 adapter, in the spec's order (decode -> superres -> grain):
 - Super-resolution is applied by rav1d's decode pipeline, so `Dav1dPicture::p.w` is
+  already the upscaled width.
+- Film grain is applied by default; set the `apply_grain` codec option to `false` to
+  export the parsed parameters as `FilmGrainParams` frame side data instead.
 
 ## API
 

@@ -1,0 +1,1306 @@
+//! WavPack lossless decoder, ported from FFmpeg `libavcodec/wavpack.c`.
+//!
+//! Supported: lossless integer PCM (16-bit and 32-bit output, mono, stereo,
+//! false stereo and multichannel block sequences). Hybrid (lossy), floating
+//! point and DSD blocks are reported as unsupported.
+
+use std::collections::VecDeque;
+
+use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
+use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
+use oxmpeg_codec::registry::DecoderFactory;
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::sample_format::SampleFormat;
+use tracing::{debug, warn};
+
+use crate::bitreader::BitReader;
+use crate::data::wp_exp2;
+
+/// `MAX_TERMS` from `libavcodec/wavpack.h`.
+const MAX_TERMS: usize = 16;
+/// `MAX_TERM` from `libavcodec/wavpack.h`.
+const MAX_TERM: usize = 8;
+/// `WV_HEADER_SIZE` from `libavcodec/wavpack.h`.
+const WV_HEADER_SIZE: usize = 32;
+const WV_MONO: u32 = 0x0000_0004;
+const WV_JOINT_STEREO: u32 = 0x0000_0010;
+const WV_FLOAT_DATA: u32 = 0x0000_0080;
+const WV_FALSE_STEREO: u32 = 0x4000_0000;
+const WV_DSD_DATA: u32 = 0x8000_0000;
+const WV_HYBRID_MODE: u32 = 0x0000_0008;
+const WV_INITIAL_BLOCK: u32 = 0x0000_0800;
+const WV_FINAL_BLOCK: u32 = 0x0000_1000;
+const WV_SINGLE_BLOCK: u32 = WV_INITIAL_BLOCK | WV_FINAL_BLOCK;
+const WV_MAX_SAMPLES: u32 = 150_000;
+
+// `enum WP_ID` from wavpack.h.
+const WP_ID_DECTERMS: u8 = 2;
+const WP_ID_DECWEIGHTS: u8 = 3;
+const WP_ID_DECSAMPLES: u8 = 4;
+const WP_ID_ENTROPY: u8 = 5;
+const WP_ID_HYBRID: u8 = 6;
+const WP_ID_FLOATINFO: u8 = 8;
+const WP_ID_INT32INFO: u8 = 9;
+const WP_ID_DATA: u8 = 10;
+const WP_ID_EXTRABITS: u8 = 12;
+const WP_ID_CHANINFO: u8 = 13;
+const WP_ID_DSD_DATA: u8 = 14;
+const WP_ID_SAMPLE_RATE: u8 = 0x27;
+
+const WP_IDF_MASK: u8 = 0x3F;
+const WP_IDF_ODD: u8 = 0x40;
+const WP_IDF_LONG: u8 = 0x80;
+
+/// `wv_rates` from `libavcodec/wavpack.h`; index 15 means "custom rate".
+const WV_RATES: [u32; 16] = [
+    6000, 8000, 9600, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
+    192000, 0,
+];
+
+/// `Decorr` from `wavpack.h`.
+#[derive(Clone, Copy, Default)]
+struct Decorr {
+    delta: i32,
+    value: i32,
+    weight_a: i32,
+    weight_b: i32,
+    samples_a: [i32; MAX_TERM],
+    samples_b: [i32; MAX_TERM],
+}
+
+/// `WvChannel` from `wavpack.h` (the hybrid-only fields are not needed for
+/// lossless decoding).
+#[derive(Clone, Copy, Default)]
+struct WvChannel {
+    median: [i32; 3],
+    slow_level: i32,
+}
+
+/// Per-block state, equivalent to `WavpackFrameContext`.
+struct FrameContext {
+    stereo: bool,
+    stereo_in: bool,
+    joint: bool,
+    crc: u32,
+    samples: usize,
+    terms: usize,
+    decorr: [Decorr; MAX_TERMS],
+    zero: i32,
+    one: i32,
+    zeroes: i32,
+    extra_bits: u32,
+    and: u32,
+    or: u32,
+    shift: u32,
+    post_shift: u32,
+    /// CRC of the extra bits, from the `WP_ID_EXTRABITS` sub-block.
+    crc_extra_bits: u32,
+    ch: [WvChannel; 2],
+}
+
+impl FrameContext {
+    fn new() -> Self {
+        Self {
+            stereo: false,
+            stereo_in: false,
+            joint: false,
+            crc: 0,
+            samples: 0,
+            terms: 0,
+            decorr: [Decorr::default(); MAX_TERMS],
+            zero: 0,
+            one: 0,
+            zeroes: 0,
+            extra_bits: 0,
+            and: 0,
+            or: 0,
+            shift: 0,
+            post_shift: 0,
+            crc_extra_bits: 0,
+            ch: [WvChannel::default(); 2],
+        }
+    }
+}
+
+/// `GET_MED()` from `wavpack.h`.
+fn get_med(c: &WvChannel, n: usize) -> i32 {
+    (c.median[n] >> 4) + 1
+}
+
+/// `DEC_MED()` from `wavpack.h`.
+fn dec_med(c: &mut WvChannel, n: usize) {
+    let div = 128u32 >> n;
+    let sum = c.median[n].wrapping_add(div as i32).wrapping_sub(2) as u32;
+    let q = sum / div;
+    c.median[n] = (c.median[n] as u32).wrapping_sub(q.wrapping_mul(2)) as i32;
+}
+
+/// `INC_MED()` from `wavpack.h`.
+fn inc_med(c: &mut WvChannel, n: usize) {
+    let div = 128u32 >> n;
+    let sum = c.median[n].wrapping_add(div as i32) as u32;
+    let q = sum / div;
+    c.median[n] = (c.median[n] as u32).wrapping_add(q.wrapping_mul(5)) as i32;
+}
+
+/// `LEVEL_DECAY()` from `wavpack.c`.
+fn level_decay(a: i32) -> i32 {
+    a.wrapping_add(0x80) >> 8
+}
+
+/// `UPDATE_WEIGHT_CLIP()` from `wavpack.h`.
+fn update_weight_clip(weight: &mut i32, delta: i32, samples: i32, value: i32) {
+    if samples != 0 && value != 0 {
+        if (samples ^ value) < 0 {
+            *weight = weight.wrapping_sub(delta);
+            if *weight < -1024 {
+                *weight = -1024;
+            }
+        } else {
+            *weight = weight.wrapping_add(delta);
+            if *weight > 1024 {
+                *weight = 1024;
+            }
+        }
+    }
+}
+
+/// `av_log2()`: floor(log2(v)), 0 for v == 0.
+fn av_log2(v: u32) -> u32 {
+    if v == 0 { 0 } else { 31 - v.leading_zeros() }
+}
+
+/// `get_unary_0_33()` from `unary.h`: zero-terminated unary code, max 33.
+fn get_unary_0_33(gb: &mut BitReader<'_>) -> i32 {
+    let mut i = 0;
+    while i < 33 && gb.get_bits1() != 0 {
+        i += 1;
+    }
+    i
+}
+
+/// `get_tail()` from `wavpack.c`.
+fn get_tail(gb: &mut BitReader<'_>, k: u32) -> u32 {
+    if k < 1 {
+        return 0;
+    }
+    let p = av_log2(k);
+    let e = ((1i64 << (p + 1)) - i64::from(k) - 1) as i32;
+    let mut res = gb.get_bits_long(p) as i32;
+    if res >= e {
+        res = (res as u32)
+            .wrapping_mul(2)
+            .wrapping_sub(e as u32)
+            .wrapping_add(gb.get_bits1()) as i32;
+    }
+    res as u32
+}
+
+/// The `error:` label of `wv_get_value()`.
+fn wv_get_value_error(gb: &BitReader<'_>) -> (i32, bool) {
+    let ret = gb.bits_left();
+    if ret <= 0 {
+        debug!("wavpack: too few bits ({ret}) left");
+    }
+    (0, true)
+}
+
+/// `wv_get_value()` from `wavpack.c`, lossless path only (the hybrid
+/// `error_limit` branch is unreachable because hybrid blocks are rejected).
+fn wv_get_value(ctx: &mut FrameContext, gb: &mut BitReader<'_>, channel: usize) -> (i32, bool) {
+    let mut c = ctx.ch[channel];
+
+    if (ctx.ch[0].median[0] as u32) < 2
+        && (ctx.ch[1].median[0] as u32) < 2
+        && ctx.zero == 0
+        && ctx.one == 0
+    {
+        if ctx.zeroes != 0 {
+            ctx.zeroes -= 1;
+            if ctx.zeroes != 0 {
+                c.slow_level -= level_decay(c.slow_level);
+                ctx.ch[channel] = c;
+                return (0, false);
+            }
+        } else {
+            let mut t = get_unary_0_33(gb);
+            if t >= 2 {
+                if t >= 32 || gb.bits_left() < t - 1 {
+                    return wv_get_value_error(gb);
+                }
+                t = gb.get_bits_long(t as u32 - 1) as i32 | (1 << (t - 1));
+            } else if gb.bits_left() < 0 {
+                return wv_get_value_error(gb);
+            }
+            ctx.zeroes = t;
+            if ctx.zeroes != 0 {
+                ctx.ch[0].median = [0; 3];
+                ctx.ch[1].median = [0; 3];
+                c.median = [0; 3];
+                c.slow_level -= level_decay(c.slow_level);
+                ctx.ch[channel] = c;
+                return (0, false);
+            }
+        }
+    }
+
+    let mut t: i32;
+    if ctx.zero != 0 {
+        t = 0;
+        ctx.zero = 0;
+    } else {
+        t = get_unary_0_33(gb);
+        if gb.bits_left() < 0 {
+            return wv_get_value_error(gb);
+        }
+        if t == 16 {
+            let t2 = get_unary_0_33(gb);
+            if t2 < 2 {
+                if gb.bits_left() < 0 {
+                    return wv_get_value_error(gb);
+                }
+                t += t2;
+            } else {
+                if t2 >= 32 || gb.bits_left() < t2 - 1 {
+                    return wv_get_value_error(gb);
+                }
+                t += gb.get_bits_long(t2 as u32 - 1) as i32 | (1 << (t2 - 1));
+            }
+        }
+        if ctx.one != 0 {
+            ctx.one = t & 1;
+            t = (t >> 1) + 1;
+        } else {
+            ctx.one = t & 1;
+            t >>= 1;
+        }
+        ctx.zero = i32::from(ctx.one == 0);
+    }
+
+    let base: i32;
+    let add: i32;
+    match t {
+        0 => {
+            base = 0;
+            add = get_med(&c, 0) - 1;
+            dec_med(&mut c, 0);
+        }
+        1 => {
+            base = get_med(&c, 0);
+            add = get_med(&c, 1) - 1;
+            inc_med(&mut c, 0);
+            dec_med(&mut c, 1);
+        }
+        2 => {
+            base = get_med(&c, 0).wrapping_add(get_med(&c, 1));
+            add = get_med(&c, 2) - 1;
+            inc_med(&mut c, 0);
+            inc_med(&mut c, 1);
+            dec_med(&mut c, 2);
+        }
+        _ => {
+            base = get_med(&c, 0)
+                .wrapping_add(get_med(&c, 1))
+                .wrapping_add(get_med(&c, 2).wrapping_mul(t - 2));
+            add = get_med(&c, 2) - 1;
+            inc_med(&mut c, 0);
+            inc_med(&mut c, 1);
+            inc_med(&mut c, 2);
+        }
+    }
+    ctx.ch[channel] = c;
+
+    let ret = base.wrapping_add(get_tail(gb, add as u32) as i32);
+    if gb.bits_left() <= 0 {
+        return wv_get_value_error(gb);
+    }
+    let sign = gb.get_bits1();
+    if sign != 0 {
+        (!ret, false)
+    } else {
+        (ret, false)
+    }
+}
+
+/// `wv_get_value_integer()` from `wavpack.c`, lossless path only.
+fn wv_get_value_integer(
+    ctx: &FrameContext,
+    crc: &mut u32,
+    extra: Option<&mut BitReader<'_>>,
+    mut s: u32,
+) -> i32 {
+    if ctx.extra_bits != 0 {
+        s = s.wrapping_mul(1u32 << ctx.extra_bits);
+        if let Some(gb) = extra
+            && gb.bits_left() >= ctx.extra_bits as i32
+        {
+            s |= gb.get_bits_long(ctx.extra_bits);
+            *crc = crc
+                .wrapping_mul(9)
+                .wrapping_add((s & 0xffff).wrapping_mul(3))
+                .wrapping_add(s >> 16);
+        }
+    }
+
+    let mut bit = (s & ctx.and) | ctx.or;
+    bit = s
+        .wrapping_add(bit)
+        .wrapping_shl(ctx.shift)
+        .wrapping_sub(bit);
+
+    (bit.wrapping_shl(ctx.post_shift)) as i32
+}
+
+/// `wv_unpack_stereo()` from `wavpack.c`.
+fn wv_unpack_stereo(
+    ctx: &mut FrameContext,
+    gb: &mut BitReader<'_>,
+    dst_l: &mut Vec<i32>,
+    dst_r: &mut Vec<i32>,
+    sample_fmt: SampleFormat,
+    mut extra: Option<&mut BitReader<'_>>,
+) {
+    let s16 = sample_fmt == SampleFormat::S16p;
+    let had_extra = extra.is_some();
+    let mut pos = 0usize;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc_extra_bits = 0xFFFF_FFFFu32;
+    let mut count = 0usize;
+    let mut last = false;
+
+    ctx.one = 0;
+    ctx.zero = 0;
+    ctx.zeroes = 0;
+
+    loop {
+        let (l, last_l) = wv_get_value(ctx, gb, 0);
+        if last_l {
+            last = true;
+            break;
+        }
+        let (r, last_r) = wv_get_value(ctx, gb, 1);
+        if last_r {
+            last = true;
+            break;
+        }
+        let mut l = l;
+        let mut r = r;
+
+        for i in 0..ctx.terms {
+            let d = &mut ctx.decorr[i];
+            let t = d.value;
+            if t > 0 {
+                let a: i32;
+                let b: i32;
+                let j: usize;
+                if t > 8 {
+                    if t & 1 != 0 {
+                        a = 2u32
+                            .wrapping_mul(d.samples_a[0] as u32)
+                            .wrapping_sub(d.samples_a[1] as u32) as i32;
+                        b = 2u32
+                            .wrapping_mul(d.samples_b[0] as u32)
+                            .wrapping_sub(d.samples_b[1] as u32) as i32;
+                    } else {
+                        a = (3u32
+                            .wrapping_mul(d.samples_a[0] as u32)
+                            .wrapping_sub(d.samples_a[1] as u32)
+                            as i32)
+                            >> 1;
+                        b = (3u32
+                            .wrapping_mul(d.samples_b[0] as u32)
+                            .wrapping_sub(d.samples_b[1] as u32)
+                            as i32)
+                            >> 1;
+                    }
+                    d.samples_a[1] = d.samples_a[0];
+                    d.samples_b[1] = d.samples_b[0];
+                    j = 0;
+                } else {
+                    a = d.samples_a[pos];
+                    b = d.samples_b[pos];
+                    j = ((pos as i32 + t) & 7) as usize;
+                }
+                let l2 = if s16 {
+                    let v = (d.weight_a as u32).wrapping_mul(a as u32).wrapping_add(512);
+                    l.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    l.wrapping_add(((i64::from(d.weight_a) * i64::from(a) + 512) >> 10) as i32)
+                };
+                let r2 = if s16 {
+                    let v = (d.weight_b as u32).wrapping_mul(b as u32).wrapping_add(512);
+                    r.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    r.wrapping_add(((i64::from(d.weight_b) * i64::from(b) + 512) >> 10) as i32)
+                };
+                if a != 0 && l != 0 {
+                    d.weight_a = d
+                        .weight_a
+                        .wrapping_sub(((((l ^ a) >> 30) & 2) - 1).wrapping_mul(d.delta));
+                }
+                if b != 0 && r != 0 {
+                    d.weight_b = d
+                        .weight_b
+                        .wrapping_sub(((((r ^ b) >> 30) & 2) - 1).wrapping_mul(d.delta));
+                }
+                d.samples_a[j] = l2;
+                d.samples_b[j] = r2;
+                l = l2;
+                r = r2;
+            } else if t == -1 {
+                let l2 = if s16 {
+                    let v = (d.weight_a as u32)
+                        .wrapping_mul(d.samples_a[0] as u32)
+                        .wrapping_add(512);
+                    l.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    l.wrapping_add(
+                        ((i64::from(d.weight_a) * i64::from(d.samples_a[0]) + 512) >> 10) as i32,
+                    )
+                };
+                update_weight_clip(&mut d.weight_a, d.delta, d.samples_a[0], l);
+                l = l2;
+                let r2 = if s16 {
+                    let v = (d.weight_b as u32)
+                        .wrapping_mul(l2 as u32)
+                        .wrapping_add(512);
+                    r.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    r.wrapping_add(((i64::from(d.weight_b) * i64::from(l2) + 512) >> 10) as i32)
+                };
+                update_weight_clip(&mut d.weight_b, d.delta, l2, r);
+                r = r2;
+                d.samples_a[0] = r;
+            } else {
+                let r2 = if s16 {
+                    let v = (d.weight_b as u32)
+                        .wrapping_mul(d.samples_b[0] as u32)
+                        .wrapping_add(512);
+                    r.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    r.wrapping_add(
+                        ((i64::from(d.weight_b) * i64::from(d.samples_b[0]) + 512) >> 10) as i32,
+                    )
+                };
+                update_weight_clip(&mut d.weight_b, d.delta, d.samples_b[0], r);
+                r = r2;
+
+                let mut r2 = r2;
+                if t == -3 {
+                    r2 = d.samples_a[0];
+                    d.samples_a[0] = r;
+                }
+
+                let l2 = if s16 {
+                    let v = (d.weight_a as u32)
+                        .wrapping_mul(r2 as u32)
+                        .wrapping_add(512);
+                    l.wrapping_add(((v as i32) >> 10) as u32 as i32)
+                } else {
+                    l.wrapping_add(((i64::from(d.weight_a) * i64::from(r2) + 512) >> 10) as i32)
+                };
+                update_weight_clip(&mut d.weight_a, d.delta, r2, l);
+                l = l2;
+                d.samples_b[0] = l;
+            }
+        }
+
+        pos = (pos + 1) & 7;
+        if ctx.joint {
+            r = r.wrapping_sub(l >> 1);
+            l = l.wrapping_add(r);
+        }
+        crc = crc
+            .wrapping_mul(3)
+            .wrapping_add(l as u32)
+            .wrapping_mul(3)
+            .wrapping_add(r as u32);
+
+        dst_l.push(wv_get_value_integer(
+            ctx,
+            &mut crc_extra_bits,
+            extra.as_deref_mut(),
+            l as u32,
+        ));
+        dst_r.push(wv_get_value_integer(
+            ctx,
+            &mut crc_extra_bits,
+            extra.as_deref_mut(),
+            r as u32,
+        ));
+        count += 1;
+        if count >= ctx.samples {
+            break;
+        }
+    }
+
+    if last && count < ctx.samples {
+        dst_l.resize(ctx.samples, 0);
+        dst_r.resize(ctx.samples, 0);
+    }
+
+    if crc != ctx.crc {
+        debug!(
+            "wavpack: CRC error (got {crc:#010x}, expected {:#010x})",
+            ctx.crc
+        );
+    }
+    if had_extra && crc_extra_bits != ctx.crc_extra_bits {
+        debug!(
+            "wavpack: extra bits CRC error (got {crc_extra_bits:#010x}, expected {:#010x})",
+            ctx.crc_extra_bits
+        );
+    }
+}
+
+/// `wv_unpack_mono()` from `wavpack.c`.
+fn wv_unpack_mono(
+    ctx: &mut FrameContext,
+    gb: &mut BitReader<'_>,
+    dst: &mut Vec<i32>,
+    sample_fmt: SampleFormat,
+    mut extra: Option<&mut BitReader<'_>>,
+) {
+    let s16 = sample_fmt == SampleFormat::S16p;
+    let had_extra = extra.is_some();
+    let mut pos = 0usize;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc_extra_bits = 0xFFFF_FFFFu32;
+    let mut count = 0usize;
+    let mut last = false;
+
+    ctx.one = 0;
+    ctx.zero = 0;
+    ctx.zeroes = 0;
+
+    loop {
+        let (t, last_t) = wv_get_value(ctx, gb, 0);
+        if last_t {
+            last = true;
+            break;
+        }
+        let mut t = t;
+
+        for i in 0..ctx.terms {
+            let d = &mut ctx.decorr[i];
+            let tv = d.value;
+            let a: i32;
+            let j: usize;
+            if tv > 8 {
+                if tv & 1 != 0 {
+                    a = 2u32
+                        .wrapping_mul(d.samples_a[0] as u32)
+                        .wrapping_sub(d.samples_a[1] as u32) as i32;
+                } else {
+                    a = (3u32
+                        .wrapping_mul(d.samples_a[0] as u32)
+                        .wrapping_sub(d.samples_a[1] as u32) as i32)
+                        >> 1;
+                }
+                d.samples_a[1] = d.samples_a[0];
+                j = 0;
+            } else {
+                a = d.samples_a[pos];
+                j = ((pos as i32 + tv) & 7) as usize;
+            }
+            let s = if s16 {
+                let v = (d.weight_a as u32).wrapping_mul(a as u32).wrapping_add(512);
+                t.wrapping_add(((v as i32) >> 10) as u32 as i32)
+            } else {
+                t.wrapping_add(((i64::from(d.weight_a) * i64::from(a) + 512) >> 10) as i32)
+            };
+            if a != 0 && t != 0 {
+                d.weight_a = d
+                    .weight_a
+                    .wrapping_sub(((((t ^ a) >> 30) & 2) - 1).wrapping_mul(d.delta));
+            }
+            d.samples_a[j] = s;
+            t = s;
+        }
+
+        pos = (pos + 1) & 7;
+        crc = crc.wrapping_mul(3).wrapping_add(t as u32);
+
+        dst.push(wv_get_value_integer(
+            ctx,
+            &mut crc_extra_bits,
+            extra.as_deref_mut(),
+            t as u32,
+        ));
+        count += 1;
+        if count >= ctx.samples {
+            break;
+        }
+    }
+
+    if last && count < ctx.samples {
+        dst.resize(ctx.samples, 0);
+    }
+
+    if crc != ctx.crc {
+        debug!(
+            "wavpack: CRC error (got {crc:#010x}, expected {:#010x})",
+            ctx.crc
+        );
+    }
+    if had_extra && crc_extra_bits != ctx.crc_extra_bits {
+        debug!(
+            "wavpack: extra bits CRC error (got {crc_extra_bits:#010x}, expected {:#010x})",
+            ctx.crc_extra_bits
+        );
+    }
+}
+
+/// Bounds-checked little-endian byte cursor equivalent to FFmpeg's
+/// `GetByteContext`. Reads past the end return 0.
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn bytes_left(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    fn get_byte(&mut self) -> u8 {
+        if self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            b
+        } else {
+            0
+        }
+    }
+
+    fn get_le16(&mut self) -> u16 {
+        u16::from(self.get_byte()) | (u16::from(self.get_byte()) << 8)
+    }
+
+    fn get_le24(&mut self) -> u32 {
+        u32::from(self.get_byte())
+            | (u32::from(self.get_byte()) << 8)
+            | (u32::from(self.get_byte()) << 16)
+    }
+
+    fn get_le32(&mut self) -> u32 {
+        u32::from(self.get_le16()) | (u32::from(self.get_le16()) << 16)
+    }
+
+    /// `bytestream2_skip()`: clamps at the end of the buffer.
+    fn skip(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.data.len());
+    }
+
+    fn buffer(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+}
+
+fn le32(data: &[u8]) -> u32 {
+    u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+}
+
+/// Output of decoding one WavPack block.
+struct BlockOutput {
+    /// Decoded channel planes, one per output channel covered by the block.
+    planes: Vec<Vec<i32>>,
+    /// Channel offset after the block.
+    ch_offset: u32,
+}
+
+/// Native WavPack decoder.
+pub struct WavpackDecoder {
+    codec_descriptor: CodecDescriptor,
+    output_queue: VecDeque<Frame>,
+    draining: bool,
+    channel_layout: ChannelLayout,
+    channels: u32,
+    sample_rate: u32,
+    time_base: Rational,
+}
+
+impl WavpackDecoder {
+    /// Create a decoder from stream parameters.
+    pub fn new(params: CodecParameters) -> Result<Self> {
+        let channels = params.channel_layout.nb_channels.max(0) as u32;
+        Ok(Self {
+            codec_descriptor: CodecDescriptor {
+                id: CodecId::WavPack,
+                media_type: MediaType::Audio,
+                name: "wavpack",
+                long_name: "WavPack",
+                properties: CodecProperties::LOSSLESS,
+                profiles: &[],
+            },
+            output_queue: VecDeque::new(),
+            draining: false,
+            channel_layout: params.channel_layout,
+            channels,
+            sample_rate: params.sample_rate,
+            time_base: params.time_base,
+        })
+    }
+
+    /// `wavpack_decode_frame()` from `wavpack.c`.
+    fn decode_packet(&mut self, packet: &Packet) -> Result<()> {
+        let data = packet.data.data();
+        if data.len() <= WV_HEADER_SIZE {
+            return Err(Error::InvalidData);
+        }
+
+        let samples = le32(&data[20..24]);
+        if samples == 0 || samples > WV_MAX_SAMPLES {
+            debug!("wavpack: invalid number of samples: {samples}");
+            return Err(Error::InvalidData);
+        }
+
+        let mut buf = data;
+        let mut buf_size = data.len();
+        let mut ch_offset = 0u32;
+        let mut planes: Vec<Vec<i32>> = Vec::new();
+        let mut sample_fmt = SampleFormat::None;
+
+        while buf_size > WV_HEADER_SIZE {
+            let frame_size = (le32(&buf[4..8]) as i32).wrapping_sub(12);
+            buf = &buf[20..];
+            buf_size -= 20;
+            if frame_size <= 0 || frame_size as usize > buf_size {
+                return Err(Error::InvalidData);
+            }
+            let block = &buf[..frame_size as usize];
+            let out = self.decode_block(block, ch_offset, samples, &mut sample_fmt)?;
+            planes.extend(out.planes);
+            ch_offset = out.ch_offset;
+            buf = &buf[frame_size as usize..];
+            buf_size -= frame_size as usize;
+        }
+
+        if ch_offset != self.channels {
+            debug!(
+                "wavpack: not enough channels coded in a packet ({} of {})",
+                ch_offset, self.channels
+            );
+            return Err(Error::InvalidData);
+        }
+
+        let mut frame = Frame::new_audio(
+            samples,
+            sample_fmt,
+            self.sample_rate,
+            self.channel_layout.clone(),
+        );
+        frame.pts = packet.pts;
+        frame.best_effort_timestamp = packet.pts;
+        frame.duration = i64::from(samples);
+        frame.time_base = self.time_base;
+        if let FrameData::Audio(ref mut audio) = frame.data {
+            audio.planes = planes.iter().map(|p| plane_bytes(p, sample_fmt)).collect();
+        }
+        self.output_queue.push_back(frame);
+        Ok(())
+    }
+
+    /// `wavpack_decode_block()` from `wavpack.c`.
+    fn decode_block(
+        &mut self,
+        data: &[u8],
+        ch_offset: u32,
+        packet_samples: u32,
+        out_fmt: &mut SampleFormat,
+    ) -> Result<BlockOutput> {
+        let mut gbc = ByteCursor::new(data);
+
+        let samples = gbc.get_le32();
+        if samples != packet_samples {
+            debug!("wavpack: mismatching number of samples in a sequence");
+            return Err(Error::InvalidData);
+        }
+        let frame_flags = gbc.get_le32();
+
+        if frame_flags & WV_DSD_DATA != 0 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        if frame_flags & WV_FLOAT_DATA != 0 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        let sample_fmt = if frame_flags & 0x03 <= 1 {
+            SampleFormat::S16p
+        } else {
+            SampleFormat::S32p
+        };
+        if ch_offset != 0 && *out_fmt != sample_fmt {
+            return Err(Error::InvalidData);
+        }
+        *out_fmt = sample_fmt;
+
+        let bpp = sample_fmt.bytes_per_sample() as i32;
+        let orig_bpp = ((frame_flags & 0x03) + 1) << 3;
+        let multiblock = (frame_flags & WV_SINGLE_BLOCK) != WV_SINGLE_BLOCK;
+        let stereo = frame_flags & WV_MONO == 0;
+        let stereo_in = frame_flags & WV_FALSE_STEREO == 0 && stereo;
+        let joint = frame_flags & WV_JOINT_STEREO != 0;
+        let hybrid = frame_flags & WV_HYBRID_MODE != 0;
+        if hybrid {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        let post_shift = bpp * 8 - orig_bpp as i32 + ((frame_flags >> 13) & 0x1f) as i32;
+        if !(0..=31).contains(&post_shift) {
+            return Err(Error::InvalidData);
+        }
+        let crc = gbc.get_le32();
+
+        let mut ctx = FrameContext::new();
+        ctx.stereo = stereo;
+        ctx.stereo_in = stereo_in;
+        ctx.joint = joint;
+        ctx.crc = crc;
+        ctx.samples = samples as usize;
+        ctx.post_shift = post_shift as u32;
+
+        let mut got_terms = false;
+        let mut got_weights = false;
+        let mut got_samples = false;
+        let mut got_entropy = false;
+        let mut got_pcm = false;
+        let mut got_extra_bits = false;
+        let mut crc_extra_bits = 0u32;
+        let mut pcm_gb: Option<BitReader<'_>> = None;
+        let mut extra_gb: Option<BitReader<'_>> = None;
+        let mut chmask = 0u32;
+        let mut chan = 0u32;
+        let mut sample_rate = 0u32;
+
+        'meta: while gbc.bytes_left() > 0 {
+            let id = gbc.get_byte();
+            let mut size = i32::from(gbc.get_byte());
+            if id & WP_IDF_LONG != 0 {
+                size |= i32::from(gbc.get_le16()) << 8;
+            }
+            size <<= 1; // size is specified in words
+            let ssize = size;
+            if id & WP_IDF_ODD != 0 {
+                size -= 1;
+            }
+            if size < 0 {
+                debug!("wavpack: got incorrect block {id:02X} with size {size}");
+                break;
+            }
+            if gbc.bytes_left() < ssize as usize {
+                debug!("wavpack: block size {size} is out of bounds");
+                break;
+            }
+            match id & WP_IDF_MASK {
+                WP_ID_DECTERMS => {
+                    if size as usize > MAX_TERMS {
+                        debug!("wavpack: too many decorrelation terms");
+                        ctx.terms = 0;
+                        gbc.skip(ssize as usize);
+                        continue 'meta;
+                    }
+                    ctx.terms = size as usize;
+                    for i in 0..ctx.terms {
+                        let val = gbc.get_byte();
+                        ctx.decorr[ctx.terms - i - 1].value = i32::from(val & 0x1F) - 5;
+                        ctx.decorr[ctx.terms - i - 1].delta = i32::from(val >> 5);
+                    }
+                    got_terms = true;
+                }
+                WP_ID_DECWEIGHTS => {
+                    if !got_terms {
+                        continue 'meta;
+                    }
+                    let weights = (size as usize) >> usize::from(stereo_in);
+                    if weights > MAX_TERMS || weights > ctx.terms {
+                        debug!("wavpack: too many decorrelation weights");
+                        gbc.skip(ssize as usize);
+                        continue 'meta;
+                    }
+                    for i in 0..weights {
+                        let idx = ctx.terms - i - 1;
+                        let mut t = i32::from(gbc.get_byte() as i8);
+                        ctx.decorr[idx].weight_a = t * (1 << 3);
+                        if ctx.decorr[idx].weight_a > 0 {
+                            ctx.decorr[idx].weight_a += (ctx.decorr[idx].weight_a + 64) >> 7;
+                        }
+                        if stereo_in {
+                            t = i32::from(gbc.get_byte() as i8);
+                            ctx.decorr[idx].weight_b = t * (1 << 3);
+                            if ctx.decorr[idx].weight_b > 0 {
+                                ctx.decorr[idx].weight_b += (ctx.decorr[idx].weight_b + 64) >> 7;
+                            }
+                        }
+                    }
+                    got_weights = true;
+                }
+                WP_ID_DECSAMPLES => {
+                    if !got_terms {
+                        continue 'meta;
+                    }
+                    let mut t = 0usize;
+                    let mut i = ctx.terms as i32 - 1;
+                    while i >= 0 && t < size as usize {
+                        let idx = i as usize;
+                        let value = ctx.decorr[idx].value;
+                        if value > 8 {
+                            ctx.decorr[idx].samples_a[0] = wp_exp2(gbc.get_le16() as i16);
+                            ctx.decorr[idx].samples_a[1] = wp_exp2(gbc.get_le16() as i16);
+                            if stereo_in {
+                                ctx.decorr[idx].samples_b[0] = wp_exp2(gbc.get_le16() as i16);
+                                ctx.decorr[idx].samples_b[1] = wp_exp2(gbc.get_le16() as i16);
+                                t += 4;
+                            }
+                            t += 4;
+                        } else if value < 0 {
+                            ctx.decorr[idx].samples_a[0] = wp_exp2(gbc.get_le16() as i16);
+                            ctx.decorr[idx].samples_b[0] = wp_exp2(gbc.get_le16() as i16);
+                            t += 4;
+                        } else {
+                            for j in 0..value as usize {
+                                ctx.decorr[idx].samples_a[j] = wp_exp2(gbc.get_le16() as i16);
+                                if stereo_in {
+                                    ctx.decorr[idx].samples_b[j] = wp_exp2(gbc.get_le16() as i16);
+                                }
+                            }
+                            t += value as usize * 2 * (usize::from(stereo_in) + 1);
+                        }
+                        i -= 1;
+                    }
+                    got_samples = true;
+                }
+                WP_ID_ENTROPY => {
+                    if size as usize != 6 * (usize::from(stereo_in) + 1) {
+                        debug!("wavpack: invalid entropy vars size");
+                        gbc.skip(ssize as usize);
+                        continue 'meta;
+                    }
+                    for j in 0..=usize::from(stereo_in) {
+                        for i in 0..3 {
+                            ctx.ch[j].median[i] = wp_exp2(gbc.get_le16() as i16);
+                        }
+                    }
+                    got_entropy = true;
+                }
+                WP_ID_HYBRID => {
+                    // Hybrid streams are rejected above; consume like the
+                    // default case so the metadata walk stays in sync.
+                    gbc.skip(ssize as usize);
+                }
+                WP_ID_FLOATINFO => {
+                    // Floating point streams are rejected above.
+                    gbc.skip(ssize as usize);
+                }
+                WP_ID_INT32INFO => {
+                    if size != 4 {
+                        debug!("wavpack: invalid INT32INFO, size = {size}");
+                        if ssize >= 4 {
+                            gbc.skip((ssize - 4) as usize);
+                        } else {
+                            let left = gbc.bytes_left();
+                            gbc.skip(left);
+                        }
+                        continue 'meta;
+                    }
+                    let val = [
+                        gbc.get_byte(),
+                        gbc.get_byte(),
+                        gbc.get_byte(),
+                        gbc.get_byte(),
+                    ];
+                    if val[0] > 30 {
+                        debug!("wavpack: invalid INT32INFO, extra_bits = {}", val[0]);
+                        continue 'meta;
+                    }
+                    ctx.extra_bits = u32::from(val[0]);
+                    if val[1] != 0 {
+                        ctx.shift = u32::from(val[1]);
+                    }
+                    if val[2] != 0 {
+                        ctx.and = 1;
+                        ctx.or = 1;
+                        ctx.shift = u32::from(val[2]);
+                    }
+                    if val[3] != 0 {
+                        ctx.and = 1;
+                        ctx.shift = u32::from(val[3]);
+                    }
+                    if ctx.shift > 31 {
+                        debug!("wavpack: invalid INT32INFO, shift = {}", ctx.shift);
+                        ctx.and = 0;
+                        ctx.or = 0;
+                        ctx.shift = 0;
+                        continue 'meta;
+                    }
+                }
+                WP_ID_DATA => {
+                    pcm_gb = Some(BitReader::new(&gbc.buffer()[..size as usize]));
+                    gbc.skip(size as usize);
+                    got_pcm = true;
+                }
+                WP_ID_DSD_DATA => {
+                    // DSD streams are rejected above.
+                    gbc.skip(ssize as usize);
+                }
+                WP_ID_EXTRABITS => {
+                    if size <= 4 {
+                        debug!("wavpack: invalid EXTRABITS, size = {size}");
+                        gbc.skip(size as usize);
+                        continue 'meta;
+                    }
+                    let mut br = BitReader::new(&gbc.buffer()[..size as usize]);
+                    crc_extra_bits = br.get_bits_long(32);
+                    extra_gb = Some(br);
+                    gbc.skip(size as usize);
+                    got_extra_bits = true;
+                }
+                WP_ID_CHANINFO => {
+                    if size <= 1 {
+                        debug!("wavpack: insufficient channel information");
+                        return Err(Error::InvalidData);
+                    }
+                    chan = u32::from(gbc.get_byte());
+                    match size - 2 {
+                        0 => chmask = u32::from(gbc.get_byte()),
+                        1 => chmask = u32::from(gbc.get_le16()),
+                        2 => chmask = gbc.get_le24(),
+                        3 => chmask = gbc.get_le32(),
+                        4 => {
+                            gbc.get_byte();
+                            chan |= (u32::from(gbc.get_byte()) & 0xF) << 8;
+                            chan += 1;
+                            chmask = gbc.get_le24();
+                        }
+                        5 => {
+                            gbc.get_byte();
+                            chan |= (u32::from(gbc.get_byte()) & 0xF) << 8;
+                            chan += 1;
+                            chmask = gbc.get_le32();
+                        }
+                        _ => {
+                            debug!("wavpack: invalid channel info size {size}");
+                        }
+                    }
+                }
+                WP_ID_SAMPLE_RATE => {
+                    if size != 3 {
+                        debug!("wavpack: invalid custom sample rate");
+                        return Err(Error::InvalidData);
+                    }
+                    sample_rate = gbc.get_le24();
+                }
+                _ => gbc.skip(size as usize),
+            }
+            if id & WP_IDF_ODD != 0 {
+                gbc.skip(1);
+            }
+        }
+
+        ctx.crc_extra_bits = crc_extra_bits;
+
+        if got_pcm {
+            if !got_terms || !got_weights || !got_samples || !got_entropy {
+                debug!("wavpack: incomplete block (missing decorrelation or entropy info)");
+                return Err(Error::InvalidData);
+            }
+            if got_extra_bits && sample_fmt != SampleFormat::Fltp {
+                let size = extra_gb.as_ref().map(|gb| gb.bits_left()).unwrap_or(0);
+                let wanted = (samples as i32)
+                    .wrapping_mul(ctx.extra_bits as i32)
+                    .wrapping_shl(u32::from(stereo_in));
+                if size < wanted {
+                    debug!("wavpack: too small EXTRABITS");
+                    got_extra_bits = false;
+                    extra_gb = None;
+                }
+            }
+        }
+
+        if !got_pcm {
+            debug!("wavpack: packed samples not found");
+            return Err(Error::InvalidData);
+        }
+
+        // First block of a packet: derive stream properties like FFmpeg.
+        if ch_offset == 0 {
+            let sr = (frame_flags >> 23) & 0xf;
+            let new_samplerate = if sr == 0xf {
+                if sample_rate == 0 {
+                    debug!("wavpack: custom sample rate missing");
+                    return Err(Error::InvalidData);
+                }
+                sample_rate
+            } else {
+                WV_RATES[sr as usize]
+            };
+            if new_samplerate == 0 {
+                return Err(Error::InvalidData);
+            }
+            let layout = if multiblock {
+                if chmask != 0 {
+                    let layout = ChannelLayout::from_wav_channel_mask(chmask);
+                    if chan != 0 && layout.nb_channels as u32 != chan {
+                        debug!("wavpack: channel mask does not match the channel count");
+                        return Err(Error::InvalidData);
+                    }
+                    layout
+                } else {
+                    default_layout(chan as i32)
+                }
+            } else {
+                default_layout(if stereo { 2 } else { 1 })
+            };
+            self.sample_rate = new_samplerate;
+            self.channel_layout = layout;
+            self.channels = self.channel_layout.nb_channels.max(0) as u32;
+        }
+
+        if ch_offset + u32::from(stereo) >= self.channels {
+            warn!("wavpack: too many channels coded in a packet");
+            if ch_offset == 0 {
+                return Err(Error::InvalidData);
+            }
+            return Ok(BlockOutput {
+                planes: Vec::new(),
+                ch_offset,
+            });
+        }
+
+        let Some(mut gb) = pcm_gb.take() else {
+            return Err(Error::InvalidData);
+        };
+        let mut extra = if got_extra_bits {
+            extra_gb.take()
+        } else {
+            None
+        };
+        let mut planes: Vec<Vec<i32>> = (0..(1 + usize::from(stereo)))
+            .map(|_| Vec::with_capacity(samples as usize))
+            .collect();
+
+        if stereo_in {
+            let (left, right) = planes.split_at_mut(1);
+            wv_unpack_stereo(
+                &mut ctx,
+                &mut gb,
+                &mut left[0],
+                &mut right[0],
+                sample_fmt,
+                extra.as_mut(),
+            );
+        } else {
+            wv_unpack_mono(
+                &mut ctx,
+                &mut gb,
+                &mut planes[0],
+                sample_fmt,
+                extra.as_mut(),
+            );
+            if stereo {
+                // WV_FALSE_STEREO: both channels carry the same samples.
+                planes[1] = planes[0].clone();
+            }
+        }
+
+        Ok(BlockOutput {
+            planes,
+            ch_offset: ch_offset + 1 + u32::from(stereo),
+        })
+    }
+}
+
+/// `av_channel_layout_default()` for the channel counts that WavPack uses
+/// when no channel mask is coded.
+fn default_layout(channels: i32) -> ChannelLayout {
+    match channels {
+        1 => ChannelLayout::mono(),
+        2 => ChannelLayout::stereo(),
+        3 => ChannelLayout::from_wav_channel_mask(0x7), // 2.1
+        4 => ChannelLayout::from_wav_channel_mask(0x33), // quad
+        5 => ChannelLayout::from_wav_channel_mask(0x37), // 5.0
+        6 => ChannelLayout::surround_5_1(),
+        7 => ChannelLayout::from_wav_channel_mask(0x70F), // 6.1
+        8 => ChannelLayout::surround_7_1(),
+        n => ChannelLayout::unspec(n.max(0)),
+    }
+}
+
+/// Pack decoded samples into a frame plane in the decoder's output format.
+fn plane_bytes(samples: &[i32], format: SampleFormat) -> FramePlane {
+    let mut bytes = Vec::with_capacity(samples.len() * format.bytes_per_sample());
+    for &s in samples {
+        match format {
+            SampleFormat::S16p => bytes.extend_from_slice(&(s as i16).to_le_bytes()),
+            _ => bytes.extend_from_slice(&s.to_le_bytes()),
+        }
+    }
+    FramePlane {
+        buffer: Buffer::from_slice(&bytes),
+        offset: 0,
+        linesize: bytes.len(),
+    }
+}
+
+impl Decoder for WavpackDecoder {
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
+        let Some(packet) = packet else {
+            self.draining = true;
+            return Ok(());
+        };
+        self.decode_packet(packet)
+    }
+
+    fn receive_frame(&mut self) -> Result<Frame> {
+        if let Some(frame) = self.output_queue.pop_front() {
+            return Ok(frame);
+        }
+        if self.draining {
+            Err(Error::Eof)
+        } else {
+            Err(Error::Again)
+        }
+    }
+
+    fn flush(&mut self) {
+        self.output_queue.clear();
+        self.draining = false;
+    }
+
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.codec_descriptor
+    }
+}
+
+/// Decoder factory (priority 100: native implementation).
+struct WavpackDecoderFactory;
+
+impl DecoderFactory for WavpackDecoderFactory {
+    fn descriptor(&self) -> &DecoderDescriptor {
+        static DESC: DecoderDescriptor = DecoderDescriptor {
+            codec_id: CodecId::WavPack,
+            name: "wavpack",
+            long_name: "WavPack",
+            media_type: MediaType::Audio,
+            capabilities: CodecCapabilities::DR1.union(CodecCapabilities::CHANNEL_CONF),
+            properties: CodecProperties::LOSSLESS,
+            priority: 100,
+        };
+        &DESC
+    }
+
+    fn create(&self, params: CodecParameters) -> Result<Box<dyn Decoder>> {
+        Ok(Box::new(WavpackDecoder::new(params)?))
+    }
+}
+
+inventory::submit!(&WavpackDecoderFactory as &dyn DecoderFactory);

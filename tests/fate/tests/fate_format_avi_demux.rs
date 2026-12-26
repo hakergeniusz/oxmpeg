@@ -159,9 +159,15 @@ fn registration_and_probe() {
 
 #[test]
 fn bitexact_fate_avi_h264_mp3() {
-    // FFmpeg's MP3 parser splits some audio chunks into several packets in
-    // `-c copy` mode; the AVI chunks themselves are compared video-only.
     compare_packets("h264/ref_10.avi", Some(0));
+}
+
+#[test]
+fn bitexact_fate_avi_h264_mp3_audio() {
+    // FFmpeg's MP3 parser regroups the audio chunks on frame boundaries;
+    // the AVI demuxer does the same for MPEG audio, so sizes and CRCs must
+    // match `-c copy` output too.
+    compare_packets("h264/ref_10.avi", Some(1));
 }
 
 #[test]

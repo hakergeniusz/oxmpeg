@@ -10,10 +10,13 @@
 //! synthesis used to combine narrowband and wideband layers.
 
 mod bitreader;
+mod bitwriter;
 mod decoder;
+mod encoder;
 mod tables;
 
 pub use decoder::SpeexDecoder;
+pub use encoder::SpeexEncoder;
 
 use oxmpeg_codec as _;
 use oxmpeg_core as _;

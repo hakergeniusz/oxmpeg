@@ -66,6 +66,9 @@ pub struct Stream {
     pub nb_frames: i64,
     pub metadata: Metadata,
     pub discard: Discard,
+    /// Sample aspect ratio (FFmpeg's `AVStream::sample_aspect_ratio`).
+    /// `0/1` means unknown, matching FFmpeg's default.
+    pub sample_aspect_ratio: Rational,
 }
 
 impl Stream {
@@ -78,6 +81,7 @@ impl Stream {
             nb_frames: 0,
             metadata: Metadata::new(),
             discard: Discard::Default,
+            sample_aspect_ratio: Rational::new(0, 1),
         }
     }
 }
@@ -262,6 +266,14 @@ pub struct DemuxerHeader {
 
 /// Demuxer trait — the main abstraction for all demuxers.
 pub trait Demuxer: Send {
+    /// Set the URL the input was opened from before [`Self::read_header`].
+    ///
+    /// Demuxers that follow references to other resources (HLS playlists and
+    /// segments, concat lists) resolve relative paths against it. FFmpeg keeps
+    /// the same information in `AVFormatContext::url`. The default ignores it,
+    /// for demuxers whose input is a single self-contained stream.
+    fn set_input_url(&mut self, _url: &str) {}
+
     /// Read the file header, returning streams and metadata.
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader>;
 
