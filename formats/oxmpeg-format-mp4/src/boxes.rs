@@ -1037,6 +1037,21 @@ pub fn parse_stss(io: &mut BufferedIo) -> Result<Vec<u32>> {
     Ok(indices)
 }
 
+/// stps — partial sync sample table (open-GOP random access points that are
+/// not fully intra, 1-indexed). Same layout as stss; read by FFmpeg's
+/// `mov_read_stps()`.
+pub fn parse_stps(io: &mut BufferedIo) -> Result<Vec<u32>> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    let entry_count = io.read_u32be()? as usize;
+    // entry_count is untrusted: preallocating it would let a four-byte count
+    // of 0xFFFFFFFF request a 16 GiB allocation before any entry is read.
+    let mut indices = Vec::new();
+    for _ in 0..entry_count {
+        indices.push(io.read_u32be()?);
+    }
+    Ok(indices)
+}
+
 /// Sample dependency values for one `sdtp` entry (`MOV_SAMPLE_DEPENDENCY_*`
 /// in FFmpeg's isom.h).
 pub const SDTP_DEPENDENCY_UNKNOWN: u8 = 0;
@@ -1219,6 +1234,44 @@ mod tests {
         let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
         let mut io = BufferedIo::new(Box::new(file_io));
         assert!(parse_stss(&mut io).is_err());
+    }
+
+    #[test]
+    fn parse_stps_reads_entries_and_rejects_truncation() {
+        // Full box header, entry_count 2, entries 5 and 8 (the values an
+        // ffmpeg-made open-GOP .mov carries).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
+        payload.extend_from_slice(&5u32.to_be_bytes());
+        payload.extend_from_slice(&8u32.to_be_bytes());
+
+        let path = std::env::temp_dir().join("oxmpeg_parse_stps.bin");
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_stps(&mut io).unwrap(), vec![5, 8]);
+        }
+
+        // An empty table is valid and yields no entries.
+        let empty = [0u8; 8];
+        std::fs::write(&path, empty).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_stps(&mut io).unwrap(), Vec::<u32>::new());
+        }
+
+        // An untrusted entry count must not drive the allocation: only
+        // entries that are actually present are read, and truncation errors.
+        let mut hostile = 0u32.to_be_bytes().to_vec(); // version + flags
+        hostile.extend_from_slice(&u32::MAX.to_be_bytes()); // entry_count
+        hostile.extend_from_slice(&7u32.to_be_bytes()); // one entry
+        std::fs::write(&path, &hostile).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(parse_stps(&mut io).is_err());
 
         std::fs::remove_file(&path).ok();
     }

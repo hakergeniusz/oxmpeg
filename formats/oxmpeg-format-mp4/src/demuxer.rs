@@ -71,6 +71,10 @@ struct SampleTables<'a> {
     sample_sizes: &'a [u32],
     chunk_offsets: &'a [u64],
     sync_samples: &'a [u32],
+    /// Whether an stss box was present (FFmpeg's `keyframe_absent` is set
+    /// when it exists but has no entries).
+    stss_present: bool,
+    partial_sync_samples: &'a [u32],
     ctts: &'a [(u32, i32)],
     sdtp: &'a [u8],
 }
@@ -88,6 +92,8 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         sample_sizes,
         chunk_offsets,
         sync_samples,
+        stss_present,
+        partial_sync_samples,
         ctts,
         sdtp,
     } = *tables;
@@ -198,6 +204,50 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
+    // Step 4b: Mark partial sync samples from stps, mirroring the combined
+    // stss/stps pass in mov_build_index() (FFmpeg's mov.c). stps lists random
+    // access points of open GOPs: FFmpeg's index marks them AVINDEX_KEYFRAME
+    // too, without a separate partial flag, so they become KEY packets as
+    // well. The two tables share the 1-based offset `key_off` (a table whose
+    // first entry is 0 is treated as 0-indexed), and each cursor only
+    // advances when an entry matches.
+    if !partial_sync_samples.is_empty() {
+        // Recompute the keyframe marks from both tables so the combined
+        // cursor semantics match FFmpeg regardless of the stss pass above.
+        for s in &mut samples {
+            s.is_keyframe = false;
+        }
+        let key_off = if sync_samples.first().is_some_and(|&e| e > 0)
+            || partial_sync_samples.first().is_some_and(|&e| e > 0)
+        {
+            1
+        } else {
+            0
+        };
+        // mov_read_stss() sets keyframe_absent only for a present-but-empty
+        // stss; an absent stss leaves it 0 and the stss branch below then
+        // matches every sample.
+        let keyframe_absent = stss_present && sync_samples.is_empty();
+        let mut stss_index = 0usize;
+        let mut stps_index = 0usize;
+        for (i, s) in samples.iter_mut().enumerate() {
+            let sample_1indexed = i + key_off;
+            if !keyframe_absent
+                && (sync_samples.is_empty() || sample_1indexed == sync_samples[stss_index] as usize)
+            {
+                s.is_keyframe = true;
+                if stss_index + 1 < sync_samples.len() {
+                    stss_index += 1;
+                }
+            } else if sample_1indexed == partial_sync_samples[stps_index] as usize {
+                s.is_keyframe = true;
+                if stps_index + 1 < partial_sync_samples.len() {
+                    stps_index += 1;
+                }
+            }
+        }
+    }
+
     // Step 5: Mark disposable samples from sdtp. FFmpeg's mov_read_packet()
     // sets AV_PKT_FLAG_DISPOSABLE when sample_is_depended_on is NO; sdtp may
     // be shorter than the sample table, so only covered samples are marked.
@@ -262,6 +312,10 @@ struct TrackParseState {
     sample_sizes: Vec<u32>,
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
+    /// Whether an stss box was seen (an empty stss is not the same as none).
+    stss_present: bool,
+    /// Partial sync samples from stps (1-indexed, as stored in the box).
+    partial_sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
     /// Composition-to-decode summary from cslg, when present.
     cslg: Option<boxes::Cslg>,
@@ -297,6 +351,8 @@ impl TrackParseState {
             sample_sizes: Vec::new(),
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
+            stss_present: false,
+            partial_sync_samples: Vec::new(),
             ctts: Vec::new(),
             cslg: None,
             sdtp: Vec::new(),
@@ -321,6 +377,8 @@ impl TrackParseState {
             sample_sizes: &self.sample_sizes,
             chunk_offsets: &self.chunk_offsets,
             sync_samples: &self.sync_samples,
+            stss_present: self.stss_present,
+            partial_sync_samples: &self.partial_sync_samples,
             ctts: &self.ctts,
             sdtp: &self.sdtp,
         }
@@ -371,6 +429,8 @@ struct Mp4TrackState {
     last_stsd_index: usize,
     /// Random access index entries from the file-level `mfra`, if present.
     mfra_entries: Vec<MfraEntry>,
+    /// 1-based partial sync sample indices from stps, as stored in the box.
+    partial_sync_samples: Vec<u32>,
 }
 
 impl Mp4TrackState {
@@ -408,6 +468,18 @@ impl Default for Mp4Demuxer {
 impl Mp4Demuxer {
     pub fn new() -> Self {
         Self { tracks: Vec::new() }
+    }
+
+    /// 1-based sample indices listed in a stream's `stps` box (partial sync
+    /// samples of an open GOP), as stored in the file. These samples are also
+    /// emitted with the `KEY` packet flag, matching FFmpeg's
+    /// `mov_build_index()`. Empty when the track has no stps or the stream
+    /// index is unknown.
+    pub fn partial_sync_samples(&self, stream_index: usize) -> &[u32] {
+        self.tracks
+            .iter()
+            .find(|t| t.stream_index == stream_index)
+            .map_or(&[], |t| &t.partial_sync_samples)
     }
 }
 
@@ -680,6 +752,7 @@ impl Demuxer for Mp4Demuxer {
                 stsd_entries: tps.stsd_entries.clone(),
                 last_stsd_index: primary_stsd_index,
                 mfra_entries: tps.mfra_entries.clone(),
+                partial_sync_samples: tps.partial_sync_samples.clone(),
             });
         }
 
@@ -1407,6 +1480,10 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"stss" => {
                 tps.sync_samples = boxes::parse_stss(io)?;
+                tps.stss_present = true;
+            }
+            b"stps" => {
+                tps.partial_sync_samples = boxes::parse_stps(io)?;
             }
             b"ctts" => {
                 tps.ctts = boxes::parse_ctts(io)?;
@@ -2367,6 +2444,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &[],
+            stss_present: false,
+            partial_sync_samples: &[],
             ctts: &[],
             sdtp: &[],
         });
@@ -2398,6 +2477,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &sync,
+            stss_present: true,
+            partial_sync_samples: &[],
             ctts: &[],
             sdtp: &sdtp,
         });
@@ -2417,6 +2498,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &sync,
+            stss_present: true,
+            partial_sync_samples: &[],
             ctts: &[],
             sdtp: &[0x20],
         });
@@ -2438,6 +2521,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &sync,
+            stss_present: true,
+            partial_sync_samples: &[],
             ctts: &[],
             sdtp: &[],
         });
@@ -2454,6 +2539,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &[],
+            stss_present: false,
+            partial_sync_samples: &[],
             ctts: &[],
             sdtp: &[],
         });
@@ -2474,6 +2561,8 @@ mod tests {
                 sample_sizes: &sizes,
                 chunk_offsets: &chunks,
                 sync_samples: sync,
+                stss_present: true,
+                partial_sync_samples: &[],
                 ctts: &[],
                 sdtp: &[],
             })
@@ -2488,6 +2577,350 @@ mod tests {
         // The stss cursor only advances on a match: an unsorted [4, 2] marks
         // sample 4, then never finds the already-passed 2.
         assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn test_sample_index_marks_stps_partial_sync() {
+        // Five samples: stss lists 1 and 4, stps lists 2. FFmpeg's
+        // mov_build_index() marks both tables as random access points (the
+        // index has no separate partial flag), so samples 1, 2 and 4 are key.
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let sync = [1u32, 4];
+        let partial = [2u32];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            stss_present: true,
+            partial_sync_samples: &partial,
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [true, true, false, true, false]
+        );
+
+        // stps with an absent stss: mov_build_index() takes the stss branch
+        // for every sample because keyframe_count is 0, so all samples are
+        // key and stps changes nothing (an FFmpeg quirk, kept for parity).
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            stss_present: false,
+            partial_sync_samples: &[1],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert!(samples.iter().all(|s| s.is_keyframe));
+
+        // A present-but-empty stss is different: mov_read_stss() sets
+        // keyframe_absent, so only the stps entry (sample 2) is key.
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            stss_present: true,
+            partial_sync_samples: &[2],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn test_sample_index_stps_ffmpeg_quirks() {
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let build = |sync: &[u32], stss_present: bool, partial: &[u32]| {
+            build_sample_index(&SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: sync,
+                stss_present,
+                partial_sync_samples: partial,
+                ctts: &[],
+                sdtp: &[],
+            })
+            .iter()
+            .map(|s| s.is_keyframe)
+            .collect::<Vec<_>>()
+        };
+
+        // key_off is shared by both tables and is 0 when both start at 0:
+        // stss [0] matches sample 1 only, and the stps cursor never leaves
+        // its first entry, so [0, 4] marks nothing else.
+        assert_eq!(
+            build(&[0], true, &[0, 4]),
+            [true, false, false, false, false]
+        );
+        // The stps cursor only advances on a match, so an unsorted [4, 2]
+        // marks sample 4 and then never finds the already-passed 2.
+        assert_eq!(
+            build(&[1], true, &[4, 2]),
+            [true, false, false, true, false]
+        );
+        // A sample listed in both tables matches the stss branch first, so
+        // the stps cursor stays on its first entry and the rest is skipped.
+        assert_eq!(
+            build(&[1], true, &[1, 3]),
+            [true, false, false, false, false]
+        );
+    }
+
+    /// Write `data` to a temp file, demux it, and return the per-packet KEY
+    /// flags plus the stps entries recorded for stream 0.
+    fn demux_key_flags(data: &[u8], name: &str) -> (Vec<bool>, Vec<u32>) {
+        let path = std::env::temp_dir().join(format!("oxmpeg_stps_{name}.mp4"));
+        std::fs::write(&path, data).unwrap();
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut flags = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            flags.push(pkt.flags.contains(PacketFlags::KEY));
+        }
+        let partial = demuxer.partial_sync_samples(0).to_vec();
+        std::fs::remove_file(&path).ok();
+        (flags, partial)
+    }
+
+    /// Run ffprobe on `path` with `noparse` (so packet flags come from the
+    /// sample tables, not from parsing the payload) and return one bool per
+    /// packet, `true` for KEY. `None` when ffprobe is not installed.
+    fn ffprobe_key_flags(path: &str) -> Option<Vec<bool>> {
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-fflags",
+                "noparse",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=flags",
+                "-of",
+                "csv=p=0",
+                path,
+            ])
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| line.starts_with('K'))
+                .collect(),
+        )
+    }
+
+    /// Build an `stps` box (full box header, entry_count, 1-based entries).
+    fn stps_box(entries: &[u32]) -> Vec<u8> {
+        stps_box_raw(entries.len() as u32, entries)
+    }
+
+    /// Build an `stps` box with an explicit, possibly hostile entry_count.
+    fn stps_box_raw(entry_count: u32, entries: &[u32]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(16u32 + 4 * entries.len() as u32).to_be_bytes());
+        b.extend_from_slice(b"stps");
+        b.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        b.extend_from_slice(&entry_count.to_be_bytes());
+        for e in entries {
+            b.extend_from_slice(&e.to_be_bytes());
+        }
+        b
+    }
+
+    /// Insert `box_bytes` at the end of the first `stbl` box in `data`,
+    /// fixing up the size of every ancestor box (moov/trak/mdia/minf).
+    fn insert_into_stbl(data: &[u8], box_bytes: &[u8]) -> Vec<u8> {
+        fn walk(buf: &[u8], box_bytes: &[u8], inserted: &mut bool) -> Vec<u8> {
+            let mut out = Vec::with_capacity(buf.len() + box_bytes.len());
+            let mut pos = 0;
+            while pos + 8 <= buf.len() {
+                let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap());
+                // The muxer writes mdat with a 64-bit size (size 1 + largesize).
+                let (size, header_len) = match size32 {
+                    0 => (buf.len() - pos, 8),
+                    1 if pos + 16 <= buf.len() => (
+                        u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap()) as usize,
+                        16,
+                    ),
+                    1 => break,
+                    n => (n as usize, 8),
+                };
+                if size < header_len || pos + size > buf.len() {
+                    // Malformed box: keep the rest verbatim.
+                    out.extend_from_slice(&buf[pos..]);
+                    break;
+                }
+                let end = pos + size;
+                let typ = &buf[pos + 4..pos + 8];
+                let body = &buf[pos + header_len..end];
+                let rebuilt = if *inserted {
+                    None
+                } else if typ == b"stbl" {
+                    let mut new_body = body.to_vec();
+                    new_body.extend_from_slice(box_bytes);
+                    *inserted = true;
+                    Some(new_body)
+                } else if matches!(typ, b"moov" | b"trak" | b"mdia" | b"minf") {
+                    Some(walk(body, box_bytes, inserted))
+                } else {
+                    None
+                };
+                match rebuilt {
+                    Some(new_body) => {
+                        out.extend_from_slice(&(8u32 + new_body.len() as u32).to_be_bytes());
+                        out.extend_from_slice(typ);
+                        out.extend_from_slice(&new_body);
+                    }
+                    None => out.extend_from_slice(&buf[pos..end]),
+                }
+                pos = end;
+            }
+            out
+        }
+        let mut inserted = false;
+        let out = walk(data, box_bytes, &mut inserted);
+        assert!(inserted, "no stbl box found");
+        out
+    }
+
+    #[test]
+    fn test_demux_stps_marks_partial_sync_packets() {
+        let path = std::env::temp_dir().join("oxmpeg_test_mp4_stps.mp4");
+        // Five packets in decode order, keyframes at positions 1 and 4.
+        let packets: Vec<(Vec<u8>, i64, i64, i64, bool)> = (0..5)
+            .map(|i| (vec![0xAB; 16], i as i64, i as i64, 1i64, i == 0 || i == 3))
+            .collect();
+        mux_test_mp4(path.to_str().unwrap(), 320, 240, &packets);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        // Without stps: stss [1, 4] alone, unchanged from before stps support.
+        let (flags, partial) = demux_key_flags(&original, "none");
+        assert_eq!(flags, [true, false, false, true, false]);
+        assert!(partial.is_empty());
+
+        // Add stps listing sample 2: it becomes a random access point too.
+        let patched = insert_into_stbl(&original, &stps_box(&[2]));
+        let (flags, partial) = demux_key_flags(&patched, "two");
+        assert_eq!(flags, [true, true, false, true, false]);
+        assert_eq!(partial, [2]);
+
+        // FFmpeg's demuxer reads the same stps: KEY flags agree.
+        let probe_path = std::env::temp_dir().join("oxmpeg_stps_two_probe.mp4");
+        std::fs::write(&probe_path, &patched).unwrap();
+        if let Some(probe) = ffprobe_key_flags(probe_path.to_str().unwrap()) {
+            assert_eq!(probe, flags, "ffprobe packet flags");
+        }
+        std::fs::remove_file(&probe_path).ok();
+
+        // A hostile entry_count is bounded by the entries actually present:
+        // no huge allocation, and running out of input is an error (FFmpeg's
+        // mov_read_stps returns AVERROR_EOF on a truncated table).
+        let hostile = insert_into_stbl(&original, &stps_box_raw(u32::MAX, &[7]));
+        let hostile_path = std::env::temp_dir().join("oxmpeg_stps_hostile.mp4");
+        std::fs::write(&hostile_path, &hostile).unwrap();
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(hostile_path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(demuxer.read_header(&mut io).is_err());
+        std::fs::remove_file(&hostile_path).ok();
+    }
+
+    #[test]
+    fn test_parse_moov_reads_ffmpeg_stps() {
+        // A real ffmpeg-made QuickTime file with an MPEG-2 open GOP:
+        //   ffmpeg -f lavfi -i testsrc2=size=32x32:rate=10:duration=1 \
+        //          -c:v mpeg2video -g 5 -bf 2 -q:v 31 open-gop.mov
+        // FFmpeg's movenc writes stss for the closed-GOP I frame and stps for
+        // the open-GOP ones (mov_write_stss_tag with MOV_PARTIAL_SYNC_SAMPLE).
+        let data: &[u8] = include_bytes!("../tests/data/open-gop.mov");
+        let path = std::env::temp_dir().join("oxmpeg_ffmpeg_open_gop.mov");
+        std::fs::write(&path, data).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let file_size = io.size().unwrap();
+
+        // Parse the moov directly: the demuxer rejects the MPEG-2 stream
+        // itself, but the stbl tables are exactly what stps lives in.
+        let mut tracks = Vec::new();
+        let mut chapters = Vec::new();
+        let mut metadata = Metadata::new();
+        let mut fragmented = false;
+        let mut trex = Vec::new();
+        let mut movie_timescale = 0u32;
+        let mut movie_duration = 0u64;
+        let mut pos = 0u64;
+        let mut found_moov = false;
+        while pos < file_size {
+            io.seek(pos).unwrap();
+            let header = boxes::read_box_header(&mut io).unwrap();
+            let box_end = pos + header.size;
+            if &header.box_type == b"moov" {
+                parse_moov(
+                    &mut io,
+                    box_end,
+                    &mut movie_timescale,
+                    &mut movie_duration,
+                    &mut tracks,
+                    &mut chapters,
+                    &mut metadata,
+                    &mut fragmented,
+                    &mut trex,
+                )
+                .unwrap();
+                found_moov = true;
+                break;
+            }
+            pos = box_end;
+        }
+        assert!(found_moov, "fixture has no moov");
+
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].sync_samples, [1]);
+        assert_eq!(tracks[0].partial_sync_samples, [5, 8]);
+
+        // FFmpeg's demuxer agrees: with stss [1] and stps [5, 8], packets
+        // 1, 5 and 8 are KEY.
+        if let Some(probe) = ffprobe_key_flags(path.to_str().unwrap()) {
+            let keys: Vec<usize> = probe
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &k)| k.then_some(i + 1))
+                .collect();
+            assert_eq!(keys, [1, 5, 8], "ffprobe keyframe positions");
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     fn sample(dts: i64, duration: u32) -> SampleEntry {
