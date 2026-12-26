@@ -116,6 +116,7 @@ const CHAPTER_TIME_END: u32 = 0x92;
 const CHAPTER_DISPLAY: u32 = 0x80;
 const CHAP_STRING: u32 = 0x85;
 const CHAP_LANGUAGE: u32 = 0x437C;
+const CHAP_LANGUAGE_IETF: u32 = 0x437D;
 const CHAP_COUNTRY: u32 = 0x437E;
 const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
 const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
@@ -586,6 +587,10 @@ struct MatroskaChapter {
     uid: u64,
     /// Title from the first ChapterDisplay/ChapString pair.
     title: Option<String>,
+    /// ChapLanguage (legacy Matroska language string, e.g. "eng").
+    language: Option<String>,
+    /// ChapLanguageIETF (BCP 47), preferred over legacy language when present.
+    language_ietf: Option<String>,
 }
 
 impl MatroskaChapter {
@@ -595,6 +600,8 @@ impl MatroskaChapter {
             end: NOPTS_VALUE,
             uid: 0,
             title: None,
+            language: None,
+            language_ietf: None,
         }
     }
 }
@@ -1493,7 +1500,7 @@ impl WebmDemuxer {
         Ok(chapter)
     }
 
-    /// Parse a ChapterDisplay element into the chapter title.
+    /// Parse a ChapterDisplay element into the chapter title and language.
     fn parse_chapter_display(
         &mut self,
         io: &mut BufferedIo,
@@ -1507,7 +1514,9 @@ impl WebmDemuxer {
             let child_size = read_vint_size(io)?;
             match child_id {
                 CHAP_STRING => chapter.title = Some(read_string(io, child_size)?),
-                CHAP_LANGUAGE | CHAP_COUNTRY => skip_element(io, child_size)?,
+                CHAP_LANGUAGE => chapter.language = Some(read_string(io, child_size)?),
+                CHAP_LANGUAGE_IETF => chapter.language_ietf = Some(read_string(io, child_size)?),
+                CHAP_COUNTRY => skip_element(io, child_size)?,
                 _ => skip_element(io, child_size)?,
             }
         }
@@ -1735,6 +1744,11 @@ impl WebmDemuxer {
         let mut chapter = Chapter::new(id, Rational::new(1, 1_000_000_000), entry.start, entry.end);
         if let Some(title) = entry.title {
             chapter.set_title(title);
+        }
+        // Prefer BCP 47 ChapLanguageIETF over legacy ChapLanguage.
+        let language = entry.language_ietf.or(entry.language);
+        if let Some(language) = language {
+            chapter.metadata.set("language", language);
         }
         if let Some(existing) = self.chapters.iter_mut().find(|c| c.id == id) {
             *existing = chapter;
@@ -3115,6 +3129,53 @@ mod tests {
             header.chapters[0].metadata.get("DESCRIPTION"),
             Some("Chapter description")
         );
+    }
+
+    #[test]
+    fn chapter_display_language_is_parsed() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        // ChapterDisplay: ChapString + ChapLanguage + ChapCountry (skipped).
+        let mut display = element(&[0x85], b"Intro");
+        display.extend_from_slice(&element(&[0x43, 0x7C], b"pol")); // ChapLanguage
+        display.extend_from_slice(&element(&[0x43, 0x7E], b"PL")); // ChapCountry
+
+        let mut atom = uint_element(&[0x73, 0xC4], 1);
+        atom.extend_from_slice(&uint_element(&[0x91], 0));
+        atom.extend_from_slice(&uint_element(&[0x92], 1_000_000_000));
+        atom.extend_from_slice(&element(&[0x80], &display));
+        let chapters = chapters_element(&[element(&[0xB6], &atom)]);
+
+        let header = read_header(matroska_segment(&[tracks, chapters]));
+
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].title(), Some("Intro"));
+        assert_eq!(header.chapters[0].metadata.get("language"), Some("pol"));
+    }
+
+    #[test]
+    fn chapter_display_ietf_language_takes_precedence() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        // Both legacy and IETF language present: IETF (BCP 47) wins.
+        let mut display = element(&[0x85], b"Chapter");
+        display.extend_from_slice(&element(&[0x43, 0x7C], b"eng")); // ChapLanguage
+        display.extend_from_slice(&element(&[0x43, 0x7D], b"en-US")); // ChapLanguageIETF
+
+        let mut atom = uint_element(&[0x73, 0xC4], 2);
+        atom.extend_from_slice(&uint_element(&[0x91], 0));
+        atom.extend_from_slice(&uint_element(&[0x92], 500_000_000));
+        atom.extend_from_slice(&element(&[0x80], &display));
+        let chapters = chapters_element(&[element(&[0xB6], &atom)]);
+
+        let header = read_header(matroska_segment(&[tracks, chapters]));
+
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].metadata.get("language"), Some("en-US"));
     }
 
     #[test]

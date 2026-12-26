@@ -435,6 +435,21 @@ end time when `Chapter::end` is `NOPTS_VALUE`.
 **Impact**: Only affects remuxing chapter carriers that store no end time;
 chapters with a real end time are written identically.
 
+## Matroska/WebM demuxer
+
+### Chapter language metadata
+
+**FFmpeg**: The Matroska demuxer parses `ChapLanguage` and `ChapCountry` as
+`EBML_NONE` and has no `ChapLanguageIETF` entry, so demuxed chapters carry no
+language metadata.
+
+**Oxmpeg**: The WebM demuxer stores `ChapLanguage` and `ChapLanguageIETF` on
+the chapter as `language` metadata, preferring the BCP 47 IETF tag when both
+are present.
+
+**Impact**: Chapters demuxed from MKV may expose a `language` metadata key that
+FFmpeg does not. Titles, times and IDs are unchanged.
+
 ## MJPEG/JPEG decoder (M1 scope, progressive added)
 
 ### Unsupported coding types
