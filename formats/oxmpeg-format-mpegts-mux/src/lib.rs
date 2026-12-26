@@ -103,6 +103,13 @@ const REGISTRATION_DESCRIPTOR: u8 = 0x05;
 /// `format_identifier` of the DVB registration descriptor that signals AV1
 /// in a private-data stream (ETSI TS 101 154).
 const AV1_REGISTRATION: [u8; 4] = *b"AV01";
+const DVB_EXTENSION_DESCRIPTOR: u8 = 0x7F;
+/// `format_identifier` of the registration descriptor that signals Opus in
+/// a private-data stream (ETSI TS 101 154).
+const OPUS_REGISTRATION: [u8; 4] = *b"Opus";
+/// User-defined extension descriptor tag inside the DVB extension descriptor
+/// ("provisional Opus", ETSI TS 101 154).
+const OPUS_EXTENSION_TAG: u8 = 0x80;
 const MPEGTS_SERVICE_TYPE_DIGITAL_TV: u8 = 0x01;
 const DEFAULT_PROVIDER_NAME: &str = "FFmpeg";
 const DEFAULT_SERVICE_NAME: &str = "Service";
@@ -301,7 +308,69 @@ fn stream_type(codec_id: CodecId, sample_rate: u32) -> u8 {
         // AV1 has no dedicated MPEG-TS stream type: DVB signals it as a
         // private-data stream with an "AV01" registration descriptor.
         CodecId::Av1 => STREAM_TYPE_PRIVATE_DATA,
+        // FFmpeg's `get_stream_type()`: Opus has no dedicated stream type.
+        CodecId::Opus => STREAM_TYPE_PRIVATE_DATA,
         _ => STREAM_TYPE_PRIVATE_DATA,
+    }
+}
+
+/// `channel_config_code` byte of the Opus DVB extension descriptor, mirroring
+/// the Opus block of FFmpeg's `mpegts_write_pmt()`.
+fn opus_channel_config_code(extradata: &[u8], channels: usize) -> u8 {
+    // Tables from `mpegtsenc.c`.
+    const COUPLED_STREAM_COUNTS: [u8; 9] = [1, 0, 1, 1, 2, 2, 2, 3, 3];
+    const CHANNEL_MAP_A: [[u8; 8]; 8] = [
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 2, 1, 0, 0, 0, 0, 0],
+        [0, 1, 2, 3, 0, 0, 0, 0],
+        [0, 4, 1, 2, 3, 0, 0, 0],
+        [0, 4, 1, 2, 3, 5, 0, 0],
+        [0, 4, 1, 2, 3, 5, 6, 0],
+        [0, 6, 1, 2, 3, 4, 5, 7],
+    ];
+    const CHANNEL_MAP_B: [[u8; 8]; 8] = [
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 1, 2, 0, 0, 0, 0, 0],
+        [0, 1, 2, 3, 0, 0, 0, 0],
+        [0, 1, 2, 3, 4, 0, 0, 0],
+        [0, 1, 2, 3, 4, 5, 0, 0],
+        [0, 1, 2, 3, 4, 5, 6, 0],
+        [0, 1, 2, 3, 4, 5, 6, 7],
+    ];
+    if extradata.len() >= 19 {
+        let ch = channels;
+        if extradata[18] == 0 && ch <= 2 {
+            // RTP mapping family
+            ch as u8
+        } else if extradata[18] == 1 && (1..=8).contains(&ch) && extradata.len() >= 21 + ch {
+            // Vorbis mapping family
+            if usize::from(extradata[19]) == ch - usize::from(COUPLED_STREAM_COUNTS[ch])
+                && extradata[20] == COUPLED_STREAM_COUNTS[ch]
+                && extradata[21..21 + ch] == CHANNEL_MAP_A[ch - 1][..ch]
+            {
+                ch as u8
+            } else if ch >= 2
+                && usize::from(extradata[19]) == ch
+                && extradata[20] == 0
+                && extradata[21..21 + ch] == CHANNEL_MAP_B[ch - 1][..ch]
+            {
+                (ch as u8) | 0x80
+            } else {
+                // Unsupported, could write an extended descriptor here.
+                0xff
+            }
+        } else {
+            // Unsupported.
+            0xff
+        }
+    } else if channels <= 2 {
+        // Assume RTP mapping family.
+        channels as u8
+    } else {
+        // Unsupported.
+        0xff
     }
 }
 
@@ -374,7 +443,7 @@ struct StreamState {
     stream_type: u8,
     stream_id: u8,
     /// Elementary-stream descriptors for the PMT (ISO-639 language,
-    /// registration for AV1), already serialized.
+    /// registration for AV1/Opus, DVB extension for Opus), already serialized.
     descriptors: Vec<u8>,
     /// Buffered audio payload (FFmpeg accumulates small audio packets).
     payload: Vec<u8>,
@@ -1054,6 +1123,20 @@ impl Muxer for MpegTsMuxer {
             let par = &stream.codec_params;
             let media_type = par.media_type;
             let mut descriptors = Vec::new();
+            // Opus in a private-data stream is identified by a registration
+            // descriptor plus the DVB extension descriptor carrying the
+            // channel configuration (ETSI TS 101 154), the mirror of the
+            // demuxer's "Opus"/0x80 checks.
+            if par.codec_id == CodecId::Opus {
+                descriptors.push(REGISTRATION_DESCRIPTOR);
+                descriptors.push(OPUS_REGISTRATION.len() as u8);
+                descriptors.extend_from_slice(&OPUS_REGISTRATION);
+                descriptors.push(DVB_EXTENSION_DESCRIPTOR);
+                descriptors.push(2);
+                descriptors.push(OPUS_EXTENSION_TAG);
+                let channels = par.channel_layout.nb_channels.max(0) as usize;
+                descriptors.push(opus_channel_config_code(&par.extradata, channels));
+            }
             if media_type == MediaType::Audio
                 && let Some(lang) = stream.metadata.get("language")
                 && lang != "und"
@@ -1226,7 +1309,11 @@ mod tests {
     use std::io::SeekFrom;
     use std::sync::{Arc, Mutex};
 
+    // Link the mpegts demuxer's inventory registration for the round-trip test.
+    use oxmpeg_format_mpegts_demux as _;
+
     use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_core::channel_layout::ChannelLayout;
     use oxmpeg_core::media_type::MediaType;
     use oxmpeg_format::io::{BufferedIo, IoContext};
 
@@ -1433,6 +1520,122 @@ mod tests {
         let afc = (pes[3] >> 4) & 3;
         let offset = 4 + if afc & 2 != 0 { 1 + pes[4] as usize } else { 0 };
         assert_eq!(pes[offset + 3], STREAM_ID_VIDEO_STREAM_0);
+    }
+
+    #[test]
+    fn opus_uses_private_data_with_registration_descriptor() {
+        let mut opus = stream(CodecId::Opus, MediaType::Audio, 48_000);
+        opus.codec_params.channel_layout = ChannelLayout::stereo();
+        let out = mux(&[opus], &[(0, 0, 0, 960, 0xaa, PacketFlags::KEY)]);
+        let pmt = &out[2 * TS_PACKET_SIZE..3 * TS_PACKET_SIZE];
+        // Private-data stream type, then the "Opus" registration descriptor
+        // (tag 0x05, length 4) and the DVB extension descriptor
+        // (tag 0x7f, length 2, user-defined tag 0x80, channel config 2) as ES
+        // info.
+        assert_eq!(
+            &pmt[17..32],
+            &[
+                0x06, 0xe1, 0x00, 0xf0, 0x0a, 0x05, 0x04, b'O', b'p', b'u', b's', 0x7f, 0x02, 0x80,
+                0x02
+            ],
+            "Opus PMT entry"
+        );
+        // Private-stream-1 PES stream id 0xbd.
+        let pes = &out[3 * TS_PACKET_SIZE..];
+        let afc = (pes[3] >> 4) & 3;
+        let offset = 4 + if afc & 2 != 0 { 1 + pes[4] as usize } else { 0 };
+        assert_eq!(pes[offset + 3], STREAM_ID_PRIVATE_STREAM_1);
+    }
+
+    #[test]
+    fn opus_registration_composes_with_language_descriptor() {
+        let mut opus = stream(CodecId::Opus, MediaType::Audio, 48_000);
+        opus.codec_params.channel_layout = ChannelLayout::stereo();
+        opus.metadata.set("language", "eng");
+        let out = mux(&[opus], &[(0, 0, 0, 960, 0xaa, PacketFlags::KEY)]);
+        let pmt = &out[2 * TS_PACKET_SIZE..3 * TS_PACKET_SIZE];
+        // Registration + DVB extension first (like mpegtsenc.c), then the
+        // ISO-639 language descriptor.
+        assert_eq!(
+            &pmt[17..38],
+            &[
+                0x06, 0xe1, 0x00, 0xf0, 0x10, 0x05, 0x04, b'O', b'p', b'u', b's', 0x7f, 0x02, 0x80,
+                0x02, 0x0a, 0x04, b'e', b'n', b'g', 0x00
+            ],
+            "Opus PMT entry with language"
+        );
+    }
+
+    /// In-memory read-only `IoContext` for demuxing muxer output.
+    struct ReadIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl IoContext for ReadIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = remaining.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::Other("read-only".into()))
+        }
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(p) => p as usize,
+                SeekFrom::Current(d) => (self.pos as i64 + d).max(0) as usize,
+                SeekFrom::End(d) => (self.data.len() as i64 + d).max(0) as usize,
+            };
+            Ok(self.pos as u64)
+        }
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn opus_roundtrips_through_mpegts() {
+        let mut opus = stream(CodecId::Opus, MediaType::Audio, 48_000);
+        opus.codec_params.channel_layout = ChannelLayout::stereo();
+        let payload = b"opus roundtrip payload";
+
+        let (io, shared) = MemoryIo::new();
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MpegTsMuxer::new();
+        muxer.write_header(&mut io, &[opus]).unwrap();
+        let mut packet = Packet::from_slice(payload);
+        packet.stream_index = 0;
+        packet.pts = 90_000;
+        packet.dts = 90_000;
+        packet.duration = 960;
+        packet.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &packet).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let ts = shared.lock().unwrap().clone();
+
+        let mut io = BufferedIo::new(Box::new(ReadIo { data: ts, pos: 0 }));
+        // The demuxer factory is registered by the mpegts demuxer crate linked
+        // into this test binary.
+        let factory = oxmpeg_format::registry::find_demuxer_by_name("mpegts").unwrap();
+        let mut demuxer = factory.create().unwrap();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Opus);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.data.data(), payload, "payload parity");
+        // The muxer delays timestamps by 2 * 0.7 s (mpegtsenc.c / ffmpeg CLI).
+        assert_eq!(pkt.pts, 90_000 + 2 * 63_000);
     }
 
     #[test]

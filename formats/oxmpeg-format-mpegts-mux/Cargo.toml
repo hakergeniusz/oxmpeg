@@ -16,6 +16,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 oxmpeg-codec = { workspace = true }
+oxmpeg-format-mpegts-demux = { workspace = true }
 
 [lints]
 workspace = true
