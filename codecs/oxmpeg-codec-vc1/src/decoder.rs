@@ -400,10 +400,10 @@ impl Vc1Decoder {
                         continue;
                     }
                     let (start, end) = Self::slice_range(&starts, i, mb_h);
-                    if end <= start {
-                        continue;
-                    }
                     if i == 0 {
+                        if end <= start {
+                            continue;
+                        }
                         pic.decode_rows(&mut br, start, end)?;
                     } else {
                         let mut sbr = BitReader::new(&slices[i - 1].1);
@@ -421,6 +421,13 @@ impl Vc1Decoder {
                                 return Err(Error::InvalidData);
                             }
                             pic.update_header(&hdr)?;
+                        }
+                        // FFmpeg reparses pic_header_flag slices before the
+                        // end_mb_y <= start_mb_y rejection (vc1dec.c:1261-1293
+                        // parse, 1311-1314 range skip), so header side effects
+                        // persist even when the row range is empty.
+                        if end <= start {
+                            continue;
                         }
                         pic.decode_rows(&mut sbr, start, end)?;
                     }
@@ -460,10 +467,10 @@ impl Vc1Decoder {
                         continue;
                     }
                     let (start, end) = Self::slice_range(&starts, i, mb_h);
-                    if end <= start {
-                        continue;
-                    }
                     if i == 0 {
+                        if end <= start {
+                            continue;
+                        }
                         pic.decode_rows(&mut br, start, end)?;
                     } else {
                         let mut sbr = BitReader::new(&slices[i - 1].1);
@@ -481,6 +488,13 @@ impl Vc1Decoder {
                                 return Err(Error::InvalidData);
                             }
                             pic.update_header(&hdr, &mut self.ic)?;
+                        }
+                        // FFmpeg reparses pic_header_flag slices before the
+                        // end_mb_y <= start_mb_y rejection (vc1dec.c:1261-1293
+                        // parse, 1311-1314 range skip), so header side effects
+                        // persist even when the row range is empty.
+                        if end <= start {
+                            continue;
                         }
                         pic.decode_rows(&mut sbr, start, end)?;
                     }
@@ -637,3 +651,95 @@ macro_rules! factory {
 
 factory!(Vc1DecoderFactory, CodecId::Vc1, "vc1");
 factory!(Wmv3DecoderFactory, CodecId::Wmv3, "wmv3");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BitReader;
+    use crate::headers::{parse_entry_point, parse_sequence_header};
+
+    const SA00040_SEQHDR: &[u8] = &[
+        0xC2, 0xC0, 0x05, 0x70, 0x47, 0x8A, 0x05, 0x78, 0x11, 0xE3, 0x13, 0xE0, 0x00, 0x40, 0x02,
+        0x20, 0x00, 0x80, 0x02, 0x00, 0x00, 0xC0, 0x01, 0xE0, 0x01, 0x00, 0x01, 0xC0, 0x01, 0x40,
+        0x01, 0xA0,
+    ];
+    const SA00040_ENTRY0: &[u8] = &[
+        0x18, 0x63, 0x43, 0x4B, 0x53, 0x6B, 0x83, 0x8B, 0x9B, 0xAB, 0xBB, 0xD3, 0xDB, 0xEB, 0xF3,
+        0xFC, 0x14, 0x2C, 0x44, 0x15, 0xC1, 0x1C, 0x80,
+    ];
+    // 32-byte header prefix of SA00040 frame 0 (truncated; enough for the
+    // frame header, not for MB data).
+    const SA00040_FRAME0: &[u8] = &[
+        0xC0, 0x8B, 0xFC, 0xFD, 0x9A, 0x6E, 0xBF, 0x9D, 0xE5, 0xD9, 0x1E, 0x6B, 0xFF, 0xE8, 0x7F,
+        0x4F, 0xEE, 0x1D, 0x76, 0x1C, 0x71, 0xC7, 0x1C, 0x5C, 0x11, 0xE3, 0x04, 0xE6, 0x2E, 0xE0,
+        0x3D, 0xA6,
+    ];
+
+    #[test]
+    fn empty_row_slice_reparses_header_before_skip() {
+        // FFmpeg reparses pic_header_flag slice headers before the
+        // end_mb_y <= start_mb_y rejection (vc1dec.c:1261-1293 parse,
+        // 1311-1314 range skip). A slice whose row range is empty but
+        // whose pic_header_flag is set must therefore still consume and
+        // parse the slice header.
+        //
+        // SA00040 is 176x144 progressive I (mb_h=9). Two slice segments
+        // with mby_start=0 and mby_start=9 yield ranges (0,0), (0,0),
+        // and a beyond-boundary tail: every slice is skipped. The first
+        // SLICE (i==1) has an empty range but carries pic_header_flag=1
+        // with a truncated header; the old ordering (skip before parse)
+        // would return Ok, the FFmpeg-matching ordering must fail on the
+        // header parse.
+        let mut br = BitReader::new(SA00040_SEQHDR);
+        let seq = parse_sequence_header(&mut br).unwrap();
+        let mut ebr = BitReader::new(SA00040_ENTRY0);
+        let mut entry = parse_entry_point(&mut ebr, &seq).unwrap();
+        // Avoid the sliced+loop_filter clean-unsupported gate; the
+        // frame header bitstream is unaffected because Advanced loop
+        // filter is carried by the entry point, not the frame header.
+        entry.loop_filter = false;
+
+        let mut dec = Vc1Decoder {
+            seq: Some(seq),
+            entry: Some(entry),
+            cur_pts: NOPTS_VALUE,
+            cur_dts: NOPTS_VALUE,
+            cur_duration: 0,
+            ..Vc1Decoder::default()
+        };
+
+        // Build one buffer containing FRAME + SLICE0 + SLICE1 payloads.
+        let frame_off = 0usize;
+        let mut data = SA00040_FRAME0.to_vec();
+        let slice0_off = data.len();
+        // mby_start=0 (9 bits) + pic_header_flag=1 + 6 zero pad bits = 0x00 0x80
+        data.extend_from_slice(&[0x00, 0x80]);
+        let slice1_off = data.len();
+        // mby_start=9 (9 bits) + pic_header_flag=0 + 6 zero pad bits = 0x04 0x80
+        data.extend_from_slice(&[0x04, 0x80]);
+
+        let segs = [
+            Segment {
+                code: CODE_FRAME,
+                start: frame_off,
+                end: slice0_off,
+            },
+            Segment {
+                code: CODE_SLICE,
+                start: slice0_off,
+                end: slice1_off,
+            },
+            Segment {
+                code: CODE_SLICE,
+                start: slice1_off,
+                end: data.len(),
+            },
+        ];
+
+        let err = dec.decode_au(&segs, &data).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidData),
+            "empty-range slice must still parse its pic_header_flag header: {err:?}"
+        );
+    }
+}
