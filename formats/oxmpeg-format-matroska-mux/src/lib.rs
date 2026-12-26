@@ -695,18 +695,28 @@ impl MatroskaMuxer {
             put_uint(&mut atom, ID_CHAPTER_TIME_START, start as u64);
             put_uint(&mut atom, ID_CHAPTER_TIME_END, end as u64);
             let title = chapter.metadata.get("title");
-            let language = chapter.metadata.get("language");
+            let language = chapter
+                .metadata
+                .get("language")
+                .map(str::trim)
+                .filter(|lang| !lang.is_empty());
             if title.is_some() || language.is_some() {
                 let mut display = Vec::new();
                 put_binary(&mut display, ID_CHAP_STRING, title.unwrap_or("").as_bytes());
                 // ChapLanguage is legacy ISO 639-2 only; BCP 47 tags belong in
                 // ChapLanguageBCP47 (ChapLanguageIETF), which demuxers prefer.
+                // ChapLanguageBCP47 is minver=4 and not part of WebM (DocTypeVersion 2),
+                // so WebM falls back to legacy "und".
                 let is_iso639_2 = language.is_some_and(|lang| {
                     lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_alphabetic())
                 });
                 match language {
                     Some(lang) if !is_iso639_2 => {
-                        put_binary(&mut display, ID_CHAP_LANGUAGE_IETF, lang.as_bytes());
+                        if self.mode == Mode::Matroska {
+                            put_binary(&mut display, ID_CHAP_LANGUAGE_IETF, lang.as_bytes());
+                        } else {
+                            put_binary(&mut display, ID_CHAP_LANGUAGE, b"und");
+                        }
                     }
                     _ => {
                         let lang = language.unwrap_or("und");
@@ -2163,10 +2173,19 @@ mod tests {
     }
 
     fn mux_chapter_bytes(title: Option<&str>, language: Option<&str>) -> Vec<u8> {
+        mux_chapter_bytes_mode(Mode::Matroska, CodecId::PcmS16le, title, language)
+    }
+
+    fn mux_chapter_bytes_mode(
+        mode: Mode,
+        codec: CodecId,
+        title: Option<&str>,
+        language: Option<&str>,
+    ) -> Vec<u8> {
         let (io, shared) = MemoryIo::new(true);
         let mut io = BufferedIo::new(Box::new(io));
-        let mut muxer = MatroskaMuxer::new(Mode::Matroska);
-        let streams = [audio_stream(CodecId::PcmS16le, 8000, 1)];
+        let mut muxer = MatroskaMuxer::new(mode);
+        let streams = [audio_stream(codec, 8000, 1)];
         muxer.write_header(&mut io, &streams).unwrap();
 
         let mut chapter = Chapter::new(1, Rational::new(1, 1000), 0, 1000);
@@ -2357,6 +2376,40 @@ mod tests {
 
         let without_title_or_lang = mux_chapter_bytes(None, None);
         assert!(chapter_display_elements(&without_title_or_lang).is_empty());
+    }
+
+    #[test]
+    fn chapter_webm_mode_never_writes_ietf_and_falls_back_to_und() {
+        let bytes = mux_chapter_bytes_mode(Mode::Webm, CodecId::Vp8, Some("Scene"), Some("en-US"));
+        let displays = chapter_display_elements(&bytes);
+        assert_eq!(displays.len(), 1);
+        assert_eq!(
+            display_children(&displays[0]),
+            vec![
+                (ID_CHAP_STRING, "Scene".to_string()),
+                (ID_CHAP_LANGUAGE, "und".to_string()),
+            ]
+        );
+        assert!(
+            !bytes
+                .windows(4)
+                .any(|w| w == ID_CHAP_LANGUAGE_IETF.to_be_bytes().as_slice())
+        );
+    }
+
+    #[test]
+    fn chapter_empty_or_whitespace_language_treated_as_missing() {
+        for lang in ["", "   "] {
+            let bytes = mux_chapter_bytes(Some("Intro"), Some(lang));
+            let children = display_children(&chapter_display_elements(&bytes)[0]);
+            assert_eq!(
+                children,
+                vec![
+                    (ID_CHAP_STRING, "Intro".to_string()),
+                    (ID_CHAP_LANGUAGE, "und".to_string()),
+                ]
+            );
+        }
     }
 
     #[test]
