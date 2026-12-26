@@ -1,7 +1,9 @@
 //! Round-trip tests for the WAV and Wave64 muxers, including RF64 output.
 
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
@@ -20,6 +22,64 @@ use crate::demux::{
 };
 use crate::w64::W64Muxer;
 use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
+
+/// In-memory IoContext shared with the test so written bytes can be read
+/// back by a second context.
+struct MemoryIo {
+    shared: Arc<Mutex<Vec<u8>>>,
+    pos: usize,
+}
+
+impl MemoryIo {
+    fn new(shared: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self { shared, pos: 0 }
+    }
+}
+
+impl IoContext for MemoryIo {
+    fn read(&mut self, buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+        let shared = self.shared.lock().unwrap();
+        let remaining = shared.len().saturating_sub(self.pos);
+        let n = buf.len().min(remaining);
+        buf[..n].copy_from_slice(&shared[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+        let mut shared = self.shared.lock().unwrap();
+        let end = self.pos + buf.len();
+        if end > shared.len() {
+            shared.resize(end, 0);
+        }
+        shared[self.pos..end].copy_from_slice(buf);
+        self.pos = end;
+        Ok(buf.len())
+    }
+
+    fn seek(&mut self, pos: SeekFrom) -> oxmpeg_core::error::Result<u64> {
+        let shared = self.shared.lock().unwrap();
+        let new_pos = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::End(off) => shared.len() as i64 + off,
+            SeekFrom::Current(off) => self.pos as i64 + off,
+        };
+        self.pos = new_pos.max(0) as usize;
+        Ok(self.pos as u64)
+    }
+
+    fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.pos as u64)
+    }
+
+    fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.shared.lock().unwrap().len() as u64)
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+}
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -380,6 +440,40 @@ fn non_seekable_output_keeps_ffmpeg_placeholders() {
     assert_eq!(&bytes[36..40], b"data");
     assert_eq!(u32_at(&bytes, 40), u32::MAX); // unpatched data size
     assert_eq!(&bytes[44..], &pcm[..]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn non_seekable_with_ixml_appended_after_data() {
+    let pcm = test_pcm();
+    let path = temp_path("non-seekable-ixml");
+    let mut muxer = WavMuxer::new();
+    // Set iXML metadata so the non-seekable trailer path appends it after data.
+    muxer.set_metadata("iXML", TEST_IXML).unwrap();
+    let io = FileIo::create(path.to_str().unwrap()).unwrap();
+    let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
+    muxer
+        .write_header(&mut io, &[Stream::new(0, test_params())])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(&pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    // Genuine non-seekable output: the size placeholders stay unpatched and the
+    // iXML chunk is appended after the audio payload.
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX); // unpatched RIFF size
+    assert_eq!(u32_at(&bytes, 40), u32::MAX); // unpatched data size
+    let data_pos = bytes.windows(4).position(|w| w == b"data").unwrap();
+    let ixml_pos = bytes.windows(4).position(|w| w == b"iXML").unwrap();
+    assert!(
+        ixml_pos > data_pos,
+        "iXML should be after data in non-seekable output"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1292,4 +1386,252 @@ fn inst_metadata_must_be_hex() {
     assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
+}
+// iXML / BEXT metadata passthrough
+// ---------------------------------------------------------------------------
+
+/// Mux one packet in memory and return the file bytes.
+fn mux_bytes(metadata: &[(&str, &str)], options: &[(&str, &str)], pcm: &[u8]) -> Vec<u8> {
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let mut io = BufferedIo::new(Box::new(MemoryIo::new(Arc::clone(&shared))));
+    let mut muxer = WavMuxer::new();
+    for (key, value) in options {
+        muxer.set_option(key, value).unwrap();
+    }
+    for (key, value) in metadata {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    muxer
+        .write_header(&mut io, &[Stream::new(0, test_params())])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
+/// Demux a whole in-memory file.
+fn demux_bytes(bytes: &[u8]) -> (DemuxerHeader, Vec<u8>) {
+    let shared = Arc::new(Mutex::new(bytes.to_vec()));
+    let mut io = BufferedIo::new(Box::new(MemoryIo::new(shared)));
+    let mut demuxer = WavDemuxerFactory.create().unwrap();
+    let header = demuxer.read_header(&mut io).unwrap();
+    let mut pcm = Vec::new();
+    while let Ok(p) = demuxer.read_packet(&mut io) {
+        pcm.extend_from_slice(p.data.data());
+    }
+    (header, pcm)
+}
+
+/// Insert a chunk before the data chunk and patch the RIFF size.
+fn splice_chunk(wav: &[u8], id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut pos = 12;
+    loop {
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if &wav[pos..pos + 4] == b"data" {
+            let mut out = Vec::new();
+            out.extend_from_slice(&wav[..pos]);
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() & 1 == 1 {
+                out.push(0);
+            }
+            out.extend_from_slice(&wav[pos..]);
+            let riff = (out.len() - 8) as u32;
+            out[4..8].copy_from_slice(&riff.to_le_bytes());
+            return out;
+        }
+        pos += 8 + size + (size & 1);
+    }
+}
+
+const TEST_IXML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<BWFXML><IXML_VERSION>1.5</IXML_VERSION><PROJECT>Field recording</PROJECT>\
+<SCENE>4</SCENE><TAKE>3</TAKE><NOTE>windy</NOTE></BWFXML>";
+
+#[test]
+fn ixml_demux_then_mux_is_byte_identical() {
+    let pcm = test_pcm();
+    let source = splice_chunk(&mux_bytes(&[], &[], &pcm), b"iXML", TEST_IXML.as_bytes());
+
+    // Demux: the raw XML lands in metadata untouched.
+    let (header, demuxed) = demux_bytes(&source);
+    assert_eq!(header.metadata.get("iXML"), Some(TEST_IXML));
+    assert_eq!(demuxed, pcm);
+
+    // Mux it back: the chunk payload is byte-identical to the source chunk.
+    let ixml = header.metadata.get("iXML").unwrap().to_string();
+    let out = mux_bytes(&[("iXML", &ixml)], &[], &pcm);
+    assert_eq!(
+        find_chunk(&source, b"iXML").map(|(_, p)| p),
+        find_chunk(&out, b"iXML").map(|(_, p)| p)
+    );
+    assert_eq!(find_chunk(&out, b"iXML").unwrap().1, TEST_IXML.as_bytes());
+
+    // iXML is emitted after the data payload.
+    let data_pos = out.windows(4).position(|w| w == b"data").unwrap();
+    let ixml_pos = out.windows(4).position(|w| w == b"iXML").unwrap();
+    assert!(ixml_pos > data_pos);
+
+    // And the muxer's own output demuxes back to the same tag and audio.
+    let (header2, pcm2) = demux_bytes(&out);
+    assert_eq!(header2.metadata.get("iXML"), Some(TEST_IXML));
+    assert_eq!(pcm2, pcm);
+}
+
+#[test]
+fn ixml_odd_length_is_padded_and_demuxed() {
+    let pcm = test_pcm();
+    let xml = "<BWFXML><NOTE>odd</NOTE></BWFXML>"; // 31 bytes, odd
+    assert!(!xml.len().is_multiple_of(2));
+    let out = mux_bytes(&[("iXML", xml)], &[], &pcm);
+
+    assert_eq!(find_chunk(&out, b"iXML").unwrap().1, xml.as_bytes());
+    assert_eq!(u32_at(&out, 4) as u64, out.len() as u64 - 8);
+    // The pad byte keeps the file even.
+    assert!(out.len().is_multiple_of(2));
+    let (header, _) = demux_bytes(&out);
+    assert_eq!(header.metadata.get("iXML"), Some(xml));
+}
+
+#[test]
+fn no_ixml_metadata_keeps_output_unchanged() {
+    let pcm = test_pcm();
+    let plain = mux_bytes(&[], &[], &pcm);
+    // Metadata unrelated to iXML does not add chunks.
+    let tagged = mux_bytes(&[("title", "not iXML"), ("artist", "oxmpeg")], &[], &pcm);
+    assert_eq!(plain, tagged);
+    assert_eq!(find_chunk(&plain, b"iXML"), None);
+    assert_eq!(u32_at(&plain, 4) as u64, plain.len() as u64 - 8);
+}
+
+/// Append a fixed-width NUL-padded string, like bwf_write_bext_string().
+fn push_fixed(out: &mut Vec<u8>, value: &str, len: usize) {
+    let bytes = value.as_bytes();
+    let n = bytes.len().min(len);
+    out.extend_from_slice(&bytes[..n]);
+    out.resize(out.len() + (len - n), 0);
+}
+
+/// A BEXT chunk payload with every field FFmpeg parses.
+fn test_bext_payload() -> Vec<u8> {
+    let mut out = Vec::new();
+    push_fixed(&mut out, "field recording", 256);
+    push_fixed(&mut out, "Sound Devices", 32);
+    push_fixed(&mut out, "SD-001", 32);
+    push_fixed(&mut out, "2026-12-22", 10);
+    push_fixed(&mut out, "10:11:12", 8);
+    out.extend_from_slice(&123_456u64.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // version 1 -> UMID present
+    out.extend_from_slice(&0x060C_2B34_0100_0000u64.to_be_bytes());
+    for _ in 1..8 {
+        out.extend_from_slice(&0u64.to_be_bytes());
+    }
+    out.resize(out.len() + 190, 0); // reserved
+    out.extend_from_slice(b"A=PCM,F=48000,W=24,M=stereo\r\n");
+    out.push(0); // avio_put_str() terminates the coding history
+    out
+}
+
+#[test]
+fn bext_demux_reads_broadcast_metadata() {
+    let pcm = test_pcm();
+    let source = splice_chunk(&mux_bytes(&[], &[], &pcm), b"bext", &test_bext_payload());
+
+    let (header, demuxed) = demux_bytes(&source);
+    assert_eq!(demuxed, pcm);
+    // wav_metadata_conv renames the native fields to generic tags.
+    assert_eq!(header.metadata.get("comment"), Some("field recording"));
+    assert_eq!(header.metadata.get("encoded_by"), Some("Sound Devices"));
+    assert_eq!(header.metadata.get("originator_reference"), Some("SD-001"));
+    assert_eq!(header.metadata.get("date"), Some("2026-12-22"));
+    assert_eq!(header.metadata.get("creation_time"), Some("10:11:12"));
+    assert_eq!(header.metadata.get("time_reference"), Some("123456"));
+    let expected_umid = format!(
+        "0x{:016X}{:016X}{:016X}{:016X}",
+        0x060C_2B34_0100_0000u64, 0, 0, 0
+    );
+    assert_eq!(header.metadata.get("umid"), Some(expected_umid.as_str()));
+    assert_eq!(
+        header.metadata.get("coding_history"),
+        Some("A=PCM,F=48000,W=24,M=stereo\r\n")
+    );
+    assert_eq!(header.metadata.get("description"), None);
+}
+
+#[test]
+fn write_bext_emits_chunk_and_roundtrips() {
+    let pcm = test_pcm();
+    let out = mux_bytes(
+        &[
+            ("description", "field recording"),
+            ("originator", "Sound Devices"),
+            ("originator_reference", "SD-001"),
+            ("origination_date", "2026-12-22"),
+            ("origination_time", "10:11:12"),
+            ("time_reference", "123456"),
+            ("umid", "0x060C2B3401000000"),
+            ("coding_history", "A=PCM,F=48000,W=24,M=stereo\r\n"),
+        ],
+        &[("write_bext", "1")],
+        &pcm,
+    );
+
+    let (_, bext) = find_chunk(&out, b"bext").expect("bext chunk written");
+    assert_eq!(bext, test_bext_payload().as_slice());
+    // BEXT precedes the data chunk, like FFmpeg's wav muxer.
+    let bext_pos = out.windows(4).position(|w| w == b"bext").unwrap();
+    let data_pos = out.windows(4).position(|w| w == b"data").unwrap();
+    assert!(bext_pos < data_pos);
+
+    let (header, demuxed) = demux_bytes(&out);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.metadata.get("comment"), Some("field recording"));
+    assert_eq!(header.metadata.get("time_reference"), Some("123456"));
+
+    // No write_bext option -> no chunk.
+    let plain = mux_bytes(&[("description", "field recording")], &[], &pcm);
+    assert_eq!(find_chunk(&plain, b"bext"), None);
+}
+
+#[test]
+fn bext_demux_then_mux_round_trips() {
+    let pcm = test_pcm();
+    let source = splice_chunk(&mux_bytes(&[], &[], &pcm), b"bext", &test_bext_payload());
+
+    let (header, demuxed) = demux_bytes(&source);
+    assert_eq!(demuxed, pcm);
+
+    // Remux with write_bext, feeding the demuxed metadata back. The demux
+    // converted native BEXT fields to generic tags (description->comment, etc.),
+    // so the mux must fall back to them, and coding_history must regain its
+    // trailing NUL (avio_put_str) for a byte-identical round trip.
+    let metadata: Vec<(&str, &str)> = header.metadata.iter().collect();
+    let out = mux_bytes(&metadata, &[("write_bext", "1")], &pcm);
+
+    let (_, bext) = find_chunk(&out, b"bext").expect("bext chunk re-emitted");
+    assert_eq!(
+        bext,
+        test_bext_payload().as_slice(),
+        "bext round trip differs"
+    );
+    let (header2, demuxed2) = demux_bytes(&out);
+    assert_eq!(demuxed2, pcm);
+    assert_eq!(
+        header2.metadata.get("coding_history"),
+        Some("A=PCM,F=48000,W=24,M=stereo\r\n")
+    );
+}
+
+#[test]
+fn write_bext_option_parsing() {
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("write_bext", "yes").unwrap();
+    assert!(muxer.write_bext);
+    muxer.set_option("write_bext", "off").unwrap();
+    assert!(!muxer.write_bext);
+    assert!(muxer.set_option("write_bext", "maybe").is_err());
 }
