@@ -29,19 +29,29 @@ Current: **221/227** bit-exact vectors (97.4%, 2026-12-23) with the reference
 flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
 192/227 at `fda94c8`, 133/227 after `2d7af9c`, and 90/227, 87/227 and 83/227 at
 `5af2515`. The progression below is recorded at the commits named in each step.
-The 6 remaining are reference limitations and format drifts, not Oxmpeg bugs:
-the two damaged streams `two_first_slice.mp4` (truncated; Oxmpeg 34 frames vs
-reference 34 frames, with 4 frames differing because the reference output is
-thread-dependent on the damaged stream) and `tile_row_order_damaged.hevc` (now
-matches the single-threaded reference oracle; previously no deterministic oracle),
-three vectors the reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
-`EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`), and two 12-bit
-4:4:4 vectors (`12bit-444-qp74.hevc`, `12bit-444-qp75.hevc`) where FFmpeg's
-output changed after the pinned 8.0.git reference (Oxmpeg still matches the
-pinned-reference CRCs `0xe49d741e`/`0xd93c96fd` while n9.1 emits
-`0x676fd247`/`0x7305dde0`). `DSLICE_B_HHI_5.bit` has timed out occasionally
-under load but decodes normally when run directly on both decoders, so it is
-an environmental flake.
+The 6 remaining failures (reference limitations or reference drift, not Oxmpeg
+bugs) are:
+- `two_first_slice.mp4` (FAIL): truncated damaged stream; Oxmpeg matches the
+  single-threaded reference on the 30 FATE-window frames, but the damaged tail
+  is thread-dependent.
+- `hdr10plus-padded-1f.mp4` (REFFAIL): reference cannot decode the padded
+  HDR10+ SEI.
+- `EXT_A_ericsson_3.bit` (REFFAIL): reference cannot decode (SPS
+  multilayer-extension overread).
+- `TSUNEQBD_A_MAIN10_Technicolor_2.bit` (REFFAIL): reference cannot decode
+  (luma/chroma bit-depth mismatch).
+- `12bit-444-qp74.hevc` (FAIL): FFmpeg output changed after the pinned 8.0.git
+  reference; Oxmpeg matches the pinned-reference CRC `0xe49d741e`, n9.1 emits
+  `0x676fd247`.
+- `12bit-444-qp75.hevc` (FAIL): FFmpeg output changed after the pinned 8.0.git
+  reference; Oxmpeg matches the pinned-reference CRC `0xd93c96fd`, n9.1 emits
+  `0x7305dde0`.
+
+`tile_row_order_damaged.hevc` now passes (matches the single-threaded reference
+on all 6 frames; see "Thread dependence of the two damaged streams, measured
+(2026-12-17)" below). `DSLICE_B_HHI_5.bit` has timed out occasionally under
+load but decodes normally when run directly on both decoders, so it is an
+environmental flake, not a remaining failure.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant
@@ -1075,10 +1085,11 @@ same samples, so the Adler-32 sum (low 16 bits) is unchanged while the
 position-weighted part differs. Measured: full CRC match 0/100, low-16 match
 100/100.
 
-Full 227-vector sweep with the shared script unchanged: 221/227, same 6
-reference errors and the same `tile_row_order_damaged.hevc` now matching as before,
+Full 227-vector sweep with the shared script unchanged: 221/227, same 5
+reference errors and the same `tile_row_order_damaged.hevc` failure as before,
 so no regression. Adding `-noautorotate -an` for dv84.mov to the sweep
-reference command counts it as a pass: 221/227.
+reference command makes dv84 a pass: 222/227 at the time of this run
+(historical; current state is 221/227, see Overall parity above).
 
 ## 2026-12-17: inter MC and SAO CTB perf (PR #17)
 
@@ -1092,8 +1103,9 @@ per-sample helpers. Measured with `perf stat` instructions, single-threaded
 pinned binary, 8 inter-heavy samples (4 x265 1080p sequences + 4 FATE inter
 vectors): motion compensation 389.7G -> 207.1G (-46.9%), SAO 209.71G ->
 175.02G (-16.5%), combined 389.7G -> 175.02G. Framecrc stayed byte-identical
-on all samples; the full HEVC sweep stayed at 221/227 with the same 6
-reference-limited vectors.
+on all samples; the full HEVC sweep stayed at 222/227 with the same 5
+reference-limited vectors (historical; current state is 221/227, see Overall
+parity above).
 
 ## 2026-12-17: SAO-aware weighted prediction (PR #52)
 
