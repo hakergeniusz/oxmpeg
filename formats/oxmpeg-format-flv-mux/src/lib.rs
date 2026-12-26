@@ -309,10 +309,10 @@ fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
     }
     let mut units = Vec::new();
     for (n, &begin) in starts.iter().enumerate() {
-        // A 4-byte start code (00 00 00 01) leaves one trailing zero in the
-        // preceding unit; trim it, as ff_nal_parse_units_buf() does.
-        let mut end = starts.get(n + 1).copied().unwrap_or(data.len());
-        if end > begin && data[end - 1] == 0 {
+        // End at the next start-code prefix (00 00 01), then drop trailing
+        // zeros, as nal_parse_units() in libavformat/nal.c does.
+        let mut end = starts.get(n + 1).map_or(data.len(), |next| next - 3);
+        while end > begin && data[end - 1] == 0 {
             end -= 1;
         }
         if end > begin {
@@ -320,6 +320,124 @@ fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
         }
     }
     units
+}
+
+fn remove_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    // Same pattern as ff_nal_unit_extract_rbsp / H.264 7.4.1: drop the 0x03 in
+    // a 00 00 03 emulation-prevention sequence.
+    let mut rbsp = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 3 {
+            rbsp.push(0);
+            rbsp.push(0);
+            i += 3;
+        } else {
+            rbsp.push(data[i]);
+            i += 1;
+        }
+    }
+    rbsp
+}
+
+struct RbspBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> RbspBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn bits_left(&self) -> usize {
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.bit_pos >= self.data.len() * 8 {
+            return Err(Error::InvalidData);
+        }
+        let byte = self.data[self.bit_pos / 8];
+        let shift = 7 - (self.bit_pos % 8);
+        self.bit_pos += 1;
+        Ok(u32::from((byte >> shift) & 1))
+    }
+
+    fn read_bits(&mut self, n: usize) -> Result<u32> {
+        if n > 32 || self.bits_left() < n {
+            return Err(Error::InvalidData);
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.read_bit()?;
+        }
+        Ok(v)
+    }
+
+    fn read_ue(&mut self) -> Result<u32> {
+        let mut leading_zeros = 0usize;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return Err(Error::InvalidData);
+            }
+        }
+        if leading_zeros == 0 {
+            return Ok(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        Ok(((1u32) << leading_zeros) - 1 + suffix)
+    }
+}
+
+fn has_high_profile_ext(profile_idc: u8) -> bool {
+    // Matches ff_isom_write_avcc(): the optional avcC fields are present for
+    // every profile except Baseline (66), Main (77) and Extended (88).
+    !matches!(profile_idc, 66 | 77 | 88)
+}
+
+fn is_high_profile_for_sps(profile_idc: u8) -> bool {
+    // The profile set that carries chroma_format_idc / bit_depth_* in the SPS,
+    // as listed by ff_avc_decode_sps().
+    matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134
+    )
+}
+
+/// Parse the fields needed by ff_isom_write_avcc() from an SPS NAL payload
+/// (starting at profile_idc, i.e. without the NAL header byte).
+fn parse_sps_avcc_ext(nal_payload: &[u8]) -> Result<(u8, u8, u8)> {
+    let rbsp = remove_emulation_prevention(nal_payload);
+    let mut br = RbspBitReader::new(&rbsp);
+
+    let profile_idc = br.read_bits(8)? as u8;
+    let _constraint_and_reserved = br.read_bits(8)?; // 6 constraint flags + 2 reserved
+    let _level_idc = br.read_bits(8)?;
+    let _sps_id = br.read_ue()?;
+
+    if is_high_profile_for_sps(profile_idc) {
+        let chroma_format_idc = br.read_ue()? as u8;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane_flag = br.read_bit()?;
+        }
+        let bit_depth_luma_minus8 = br.read_ue()? as u8;
+        let bit_depth_chroma_minus8 = br.read_ue()? as u8;
+        // qpprime_y_zero_transform_bypass_flag and the seq_scaling_matrix follow,
+        // but the three values above are all ff_isom_write_avcc() needs.
+        Ok((
+            chroma_format_idc,
+            bit_depth_luma_minus8,
+            bit_depth_chroma_minus8,
+        ))
+    } else {
+        // ff_avc_decode_sps() defaults for profiles outside the high set.
+        Ok((1, 0, 0))
+    }
 }
 
 /// `ff_isom_write_avcc()` from libavformat/avc.c. When `extradata` is already
@@ -338,8 +456,10 @@ fn build_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
 
     let mut sps: Vec<u8> = Vec::new();
     let mut pps: Vec<u8> = Vec::new();
+    let mut sps_ext: Vec<u8> = Vec::new();
     let mut nb_sps: u8 = 0;
     let mut nb_pps: u8 = 0;
+    let mut nb_sps_ext: u8 = 0;
     for (begin, end) in annexb_units(extradata) {
         let nal = &extradata[begin..end];
         if nal.is_empty() {
@@ -349,7 +469,8 @@ fn build_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
             7 => {
                 // SPS
                 nb_sps = nb_sps.wrapping_add(1);
-                if end - begin > u16::MAX as usize {
+                if end - begin > u16::MAX as usize || nb_sps >= 32 {
+                    // H264_MAX_SPS_COUNT is 32 in FFmpeg.
                     return Err(Error::InvalidData);
                 }
                 wb16(&mut sps, (end - begin) as u16);
@@ -358,11 +479,21 @@ fn build_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
             8 => {
                 // PPS
                 nb_pps = nb_pps.wrapping_add(1);
-                if end - begin > u16::MAX as usize {
+                if end - begin > u16::MAX as usize || nb_pps == 0 {
+                    // H264_MAX_PPS_COUNT is 256 in FFmpeg.
                     return Err(Error::InvalidData);
                 }
                 wb16(&mut pps, (end - begin) as u16);
                 pps.extend_from_slice(nal);
+            }
+            13 => {
+                // SPS_EXT
+                nb_sps_ext = nb_sps_ext.wrapping_add(1);
+                if end - begin > u16::MAX as usize || nb_sps_ext == 0 {
+                    return Err(Error::InvalidData);
+                }
+                wb16(&mut sps_ext, (end - begin) as u16);
+                sps_ext.extend_from_slice(nal);
             }
             _ => {}
         }
@@ -371,7 +502,7 @@ fn build_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::InvalidData);
     }
 
-    let mut out = Vec::with_capacity(sps.len() + pps.len() + 6);
+    let mut out = Vec::with_capacity(sps.len() + pps.len() + sps_ext.len() + 11);
     wb8(&mut out, 1); // configurationVersion
     wb8(&mut out, sps[3]); // profile
     wb8(&mut out, sps[4]); // profile compatibility
@@ -381,6 +512,25 @@ fn build_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&sps);
     wb8(&mut out, nb_pps);
     out.extend_from_slice(&pps);
+
+    if has_high_profile_ext(sps[3]) {
+        // ff_avc_decode_sps() parses from profile_idc onward (skipping the
+        // 2-byte size prefix and 1-byte NAL header).
+        let sps_nal = &sps[2..];
+        if sps_nal.len() < 4 {
+            return Err(Error::InvalidData);
+        }
+        let (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) =
+            parse_sps_avcc_ext(&sps_nal[1..])?;
+        wb8(&mut out, 0xfc | (chroma_format_idc & 0x03));
+        wb8(&mut out, 0xf8 | (bit_depth_luma_minus8 & 0x07));
+        wb8(&mut out, 0xf8 | (bit_depth_chroma_minus8 & 0x07));
+        wb8(&mut out, nb_sps_ext);
+        if nb_sps_ext > 0 {
+            out.extend_from_slice(&sps_ext);
+        }
+    }
+
     Ok(out)
 }
 
@@ -1234,6 +1384,139 @@ mod tests {
         assert_eq!(out[1], 0x42); // profile from SPS
         assert_eq!(out[4], 0xff);
         assert_eq!(out[5], 0xe1); // one SPS
+        assert_eq!(
+            out[6..],
+            [
+                0x00, 0x04, 0x67, 0x42, 0xc0, 0x0a, // SPS size + payload
+                0x01, 0x00, 0x02, 0x68, 0xce, // PPS count + size + payload
+            ]
+        );
+    }
+
+    #[test]
+    fn avcc_high_main_baseline_match_ffmpeg() {
+        // Ground truth: FFmpeg n9.1 (`ffmpeg -c:v libx264 -profile:v ... -f flv`)
+        // AVCDecoderConfigurationRecord bytes extracted from the FLV sequence header.
+        struct Case {
+            name: &'static str,
+            annexb: &'static [u8],
+            ffmpeg_avcc: &'static [u8],
+        }
+        let cases = [
+            Case {
+                // Exact case from PR #469 review: FFmpeg appends the 4-byte
+                // High-profile optional fields after the byte-identical prefix.
+                name: "high-pr469",
+                annexb: &[
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0a, 0xac, 0xb2, 0x08, 0x4d, 0x80,
+                    0x88, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xa0, 0x78, 0x91,
+                    0x32, 0x40, 0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0,
+                ],
+                ffmpeg_avcc: &[
+                    0x01, 0x64, 0x00, 0x0a, 0xff, 0xe1, 0x00, 0x18, 0x67, 0x64, 0x00, 0x0a, 0xac,
+                    0xb2, 0x08, 0x4d, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03,
+                    0x00, 0xa0, 0x78, 0x91, 0x32, 0x40, 0x01, 0x00, 0x06, 0x68, 0xeb, 0xc3, 0xcb,
+                    0x22, 0xc0, 0xfd, 0xf8, 0xf8, 0x00,
+                ],
+            },
+            Case {
+                name: "high",
+                annexb: &[
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0,
+                    0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x48,
+                    0x96, 0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xef, 0x8f, 0xcb,
+                ],
+                ffmpeg_avcc: &[
+                    0x01, 0x64, 0x00, 0x0a, 0xff, 0xe1, 0x00, 0x18, 0x67, 0x64, 0x00, 0x0a, 0xac,
+                    0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+                    0x00, 0xc8, 0x3c, 0x48, 0x96, 0x58, 0x01, 0x00, 0x04, 0x68, 0xef, 0x8f, 0xcb,
+                    0xfd, 0xf8, 0xf8, 0x00,
+                ],
+            },
+            Case {
+                name: "main",
+                annexb: &[
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x40, 0x0a, 0xec, 0xa2, 0x13, 0x60, 0x22,
+                    0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x64, 0x1e, 0x24, 0x4b,
+                    0x2c, 0x00, 0x00, 0x00, 0x01, 0x68, 0xef, 0x8f, 0xc8,
+                ],
+                ffmpeg_avcc: &[
+                    0x01, 0x4d, 0x40, 0x0a, 0xff, 0xe1, 0x00, 0x17, 0x67, 0x4d, 0x40, 0x0a, 0xec,
+                    0xa2, 0x13, 0x60, 0x22, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00,
+                    0x64, 0x1e, 0x24, 0x4b, 0x2c, 0x01, 0x00, 0x04, 0x68, 0xef, 0x8f, 0xc8,
+                ],
+            },
+            Case {
+                name: "baseline",
+                annexb: &[
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9b, 0x01, 0x10,
+                    0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x22, 0x6a,
+                    0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0xc8,
+                ],
+                ffmpeg_avcc: &[
+                    0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x16, 0x67, 0x42, 0xc0, 0x0a, 0xda,
+                    0x10, 0x9b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03,
+                    0x20, 0xf1, 0x22, 0x6a, 0x01, 0x00, 0x04, 0x68, 0xce, 0x0f, 0xc8,
+                ],
+            },
+        ];
+
+        for case in cases {
+            let out = build_avcc(case.annexb).unwrap();
+            assert_eq!(
+                out.as_slice(),
+                case.ffmpeg_avcc,
+                "avcC mismatch for {} profile: got {} bytes {}, want {} bytes {}",
+                case.name,
+                out.len(),
+                out.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                case.ffmpeg_avcc.len(),
+                case.ffmpeg_avcc
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
+        }
+    }
+
+    #[test]
+    fn annexb_units_stop_at_next_start_code() {
+        // Two NAL units separated by a 3-byte start code.
+        let two_nal = [0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x68, 0xce];
+        let units = annexb_units(&two_nal);
+        let payloads: Vec<&[u8]> = units.iter().map(|&(b, e)| &two_nal[b..e]).collect();
+        assert_eq!(payloads, vec![&[0x67, 0x42][..], &[0x68, 0xce][..]]);
+
+        // Four NAL units mixing 3- and 4-byte start codes and trailing zeros.
+        let four_nal = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, // 4-byte SC, trailing zeros
+            0x00, 0x01, 0x68, 0xce, 0x00, 0x00, 0x00, 0x01, // 4-byte SC prefix zeros
+            0x65, 0x88, 0x00, 0x00, 0x01, 0x09, 0x10, // 3-byte SC
+        ];
+        let units = annexb_units(&four_nal);
+        let payloads: Vec<&[u8]> = units.iter().map(|&(b, e)| &four_nal[b..e]).collect();
+        assert_eq!(
+            payloads,
+            vec![
+                &[0x67, 0x42][..],
+                &[0x68, 0xce][..],
+                &[0x65, 0x88][..],
+                &[0x09, 0x10][..],
+            ]
+        );
+
+        // build_avcc() must emit exact SPS/PPS lengths without start codes.
+        let sps_pps = [
+            0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0x00, 0x00, 0x01, 0x68, 0xce,
+        ];
+        assert_eq!(
+            build_avcc(&sps_pps).unwrap(),
+            [
+                0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, // avcC header, 1 SPS
+                0x00, 0x04, 0x67, 0x42, 0xc0, 0x0a, // SPS size + payload
+                0x01, 0x00, 0x02, 0x68, 0xce, // PPS count + size + payload
+            ]
+        );
     }
 
     #[test]
