@@ -1881,3 +1881,221 @@ fn even_size_yuvj422p_resizes_to_rgba_preserving_vertical_chroma() {
         "vertical chroma alternation lost to 4:2:0 subsampling: mean adjacent row R diff {mean_adjacent_diff:.3}"
     );
 }
+
+/// Even-dimension 4:4:4 JPEG YUV resized to another even size with `Yuvj444p`
+/// output (JPEG -> JPEG with `-s`): must stay in 4:4:4 instead of routing via
+/// `Yuv420p` (which has no path back to `Yuvj444p` and loses chroma resolution).
+#[test]
+fn even_size_yuvj444p_resizes_to_yuvj444p_without_420_roundtrip() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj444p])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Yuvj444p])
+                    .with_geometry(FilterGeometry::new(12, 12)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let (w, h) = (16usize, 16usize);
+    let y = vec![128u8; w * h];
+    let u: Vec<u8> = (0..w * h).map(|i| (40 + (i / w) * 12) as u8).collect();
+    let v: Vec<u8> = (0..w * h).map(|i| (220 - (i / w) * 10) as u8).collect();
+    let mut frame = Frame::new_video(16, 16, PixelFormat::Yuvj444p);
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: w,
+            },
+        ];
+    }
+
+    let out = g
+        .process(frame)
+        .expect("even 4:4:4 -> 4:4:4 resize must succeed");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Yuvj444p);
+    assert_eq!((video.width, video.height), (12, 12));
+    assert_eq!(video.color_range, oxmpeg_core::frame::ColorRange::Jpeg);
+    // 4:4:4 chroma keeps full resolution (12x12), not 4:2:0's 6x6.
+    assert_eq!(video.planes[1].linesize, 12);
+    assert_eq!(video.planes[2].linesize, 12);
+    let u_out = &video.planes[1].buffer.data()[..12 * 12];
+    for row in 1..12 {
+        assert!(
+            u_out[row * 12] > u_out[(row - 1) * 12],
+            "vertical chroma ramp must stay monotonic (no 4:2:0 row pairing): row {row}"
+        );
+    }
+}
+
+/// Even-dimension 4:4:4 JPEG YUV resized and converted to RGBA must not
+/// discard chroma resolution via a `Yuv420p` intermediate.
+#[test]
+fn even_size_yuvj444p_resizes_to_rgba_preserving_vertical_chroma() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj444p])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Rgba])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let (w, h) = (16usize, 16usize);
+    let y = vec![128u8; w * h];
+    let u = vec![128u8; w * h];
+    // Vertical chroma ramp: row 0 = V 40, row 15 = V 220.
+    let v: Vec<u8> = (0..w * h).map(|i| (40 + (i / w) * 12) as u8).collect();
+    let mut frame = Frame::new_video(16, 16, PixelFormat::Yuvj444p);
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: w,
+            },
+        ];
+    }
+
+    let out = g
+        .process(frame)
+        .expect("even 4:4:4 -> RGBA resize must succeed");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Rgba);
+    assert_eq!((video.width, video.height), (16, 16));
+    let rgba = &video.planes[0].buffer.data();
+    let mut row_means = [0.0f64; 16];
+    for (row, slot) in row_means.iter_mut().enumerate() {
+        let mut sum = 0u64;
+        for col in 0..16 {
+            sum += rgba[(row * 16 + col) * 4] as u64;
+        }
+        *slot = sum as f64 / 16.0;
+    }
+    let mean_adjacent_diff: f64 = row_means
+        .windows(2)
+        .map(|p| (p[0] - p[1]).abs())
+        .sum::<f64>()
+        / (row_means.len() - 1) as f64;
+    assert!(
+        mean_adjacent_diff > 8.0,
+        "vertical chroma gradient lost to 4:2:0 subsampling: mean adjacent row R diff {mean_adjacent_diff:.3}"
+    );
+}
+
+/// Even-dimension Yuvj420p resized to Yuvj420p (JPEG -> JPEG with `-s`): the
+/// Yuvj420p <-> Yuv420p path is a format-tag noop (same I420 layout) so the
+/// normal 4:2:0 scaler must work without InvalidArgument.
+#[test]
+fn even_size_yuvj420p_resizes_to_yuvj420p() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj420p])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Yuvj420p])
+                    .with_geometry(FilterGeometry::new(8, 8)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let mut frame = Frame::new_video(16, 16, PixelFormat::Yuvj420p);
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&[200u8; 16 * 16]),
+                offset: 0,
+                linesize: 16,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&[100u8; 8 * 8]),
+                offset: 0,
+                linesize: 8,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&[150u8; 8 * 8]),
+                offset: 0,
+                linesize: 8,
+            },
+        ];
+    }
+
+    let out = g
+        .process(frame)
+        .expect("even Yuvj420p -> Yuvj420p resize must succeed");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Yuvj420p);
+    assert_eq!((video.width, video.height), (8, 8));
+    assert_eq!(video.color_range, oxmpeg_core::frame::ColorRange::Jpeg);
+}

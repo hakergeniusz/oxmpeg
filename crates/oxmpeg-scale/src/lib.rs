@@ -194,8 +194,12 @@ impl Converter {
         let src_dcp = to_dcp_pixel_format(src).ok_or(Error::InvalidArgument)?;
         let dst_dcp = to_dcp_pixel_format(dst).ok_or(Error::InvalidArgument)?;
 
-        // Same format is always allowed (noop).
-        if src as i32 != dst as i32 && !is_conversion_supported(src_dcp, dst_dcp) {
+        // Same pixel format or same dcp layout is always allowed (noop).
+        // Yuvj420p and Yuv420p share the I420 layout (same for other J-format
+        // aliases mapped to the same dcp format); conversion is a format-tag
+        // change, not a pixel rescale, because dcp_color_space() uses the
+        // frame's own color_range for both sides.
+        if src_dcp as i32 != dst_dcp as i32 && !is_conversion_supported(src_dcp, dst_dcp) {
             return Err(Error::InvalidArgument);
         }
 
@@ -223,7 +227,7 @@ impl Converter {
     /// Returns `true` when source and destination formats are the same (no
     /// conversion needed).
     pub fn is_noop(&self) -> bool {
-        self.src_format as i32 == self.dst_format as i32
+        self.src_dcp as i32 == self.dst_dcp as i32
     }
 
     /// Convert a source video `Frame` to the destination pixel format.
@@ -876,5 +880,32 @@ mod tests {
         assert_eq!(video.format, PixelFormat::Yuv420p);
         assert_eq!(video.planes.len(), 3);
         assert_eq!((video.width, video.height), (w, h));
+    }
+
+    #[test]
+    fn convert_frame_yuvj420p_to_yuv420p_is_format_tag_noop() {
+        // Yuvj420p and Yuv420p share the same I420 layout. The converter must
+        // not reject this pair (conversion_path reports it) and must preserve
+        // the full-range sample values instead of rescaling.
+        let mut src = make_i420_frame(4, 4, 200, 100, 150);
+        src.video_mut().unwrap().format = PixelFormat::Yuvj420p;
+        src.video_mut().unwrap().color_range = ColorRange::Jpeg;
+        let dst = convert_frame(&src, PixelFormat::Yuv420p).unwrap();
+        let v = dst.video().unwrap();
+        assert_eq!(v.format, PixelFormat::Yuv420p);
+        assert_eq!(v.color_range, ColorRange::Jpeg);
+        assert_eq!(&v.planes[0].buffer.data()[..4], &[200, 200, 200, 200]);
+        assert_eq!(&v.planes[1].buffer.data()[..4], &[100, 100, 100, 100]);
+        assert_eq!(&v.planes[2].buffer.data()[..4], &[150, 150, 150, 150]);
+    }
+
+    #[test]
+    fn convert_frame_yuv420p_to_yuvj420p_is_format_tag_noop() {
+        let src = make_i420_frame(4, 4, 16, 128, 128);
+        let dst = convert_frame(&src, PixelFormat::Yuvj420p).unwrap();
+        let v = dst.video().unwrap();
+        assert_eq!(v.format, PixelFormat::Yuvj420p);
+        assert_eq!(v.color_range, ColorRange::Mpeg);
+        assert_eq!(&v.planes[0].buffer.data()[..4], &[16, 16, 16, 16]);
     }
 }
