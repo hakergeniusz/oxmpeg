@@ -11,9 +11,9 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
+use oxmpeg_format::hvcc;
 
 use crate::boxes::{SDTP_DEPENDENCY_NO, SDTP_DEPENDENCY_UNKNOWN, SDTP_DEPENDENCY_YES};
-use crate::hvcc;
 use crate::metadata as tags;
 use crate::muxer::{FragInfo, TrackState};
 
@@ -1345,7 +1345,7 @@ fn write_hvc1_entry(track: &TrackState) -> Vec<u8> {
 
     // hvcC box: extradata may already be hvcC, or Annex B VPS/SPS/PPS.
     if !track.extradata.is_empty()
-        && let Ok(record) = hvcc::build_hvcc(&track.extradata)
+        && let Ok(record) = hvcc::build_hvcc(&track.extradata, true)
     {
         c.extend_from_slice(&mp4_box(b"hvcC", &record));
     }
