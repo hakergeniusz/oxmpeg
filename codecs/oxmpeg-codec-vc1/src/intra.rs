@@ -782,6 +782,364 @@ impl IntraCtx {
     }
 }
 
+/// A progressive I/BI picture in progress. The MB state (prediction
+/// grids, qscale, overlap flags) survives slice boundaries, and a slice
+/// header may re-parse header fields mid-picture ([`Self::update_header`]),
+/// mirroring `vc1_decode_i_blocks_adv` (`vc1_block.c`) driven per slice by
+/// `vc1_decode_frame()` (`vc1dec.c`).
+pub(crate) struct IntraPicture {
+    c: IntraCtx,
+    acpred_plane: Option<Bitplane>,
+    over_raw: bool,
+    codingset: usize,
+    codingset2: usize,
+}
+
+impl IntraPicture {
+    /// Set up the MB state from a frame header.
+    pub(crate) fn new(
+        header: &FrameHeader,
+        ctx: &FrameContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let advanced = ctx.profile == crate::headers::Profile::Advanced;
+        let mb_w = (width.div_ceil(16)) as usize;
+        let mb_h = (height.div_ceil(16)) as usize;
+        if mb_w == 0 || mb_h == 0 || mb_w > 4096 || mb_h > 4096 {
+            return Err(invalid());
+        }
+        let (codingset, codingset2) = codingsets(
+            header.pqindex,
+            header.y_ac_table_index.ok_or_else(invalid)?,
+            header.c_ac_table_index.ok_or_else(invalid)?,
+        );
+        let pq_i = header.pq as i32;
+        let c = IntraCtx {
+            mb_w,
+            mb_h,
+            advanced,
+            pq: pq_i,
+            halfpq: header.halfpq,
+            pquantizer: header.pquantizer,
+            dc_table_index: header.dc_table_index.ok_or_else(invalid)?,
+            overlap: ctx.overlap,
+            condover: header.condover,
+            dquantfrm: header.dquantfrm,
+            dqprofile: header.dqprofile,
+            dqsbedge: header.dqsbedge,
+            dqbilevel: header.dqbilevel,
+            altpq: header.altpq as i32,
+            esc3_level_length: 0,
+            esc3_run_length: 0,
+            qscale: vec![pq_i; mb_w * mb_h],
+            luma_dc: vec![1024; (2 * mb_w) * (2 * mb_h)],
+            chroma_dc: [vec![1024; mb_w * mb_h], vec![1024; mb_w * mb_h]],
+            luma_ac: vec![[0; 16]; (2 * mb_w) * (2 * mb_h)],
+            chroma_ac: [vec![[0; 16]; mb_w * mb_h], vec![[0; 16]; mb_w * mb_h]],
+            coded_block: vec![0; (2 * mb_w) * (2 * mb_h)],
+            luma_blocks: vec![[0; 64]; (2 * mb_w) * (2 * mb_h)],
+            chroma_blocks: [vec![[0; 64]; mb_w * mb_h], vec![[0; 64]; mb_w * mb_h]],
+            over_bits: header
+                .over_flags_plane
+                .as_ref()
+                .map(|p| p.bits.clone())
+                .unwrap_or_else(|| vec![0; mb_w * mb_h]),
+        };
+        Ok(Self {
+            acpred_plane: header.acpred_plane.clone(),
+            over_raw: header
+                .over_flags_plane
+                .as_ref()
+                .map(|p| p.raw)
+                .unwrap_or(false),
+            codingset,
+            codingset2,
+            c,
+        })
+    }
+
+    /// Decode MB rows `[start_row, end_row)` from `br`. The first row of
+    /// each slice is `first_slice`, and the luma coded-block row above a
+    /// non-zero slice start is cleared, as `vc1_decode_i_blocks_adv` does.
+    pub(crate) fn decode_rows(
+        &mut self,
+        br: &mut BitReader<'_>,
+        start_row: usize,
+        end_row: usize,
+    ) -> Result<()> {
+        let Self {
+            c,
+            acpred_plane,
+            over_raw,
+            codingset,
+            codingset2,
+        } = self;
+        let advanced = c.advanced;
+        let mb_w = c.mb_w;
+        let mb_h = c.mb_h;
+        let acpred_plane: &Option<Bitplane> = acpred_plane;
+        let over_raw = *over_raw;
+        let codingset = *codingset;
+        let codingset2 = *codingset2;
+        if start_row >= end_row || end_row > mb_h {
+            return Ok(());
+        }
+        // ff_vc1_decode_blocks resets the ESC3 level length per slice.
+        c.esc3_level_length = 0;
+        if start_row > 0 {
+            let off = (2 * start_row - 1) * 2 * mb_w;
+            c.coded_block[off..off + 2 * mb_w].fill(0);
+        }
+        for mb_y in start_row..end_row {
+            let first_slice = mb_y == start_row;
+            for mb_x in 0..mb_w {
+                let mb_pos = mb_y * mb_w + mb_x;
+                let cbp = if advanced {
+                    if br.bits_left() <= 1 {
+                        return Err(invalid());
+                    }
+                    let cbp_v = decode_mb_i_cbp(br)? as u32;
+                    let ac_pred = match acpred_plane {
+                        Some(p) if p.raw => br.read_flag()?,
+                        Some(p) => p.bits.get(mb_pos).copied().unwrap_or(0) != 0,
+                        None => return Err(invalid()),
+                    };
+                    if c.condover == 2 && over_raw {
+                        let b = u8::from(br.read_flag()?);
+                        c.over_bits[mb_pos] = b;
+                    }
+                    let mquant = c.get_mquant(br, mb_x, mb_y)?;
+                    c.qscale[mb_pos] = mquant;
+                    for k in 0..6usize {
+                        let val_bit = ((cbp_v >> (5 - k)) & 1) as u8;
+                        let val = if k < 4 {
+                            c.coded_block_pred(k, mb_x, mb_y, val_bit)
+                        } else {
+                            val_bit
+                        };
+                        let a_avail = !first_slice || k == 2 || k == 3;
+                        let c_avail = mb_x > 0 || k == 1 || k == 3;
+                        c.decode_block(
+                            br,
+                            k,
+                            val != 0,
+                            if k < 4 { codingset } else { codingset2 },
+                            mquant,
+                            mb_x,
+                            mb_y,
+                            ac_pred,
+                            a_avail,
+                            c_avail,
+                            first_slice,
+                        )?;
+                    }
+                    if c.overlap && (c.pq >= 9 || c.condover != 0) {
+                        c.overlap_filter_mb(mb_x, mb_y, first_slice);
+                    }
+                    cbp_v
+                } else {
+                    let cbp_v = decode_mb_i_cbp(br)? as u32;
+                    let ac_pred = br.read_flag()?;
+                    c.qscale[mb_pos] = c.pq;
+                    for k in 0..6usize {
+                        let val_bit = ((cbp_v >> (5 - k)) & 1) as u8;
+                        let val = if k < 4 {
+                            c.coded_block_pred(k, mb_x, mb_y, val_bit)
+                        } else {
+                            val_bit
+                        };
+                        c.decode_block(
+                            br,
+                            k,
+                            val != 0,
+                            if k < 4 { codingset } else { codingset2 },
+                            c.pq,
+                            mb_x,
+                            mb_y,
+                            ac_pred,
+                            false,
+                            false,
+                            first_slice,
+                        )?;
+                    }
+                    if c.overlap && c.pq >= 9 {
+                        c.overlap_filter_mb(mb_x, mb_y, first_slice);
+                    }
+                    cbp_v
+                };
+                let _ = cbp;
+                if br.bits_left() < 0 {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a re-parsed slice header (`pic_header_flag` set): the C
+    /// `ff_vc1_parse_frame_header_adv` overwrites the live context fields.
+    pub(crate) fn update_header(&mut self, header: &FrameHeader) -> Result<()> {
+        let (codingset, codingset2) = codingsets(
+            header.pqindex,
+            header.y_ac_table_index.ok_or_else(invalid)?,
+            header.c_ac_table_index.ok_or_else(invalid)?,
+        );
+        self.codingset = codingset;
+        self.codingset2 = codingset2;
+        self.c.pq = header.pq as i32;
+        self.c.halfpq = header.halfpq;
+        self.c.pquantizer = header.pquantizer;
+        self.c.dc_table_index = header.dc_table_index.ok_or_else(invalid)?;
+        self.c.condover = header.condover;
+        self.c.dquantfrm = header.dquantfrm;
+        self.c.dqprofile = header.dqprofile;
+        self.c.dqsbedge = header.dqsbedge;
+        self.c.dqbilevel = header.dqbilevel;
+        self.c.altpq = header.altpq as i32;
+        self.acpred_plane = header.acpred_plane.clone();
+        if let Some(p) = &header.over_flags_plane {
+            self.c.over_bits = p.bits.clone();
+            self.over_raw = p.raw;
+        }
+        Ok(())
+    }
+
+    /// Assemble the output frame from the decoded MB state.
+    pub(crate) fn finish(
+        self,
+        header: &FrameHeader,
+        ctx: &FrameContext,
+        seq: &SequenceHeader,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame> {
+        let c = self.c;
+        let advanced = c.advanced;
+        let mb_w = c.mb_w;
+        let mb_h = c.mb_h;
+        let pq_i = c.pq;
+        // Assemble planes; put_signed mirrors vc1_put_blocks_clamped.
+        // With loop_filter=1 the planes are assembled MB-padded (as
+        // FFmpeg's frame buffer is), filtered there, then cropped: filter
+        // windows near the picture edge read the padded MB pixels FFmpeg
+        // wrote via its delayed put_pixels loop.
+        let put_signed = advanced || (ctx.overlap && pq_i >= 9);
+        let cw = width.div_ceil(2) as usize;
+        let ch = height.div_ceil(2) as usize;
+        let loop_filter = ctx.loop_filter;
+        let (asm_w, asm_h, asm_cw, asm_ch) = if loop_filter {
+            (mb_w * 16, mb_h * 16, mb_w * 8, mb_h * 8)
+        } else {
+            (width as usize, height as usize, cw, ch)
+        };
+        let mut y_plane = vec![0u8; asm_w * asm_h];
+        let mut u_plane = vec![0u8; asm_cw * asm_ch];
+        let mut v_plane = vec![0u8; asm_cw * asm_ch];
+        let put_val = |mut v: i32, c: &IntraCtx| -> u8 {
+            let _ = c;
+            if !advanced && header.rangeredfrm {
+                if put_signed {
+                    v *= 2;
+                } else {
+                    v = (v - 64) * 2;
+                }
+            }
+            if put_signed {
+                if v < -128 {
+                    0
+                } else if v > 127 {
+                    255
+                } else {
+                    (v + 128) as u8
+                }
+            } else {
+                v.clamp(0, 255) as u8
+            }
+        };
+        for by in 0..(2 * mb_h) {
+            for bx in 0..(2 * mb_w) {
+                let blk = c.luma_blocks[by * 2 * mb_w + bx];
+                for y in 0..8 {
+                    let py = by * 8 + y;
+                    if py >= asm_h {
+                        continue;
+                    }
+                    for x in 0..8 {
+                        let px = bx * 8 + x;
+                        if px >= asm_w {
+                            continue;
+                        }
+                        y_plane[py * asm_w + px] = put_val(blk[y * 8 + x], &c);
+                    }
+                }
+            }
+        }
+        for (plane_idx, plane) in [&mut u_plane, &mut v_plane].into_iter().enumerate() {
+            for by in 0..mb_h {
+                for bx in 0..mb_w {
+                    let blk = c.chroma_blocks[plane_idx][by * mb_w + bx];
+                    for y in 0..8 {
+                        let py = by * 8 + y;
+                        if py >= asm_ch {
+                            continue;
+                        }
+                        for x in 0..8 {
+                            let px = bx * 8 + x;
+                            if px >= asm_cw {
+                                continue;
+                            }
+                            plane[py * asm_cw + px] = put_val(blk[y * 8 + x], &c);
+                        }
+                    }
+                }
+            }
+        }
+        if loop_filter {
+            // ff_vc1_i_loop_filter on the put pixels, strength = frame pq.
+            i_loop_filter_planes(&mut y_plane, &mut u_plane, &mut v_plane, mb_w, mb_h, pq_i);
+            let crop = |src: &[u8], src_w: usize, w: usize, h: usize| -> Vec<u8> {
+                let mut out = vec![0u8; w * h];
+                for row in 0..h {
+                    out[row * w..(row + 1) * w].copy_from_slice(&src[row * src_w..row * src_w + w]);
+                }
+                out
+            };
+            y_plane = crop(&y_plane, asm_w, width as usize, height as usize);
+            u_plane = crop(&u_plane, asm_cw, cw, ch);
+            v_plane = crop(&v_plane, asm_cw, cw, ch);
+        }
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        frame.flags |= FrameFlags::KEY;
+        if let FrameData::Video(video) = &mut frame.data {
+            video.planes = vec![
+                FramePlane {
+                    buffer: Buffer::from_slice(&y_plane),
+                    offset: 0,
+                    linesize: width as usize,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&u_plane),
+                    offset: 0,
+                    linesize: cw,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&v_plane),
+                    offset: 0,
+                    linesize: cw,
+                },
+            ];
+            video.picture_type = header.picture_type;
+            video.chroma_location = oxmpeg_core::ChromaLocation::Left;
+            if let Some(sar) = seq.sample_aspect_ratio {
+                video.sample_aspect_ratio = sar;
+            }
+        }
+        frame.time_base = Rational::new(0, 1);
+        Ok(frame)
+    }
+}
+
 /// Decode a progressive I/BI picture and assemble the output frame.
 /// The caller (decoder layer) has already rejected unsupported picture
 /// kinds and set `ctx.mb_width/mb_height`.
@@ -794,257 +1152,8 @@ pub fn decode_intra_frame(
     width: u32,
     height: u32,
 ) -> Result<Frame> {
-    let advanced = ctx.profile == crate::headers::Profile::Advanced;
-    let mb_w = (width.div_ceil(16)) as usize;
-    let mb_h = (height.div_ceil(16)) as usize;
-    if mb_w == 0 || mb_h == 0 || mb_w > 4096 || mb_h > 4096 {
-        return Err(invalid());
-    }
-    let (codingset, codingset2) = codingsets(
-        header.pqindex,
-        header.y_ac_table_index.ok_or_else(invalid)?,
-        header.c_ac_table_index.ok_or_else(invalid)?,
-    );
-    let pq_i = header.pq as i32;
-    let mut c = IntraCtx {
-        mb_w,
-        mb_h,
-        advanced,
-        pq: pq_i,
-        halfpq: header.halfpq,
-        pquantizer: header.pquantizer,
-        dc_table_index: header.dc_table_index.ok_or_else(invalid)?,
-        overlap: ctx.overlap,
-        condover: header.condover,
-        dquantfrm: header.dquantfrm,
-        dqprofile: header.dqprofile,
-        dqsbedge: header.dqsbedge,
-        dqbilevel: header.dqbilevel,
-        altpq: header.altpq as i32,
-        esc3_level_length: 0,
-        esc3_run_length: 0,
-        qscale: vec![pq_i; mb_w * mb_h],
-        luma_dc: vec![1024; (2 * mb_w) * (2 * mb_h)],
-        chroma_dc: [vec![1024; mb_w * mb_h], vec![1024; mb_w * mb_h]],
-        luma_ac: vec![[0; 16]; (2 * mb_w) * (2 * mb_h)],
-        chroma_ac: [vec![[0; 16]; mb_w * mb_h], vec![[0; 16]; mb_w * mb_h]],
-        coded_block: vec![0; (2 * mb_w) * (2 * mb_h)],
-        luma_blocks: vec![[0; 64]; (2 * mb_w) * (2 * mb_h)],
-        chroma_blocks: [vec![[0; 64]; mb_w * mb_h], vec![[0; 64]; mb_w * mb_h]],
-        over_bits: header
-            .over_flags_plane
-            .as_ref()
-            .map(|p| p.bits.clone())
-            .unwrap_or_else(|| vec![0; mb_w * mb_h]),
-    };
-    let acpred_plane: Option<Bitplane> = header.acpred_plane.clone();
-    let over_raw = header
-        .over_flags_plane
-        .as_ref()
-        .map(|p| p.raw)
-        .unwrap_or(false);
-
-    for mb_y in 0..mb_h {
-        let first_slice = mb_y == 0;
-        for mb_x in 0..mb_w {
-            let mb_pos = mb_y * mb_w + mb_x;
-            let cbp = if advanced {
-                if br.bits_left() <= 1 {
-                    return Err(invalid());
-                }
-                let cbp_v = decode_mb_i_cbp(br)? as u32;
-                let ac_pred = match &acpred_plane {
-                    Some(p) if p.raw => br.read_flag()?,
-                    Some(p) => p.bits.get(mb_pos).copied().unwrap_or(0) != 0,
-                    None => return Err(invalid()),
-                };
-                if header.condover == 2 && over_raw {
-                    let b = u8::from(br.read_flag()?);
-                    c.over_bits[mb_pos] = b;
-                }
-                let mquant = c.get_mquant(br, mb_x, mb_y)?;
-                c.qscale[mb_pos] = mquant;
-                for k in 0..6usize {
-                    let val_bit = ((cbp_v >> (5 - k)) & 1) as u8;
-                    let val = if k < 4 {
-                        c.coded_block_pred(k, mb_x, mb_y, val_bit)
-                    } else {
-                        val_bit
-                    };
-                    let a_avail = !first_slice || k == 2 || k == 3;
-                    let c_avail = mb_x > 0 || k == 1 || k == 3;
-                    c.decode_block(
-                        br,
-                        k,
-                        val != 0,
-                        if k < 4 { codingset } else { codingset2 },
-                        mquant,
-                        mb_x,
-                        mb_y,
-                        ac_pred,
-                        a_avail,
-                        c_avail,
-                        first_slice,
-                    )?;
-                }
-                if ctx.overlap && (pq_i >= 9 || header.condover != 0) {
-                    c.overlap_filter_mb(mb_x, mb_y, first_slice);
-                }
-                cbp_v
-            } else {
-                let cbp_v = decode_mb_i_cbp(br)? as u32;
-                let ac_pred = br.read_flag()?;
-                c.qscale[mb_pos] = pq_i;
-                for k in 0..6usize {
-                    let val_bit = ((cbp_v >> (5 - k)) & 1) as u8;
-                    let val = if k < 4 {
-                        c.coded_block_pred(k, mb_x, mb_y, val_bit)
-                    } else {
-                        val_bit
-                    };
-                    c.decode_block(
-                        br,
-                        k,
-                        val != 0,
-                        if k < 4 { codingset } else { codingset2 },
-                        pq_i,
-                        mb_x,
-                        mb_y,
-                        ac_pred,
-                        false,
-                        false,
-                        first_slice,
-                    )?;
-                }
-                if ctx.overlap && pq_i >= 9 {
-                    c.overlap_filter_mb(mb_x, mb_y, first_slice);
-                }
-                cbp_v
-            };
-            let _ = cbp;
-            if br.bits_left() < 0 {
-                return Err(invalid());
-            }
-        }
-    }
-
-    // Assemble planes; put_signed mirrors vc1_put_blocks_clamped.
-    // With loop_filter=1 the planes are assembled MB-padded (as
-    // FFmpeg's frame buffer is), filtered there, then cropped: filter
-    // windows near the picture edge read the padded MB pixels FFmpeg
-    // wrote via its delayed put_pixels loop.
-    let put_signed = advanced || (ctx.overlap && pq_i >= 9);
-    let cw = width.div_ceil(2) as usize;
-    let ch = height.div_ceil(2) as usize;
-    let loop_filter = ctx.loop_filter;
-    let (asm_w, asm_h, asm_cw, asm_ch) = if loop_filter {
-        (mb_w * 16, mb_h * 16, mb_w * 8, mb_h * 8)
-    } else {
-        (width as usize, height as usize, cw, ch)
-    };
-    let mut y_plane = vec![0u8; asm_w * asm_h];
-    let mut u_plane = vec![0u8; asm_cw * asm_ch];
-    let mut v_plane = vec![0u8; asm_cw * asm_ch];
-    let put_val = |mut v: i32, c: &IntraCtx| -> u8 {
-        let _ = c;
-        if !advanced && header.rangeredfrm {
-            if put_signed {
-                v *= 2;
-            } else {
-                v = (v - 64) * 2;
-            }
-        }
-        if put_signed {
-            if v < -128 {
-                0
-            } else if v > 127 {
-                255
-            } else {
-                (v + 128) as u8
-            }
-        } else {
-            v.clamp(0, 255) as u8
-        }
-    };
-    for by in 0..(2 * mb_h) {
-        for bx in 0..(2 * mb_w) {
-            let blk = c.luma_blocks[by * 2 * mb_w + bx];
-            for y in 0..8 {
-                let py = by * 8 + y;
-                if py >= asm_h {
-                    continue;
-                }
-                for x in 0..8 {
-                    let px = bx * 8 + x;
-                    if px >= asm_w {
-                        continue;
-                    }
-                    y_plane[py * asm_w + px] = put_val(blk[y * 8 + x], &c);
-                }
-            }
-        }
-    }
-    for (plane_idx, plane) in [&mut u_plane, &mut v_plane].into_iter().enumerate() {
-        for by in 0..mb_h {
-            for bx in 0..mb_w {
-                let blk = c.chroma_blocks[plane_idx][by * mb_w + bx];
-                for y in 0..8 {
-                    let py = by * 8 + y;
-                    if py >= asm_ch {
-                        continue;
-                    }
-                    for x in 0..8 {
-                        let px = bx * 8 + x;
-                        if px >= asm_cw {
-                            continue;
-                        }
-                        plane[py * asm_cw + px] = put_val(blk[y * 8 + x], &c);
-                    }
-                }
-            }
-        }
-    }
-    if loop_filter {
-        // ff_vc1_i_loop_filter on the put pixels, strength = frame pq.
-        i_loop_filter_planes(&mut y_plane, &mut u_plane, &mut v_plane, mb_w, mb_h, pq_i);
-        let crop = |src: &[u8], src_w: usize, w: usize, h: usize| -> Vec<u8> {
-            let mut out = vec![0u8; w * h];
-            for row in 0..h {
-                out[row * w..(row + 1) * w].copy_from_slice(&src[row * src_w..row * src_w + w]);
-            }
-            out
-        };
-        y_plane = crop(&y_plane, asm_w, width as usize, height as usize);
-        u_plane = crop(&u_plane, asm_cw, cw, ch);
-        v_plane = crop(&v_plane, asm_cw, cw, ch);
-    }
-    let _ = (seq, _entry);
-    let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
-    frame.flags |= FrameFlags::KEY;
-    if let FrameData::Video(video) = &mut frame.data {
-        video.planes = vec![
-            FramePlane {
-                buffer: Buffer::from_slice(&y_plane),
-                offset: 0,
-                linesize: width as usize,
-            },
-            FramePlane {
-                buffer: Buffer::from_slice(&u_plane),
-                offset: 0,
-                linesize: cw,
-            },
-            FramePlane {
-                buffer: Buffer::from_slice(&v_plane),
-                offset: 0,
-                linesize: cw,
-            },
-        ];
-        video.picture_type = header.picture_type;
-        video.chroma_location = oxmpeg_core::ChromaLocation::Left;
-        if let Some(sar) = seq.sample_aspect_ratio {
-            video.sample_aspect_ratio = sar;
-        }
-    }
-    frame.time_base = Rational::new(0, 1);
-    Ok(frame)
+    let mut pic = IntraPicture::new(header, ctx, width, height)?;
+    let mb_h = pic.c.mb_h;
+    pic.decode_rows(br, 0, mb_h)?;
+    pic.finish(header, ctx, seq, width, height)
 }
