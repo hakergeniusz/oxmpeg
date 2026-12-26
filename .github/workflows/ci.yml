@@ -29,7 +29,7 @@ jobs:
       # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev"
+          packages="nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -78,7 +78,7 @@ jobs:
       # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev"
+          packages="nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -179,7 +179,7 @@ jobs:
       # one crate at a time, but workspace deps can still pull it in.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev"
+          packages="nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -342,7 +342,7 @@ jobs:
       # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev"
+          packages="nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
