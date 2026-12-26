@@ -177,17 +177,20 @@ fn aac_lc_51_matches_ffmpeg() {
     for ch in 0..6 {
         let mut signal = 0.0f64;
         let mut noise = 0.0f64;
+        let mut max_delta = 0.0f64;
         for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
             if i % 6 != ch {
                 continue;
             }
             let d = a as f64 - b as f64;
+            max_delta = max_delta.max(d.abs());
             noise += d * d;
             signal += (b as f64) * (b as f64);
         }
         let snr = 10.0 * (signal / noise).log10();
-        eprintln!("AAC-LC 5.1 ch{ch} SNR vs FFmpeg: {snr:.2} dB");
-        assert!(snr > 15.0, "ch{ch} SNR {snr:.2} dB");
+        eprintln!("AAC-LC 5.1 ch{ch} max delta {max_delta:.3e}, SNR {snr:.2} dB");
+        assert!(max_delta < 1e-6, "ch{ch} max delta {max_delta}");
+        assert!(snr > 100.0, "ch{ch} SNR {snr:.2} dB");
     }
 }
 
