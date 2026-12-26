@@ -255,6 +255,7 @@ pub const ID_CHAPTER_TIME_END: u32 = 0x92;
 pub const ID_CHAPTER_DISPLAY: u32 = 0x80;
 pub const ID_CHAP_STRING: u32 = 0x85;
 pub const ID_CHAP_LANGUAGE: u32 = 0x437C;
+pub const ID_CHAP_LANGUAGE_IETF: u32 = 0x437D;
 pub const ID_ATTACHMENTS: u32 = 0x1941A469;
 pub const ID_ATTACHED_FILE: u32 = 0x61A7;
 pub const ID_FILE_DESCRIPTION: u32 = 0x467E;
