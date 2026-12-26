@@ -33,6 +33,12 @@ pub(crate) const DISP_KEY: &str = "DISP";
 /// definition survives a demux/mux round trip byte for byte.
 pub(crate) const INST_KEY: &str = "inst";
 
+/// Metadata key carrying the raw payload of a `smpl` sampler chunk as
+/// lowercase hex. FFmpeg's WAV demuxer ignores `smpl` entirely, so oxmpeg keeps
+/// the bytes verbatim and re-emits them on mux: sample loop points survive a
+/// demux/mux round trip byte for byte.
+pub(crate) const SMPL_KEY: &str = "smpl";
+
 /// Lowercase hex encoding, used to carry binary chunk payloads through the
 /// string-typed [`oxmpeg_core::metadata::Metadata`] container.
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
@@ -187,6 +193,9 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
+    /// Raw payload of a `smpl` sampler chunk (loop points), re-emitted
+    /// verbatim before the data chunk when set.
+    smpl: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -207,6 +216,7 @@ impl WavMuxer {
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
+            smpl: None,
             options: Vec::new(),
         }
     }
@@ -319,6 +329,14 @@ impl Muxer for WavMuxer {
         // header chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(inst) = &self.inst {
             write_chunk(io, b"inst", inst)?;
+        }
+
+        // Sampler chunk (loop points), captured from the input and kept
+        // verbatim. FFmpeg's WAV muxer has no equivalent, so this is an
+        // oxmpeg-only passthrough; it goes before data like other header
+        // chunks and never overlaps the RF64 auto-mode rewrite region.
+        if let Some(smpl) = &self.smpl {
+            write_chunk(io, b"smpl", smpl)?;
         }
 
         // data chunk header
@@ -454,6 +472,11 @@ impl Muxer for WavMuxer {
             // The demuxer stores the raw chunk payload as hex; anything else
             // is rejected rather than silently muxing garbage.
             self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        }
+        if key.eq_ignore_ascii_case(SMPL_KEY) {
+            // The demuxer stores the raw chunk payload as hex; anything else
+            // is rejected rather than silently muxing garbage.
+            self.smpl = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
         Ok(())
     }
