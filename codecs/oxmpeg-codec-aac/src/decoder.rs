@@ -251,6 +251,12 @@ impl AacDecoder {
         Ok(this)
     }
 
+    /// The output channel layout configured from the AudioSpecificConfig or
+    /// ADTS channel configuration.
+    pub fn layout(&self) -> &ChannelLayout {
+        &self.layout
+    }
+
     /// Parse an MPEG-4 AudioSpecificConfig (`decode_audio_specific_config`).
     fn parse_audio_specific_config(&mut self, data: &[u8]) -> Result<()> {
         let mut br = BitReader::new(data);
