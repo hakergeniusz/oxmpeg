@@ -29,6 +29,8 @@ jobs:
       code: ${{ steps.plan.outputs.code }}
       suites: ${{ steps.plan.outputs.suites }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
+      affected: ${{ steps.plan.outputs.affected }}
+      affected_count: ${{ steps.plan.outputs.affected_count }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
@@ -75,27 +77,41 @@ jobs:
         with:
           submodules: false
       - uses: ./.github/actions/native-deps
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         with:
           shared-key: workspace
           # Only main writes caches: PR runs would otherwise churn the 10 GB
           # cache budget and evict the baseline every other run.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        if: needs.plan.outputs.code == 'true'
-        run: cargo clippy --all-targets -- -D warnings
+        if: needs.plan.outputs.affected != ''
+        run: |
+          set -euo pipefail
+          # cargo -p does not split spaces inside a single value, so emit one
+          # -p per affected crate (cargo fmt -p "a b" errors out).
+          args=()
+          for crate in ${{ needs.plan.outputs.affected }}; do
+            args+=(-p "$crate")
+          done
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
       - name: Format check
-        if: needs.plan.outputs.code == 'true'
-        run: cargo fmt --all --check
-      - name: Skipped (no code changes)
-        if: needs.plan.outputs.code != 'true'
-        run: echo "No code changes; lint skipped."
+        if: needs.plan.outputs.affected != ''
+        run: |
+          set -euo pipefail
+          args=()
+          for crate in ${{ needs.plan.outputs.affected }}; do
+            args+=(-p "$crate")
+          done
+          cargo fmt "${args[@]}" --check
+      - name: Skipped (no affected crates)
+        if: needs.plan.outputs.affected == ''
+        run: echo "No affected crates; lint skipped."
 
   test:
     name: Test
@@ -107,19 +123,19 @@ jobs:
         with:
           submodules: false
       - uses: ./.github/actions/native-deps
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
       # The fate interop tests compare against FFmpeg 9.1's muxer and decoder
       # behaviour (edit lists, MPEG-TS program probing, Vorbis and HEVC
       # rounding). Ubuntu 26.04 only packages FFmpeg 8.0.1, so install a
       # static 9.1 build and put it before apt's binaries on PATH.
       - name: Cache FFmpeg 9.1
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/ffmpeg
           key: ffmpeg-n9.1-36-g6a99270c64-linux64-gpl
       - name: Install FFmpeg 9.1 for interop tests
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         run: |
           set -euo pipefail
           if [ ! -x "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" ]; then
@@ -137,31 +153,39 @@ jobs:
           esac
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
       - uses: Swatinem/rust-cache@v2
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         with:
           shared-key: workspace
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
       - name: Unit & integration tests
-        if: needs.plan.outputs.code == 'true'
-        run: cargo nextest run --profile ci
-      # nextest does not run doc tests; the grouped crate-check shards below
-      # are too coarse to cover them, so run them once for the workspace.
+        if: needs.plan.outputs.affected != ''
+        run: |
+          set -euo pipefail
+          # cargo -p does not split spaces inside a single value, so emit one
+          # -p per affected crate.
+          args=()
+          for crate in ${{ needs.plan.outputs.affected }}; do
+            args+=(-p "$crate")
+          done
+          cargo nextest run "${args[@]}" --profile ci
+      # nextest does not run doc tests; run them once for the workspace when
+      # there is anything affected to test.
       - name: Doc tests
-        if: needs.plan.outputs.code == 'true'
+        if: needs.plan.outputs.affected != ''
         run: cargo test --workspace --doc
       - name: Upload test results
-        if: always() && needs.plan.outputs.code == 'true'
+        if: always() && needs.plan.outputs.affected != ''
         uses: actions/upload-artifact@v7
         with:
           name: test-results
           path: target/nextest/ci/junit.xml
-      - name: Skipped (no code changes)
-        if: needs.plan.outputs.code != 'true'
-        run: echo "No code changes; tests skipped."
+      - name: Skipped (no affected crates)
+        if: needs.plan.outputs.affected == ''
+        run: echo "No affected crates; tests skipped."
 
   crate-check:
     # Grouped shards replace the old one-job-per-crate matrix (106 jobs).
