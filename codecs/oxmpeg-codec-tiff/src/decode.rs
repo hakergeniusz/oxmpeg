@@ -88,7 +88,8 @@ pub(crate) struct TiffContext {
     stripoff: u32,
     strippos: usize,
     subsampling: [i32; 2],
-    fax_opts: u32,
+    t4_options: u32,
+    t6_options: u32,
     is_tiled: bool,
     tile_width: u32,
     tile_length: u32,
@@ -122,7 +123,8 @@ impl TiffContext {
             stripoff: 0,
             strippos: 0,
             subsampling: [1, 1],
-            fax_opts: 0,
+            t4_options: 0,
+            t6_options: 0,
             is_tiled: false,
             tile_width: 0,
             tile_length: 0,
@@ -251,7 +253,7 @@ impl TiffContext {
                 self.predictor = 0;
                 match value {
                     COMPR_NONE | COMPR_PACKBITS | COMPR_LZW | COMPR_CCITT_RLE => {}
-                    COMPR_G3 | COMPR_G4 => self.fax_opts = 0,
+                    COMPR_G3 | COMPR_G4 => {}
                     COMPR_DEFLATE | COMPR_ADOBE_DEFLATE => {}
                     // Known schemes this implementation does not handle:
                     // JPEG.
@@ -389,8 +391,10 @@ impl TiffContext {
                     self.subsampling[i] = v as i32;
                 }
             }
-            TAG_T4_OPTIONS if self.compr == COMPR_G3 => self.fax_opts = value,
-            TAG_T6_OPTIONS if self.compr == COMPR_G4 => self.fax_opts = value,
+            // Store fax options independently of tag order; only the
+            // matching option is used at decode time.
+            TAG_T4_OPTIONS => self.t4_options = value,
+            TAG_T6_OPTIONS => self.t6_options = value,
             _ => {}
         }
         Ok(())
@@ -894,6 +898,10 @@ impl TiffContext {
             .checked_add(stride_lines)
             .ok_or_else(|| invalid("fax strip end overflow"))?
             .min(plane.len());
+        let fax_opts = match self.compr {
+            COMPR_G4 => self.t6_options,
+            _ => self.t4_options,
+        };
         crate::faxcompr::ccitt_unpack(
             &mut plane[start..end],
             self.width as usize,
@@ -901,7 +909,7 @@ impl TiffContext {
             stride,
             src,
             self.compr,
-            self.fax_opts,
+            fax_opts,
         )?;
         if self.bpp < 8 && pal8 {
             for line in 0..lines {
@@ -1134,8 +1142,7 @@ impl TiffContext {
         let width = self.width as usize;
         let height = self.height as usize;
         let blocks = (width - 1) / sub0 + 1;
-        let clamp = !width.is_multiple_of(sub0) || !height.is_multiple_of(sub1);
-        let chroma_row = lnum / sub1;
+        let chroma_row = (lnum / sub1).min(height.div_ceil(sub1) - 1);
         let mut pos = 0usize;
         for i in 0..blocks {
             for j in 0..sub1 {
@@ -1144,14 +1151,11 @@ impl TiffContext {
                         .checked_mul(sub0)
                         .and_then(|v| v.checked_add(k))
                         .ok_or_else(|| invalid("YCbCr column index overflow"))?;
-                    let yj = lnum
+                    let y = lnum
                         .checked_add(j)
                         .ok_or_else(|| invalid("YCbCr line index overflow"))?;
-                    let (y, x) = if clamp {
-                        (yj.min(height - 1), x.min(width - 1))
-                    } else {
-                        (yj, x)
-                    };
+                    let y = y.min(height - 1);
+                    let x = x.min(width - 1);
                     let idx = y
                         .checked_mul(linesizes[0])
                         .and_then(|v| v.checked_add(x))
@@ -1160,17 +1164,17 @@ impl TiffContext {
                     pos += 1;
                 }
             }
-            let cidx = chroma_row
+            let cb_idx = chroma_row
                 .checked_mul(linesizes[1])
-                .and_then(|v| v.checked_add(i))
+                .and_then(|v| v.checked_add(i.min(blocks - 1)))
                 .ok_or_else(|| invalid("YCbCr cb index overflow"))?;
-            planes[1][cidx] = src[pos];
+            planes[1][cb_idx] = src[pos];
             pos += 1;
-            let cidx = chroma_row
+            let cr_idx = chroma_row
                 .checked_mul(linesizes[2])
-                .and_then(|v| v.checked_add(i))
+                .and_then(|v| v.checked_add(i.min(blocks - 1)))
                 .ok_or_else(|| invalid("YCbCr cr index overflow"))?;
-            planes[2][cidx] = src[pos];
+            planes[2][cr_idx] = src[pos];
             pos += 1;
         }
         Ok(())
