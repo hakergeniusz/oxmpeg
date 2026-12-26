@@ -1,0 +1,132 @@
+name: Nightly conformance
+
+# The full H.264 FATE/JVT sweeps are heavy (sample downloads plus every
+# conformance vector) and are not needed on every pull request. ci.yml only
+# runs them when H.264-relevant paths change; this workflow runs them daily
+# and on demand. Caches use the same keys as ci.yml, so the two workflows
+# warm each other.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-conformance
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance:
+    name: H.264 conformance sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: ./.github/actions/native-deps
+        with:
+          packages: nasm libasound2-dev ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-conformance
+      - name: Cache FATE H.264 samples
+        uses: actions/cache@v6
+        id: fate-cache
+        with:
+          path: fate-suite/h264-conformance
+          key: fate-h264-conformance-v1
+      - name: Fetch FATE H.264 samples
+        if: steps.fate-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        run: |
+          mkdir -p fate-suite
+          rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
+      - name: Cache JVT vectors
+        uses: actions/cache@v6
+        with:
+          path: jvt-vectors
+          key: jvt-vectors-v2-${{ hashFiles('test_suites/h264/*.json') }}
+          restore-keys: |
+            jvt-vectors-v2-
+      - name: Download JVT vectors
+        timeout-minutes: 30
+        run: |
+          for attempt in 1 2 3; do
+            if python3 scripts/fetch_jvt.py --jobs 8; then
+              exit 0
+            fi
+            echo "JVT download attempt ${attempt} failed; retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
+          exit 1
+      - name: Build oxmpeg-framecrc
+        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
+
+      # Both suites run even if the first one fails, so one bad night still
+      # reports the full picture; the last step turns either failure red.
+      - name: FATE regression check
+        id: fate
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python3 scripts/suite_runner.py \
+            --suite fate-cavlc,fate-cabac \
+            --check-snapshot \
+            --snapshot-dir test_suites/baselines \
+            2>&1 | tee /tmp/fate-results.txt
+          python3 - <<'PY'
+          import re, sys
+          text = open("/tmp/fate-results.txt", encoding="utf-8", errors="replace").read()
+          tested = len(re.findall(r"^  (?:MATCH|FAIL|ERROR) ", text, re.M))
+          if tested == 0:
+              sys.exit("FATE regression check tested no vectors (samples missing or FFmpeg unavailable)")
+          print(f"FATE regression: {tested} vectors tested")
+          PY
+      - name: JVT regression check
+        id: jvt
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python3 scripts/suite_runner.py \
+            --suite jvt-avc-v1,jvt-fr-ext \
+            --format yuv420p \
+            --check-snapshot \
+            --snapshot-dir test_suites/baselines \
+            2>&1 | tee /tmp/jvt-results.txt
+          python3 - <<'PY'
+          import re, sys
+          text = open("/tmp/jvt-results.txt", encoding="utf-8", errors="replace").read()
+          tested = len(re.findall(r"^  (?:MATCH|FAIL|ERROR) ", text, re.M))
+          if tested == 0:
+              sys.exit("JVT regression check tested no vectors (vectors missing?)")
+          print(f"JVT regression: {tested} vectors tested")
+          PY
+      - name: Post summary
+        if: always()
+        run: |
+          echo '## Nightly H.264 conformance' >> "$GITHUB_STEP_SUMMARY"
+          for log in fate jvt; do
+            echo "### ${log}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "/tmp/${log}-results.txt" ]; then
+              cat "/tmp/${log}-results.txt" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No results (suite did not run or produced no output)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Enforce suite results
+        if: always()
+        run: |
+          if [ "${{ steps.fate.outcome }}" != "success" ] || [ "${{ steps.jvt.outcome }}" != "success" ]; then
+            echo "A conformance suite failed; see the summary above." >&2
+            exit 1
+          fi

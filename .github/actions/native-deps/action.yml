@@ -1,0 +1,43 @@
+name: Install native dependencies
+description: >
+  Install apt packages on ubuntu-latest. Some runner images (notably
+  AWS-hosted ones on ubuntu-latest 26.04) boot without the Ubuntu archive in
+  apt's sources, so the archive is re-added when a package cannot be located,
+  and update/install are retried because a single broken third-party source
+  makes apt-get update exit non-zero even when the archive is fine.
+
+inputs:
+  packages:
+    description: Space separated apt package names.
+    required: false
+    default: nasm libasound2-dev
+
+runs:
+  using: composite
+  steps:
+    - name: apt install
+      shell: bash
+      run: |
+        packages="${{ inputs.packages }}"
+        sudo apt-get update || true
+        missing=0
+        for pkg in $packages; do
+          apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+        done
+        if [ "$missing" -eq 1 ]; then
+          . /etc/os-release
+          sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+        EOF
+        fi
+        for attempt in 1 2 3 4 5; do
+          sudo apt-get -o Acquire::Retries=3 update || true
+          if sudo apt-get install -y $packages; then
+            exit 0
+          fi
+          echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+          sleep $((attempt * 10))
+        done
+        exit 1
