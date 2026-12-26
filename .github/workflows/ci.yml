@@ -29,16 +29,19 @@ jobs:
         id: filter
         with:
           filters: |
-            code: |
-              **/*.rs
-              **/*.toml
-              **/Cargo.toml
-              Cargo.lock
-              deny.toml
-              .github/**
-              scripts/**
-              rust-toolchain*
-              **/*.yml
+            code:
+              - '**/*.rs'
+              - '**/*.toml'
+              - '**/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - '.github/**'
+              - '.github/workflows/**'
+              - 'scripts/**'
+              - 'rust-toolchain*'
+              - '**/*.yml'
+              - 'test_suites/**'
             docs: docs/**/*
             issue_template: .github/ISSUE_TEMPLATE/**
       - name: Set code output
