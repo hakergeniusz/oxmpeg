@@ -283,7 +283,7 @@ measured, caveat: used a prebuilt binary containing all current H.264 fixes).
 
 At 18/227 this covered 209 failing vectors; at 32/227, 195 remained; at
 83/227, 144 remained (193 CRC diffs + 2 neither-decoder frame vectors). At the
-current 222/227, 5 remain (see the HEVC caveat above). Measured: frame CRCs,
+current 221/227, 6 remain (see the HEVC caveat above). Measured: frame CRCs,
 YUV first-diff coordinates/values, and
 FFmpeg no-loop-filter comparisons. Stage attribution is inferred from
 signatures/names/published gdb values, not Oxmpeg internal stage dumps.
