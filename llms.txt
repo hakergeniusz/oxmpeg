@@ -26,7 +26,7 @@
 - HEVC, native port: 221/227 (97.8%) with reference flags `-reinit_filter 0 -noautorotate -an`.
 - VP9: 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error).
 - AV1 FATE: 4/4.
-- Opus SILK (`silk-lbrr-mono.mka`): 9.79 dB SNR.
+- Opus: SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (9.80 dB PCM SNR vs FFmpeg native decoder is a libswresample difference).
 - Counts are bit-exact framecrc matches against FFmpeg unless STATUS.md states otherwise (JVT rows are MD5 against ITU reference YUV).
 
 ## Key rules for agents

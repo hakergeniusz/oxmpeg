@@ -20,7 +20,7 @@ Measured state at HEAD `e2a95517` (2026-12-23), from `STATUS.md`:
 | HEVC, native port | 221/227 (native-only via `OXMPEG_DECODER=hevc`; default adapter sweep 190/227) |
 | VP9 | 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error) |
 | AV1 FATE | 4/4 |
-| Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
+| Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (9.80 dB PCM SNR vs FFmpeg native decoder from libswresample upsampling, see `DIVERGENCES.md`) |
 
 Workspace gates pass: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`. `#[test]` occurrences:
