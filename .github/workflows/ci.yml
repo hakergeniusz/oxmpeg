@@ -266,7 +266,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: needs.plan.outputs.suites == 'true'
         with:
-          key: fate-regression
+          # One cache entry shared by fate-regression and jvt-regression so
+          # the release build of oxmpeg-framecrc compiles once (warmed by
+          # main) and is reused by both jobs instead of being compiled from
+          # scratch on each runner. hashFiles('Cargo.lock') retires the entry
+          # when dependencies change.
+          #
+          # Why a shared cache key instead of a build-once artifact job:
+          # - No job-graph or `needs` changes, so the skip-propagation hazard
+          #   (a gated build-framecrc skipping its dependents on docs-only
+          #   PRs, breaking the required FATE/JVT checks) cannot arise; both
+          #   jobs always run and report success/skipped exactly as today.
+          # - Smallest possible diff: two `key:` lines change, nothing else.
+          # - Semantics are preserved verbatim: each job still runs the same
+          #   `cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate`;
+          #   cache hit -> cargo fingerprint check makes it a seconds-long
+          #   no-op, cache miss -> builds from scratch, identical to today.
+          # - No artifact upload/download failure surface, and no cross-job
+          #   binary reuse; OXMPEG_FRAMECRC_BIN remains honored by
+          #   scripts/oxmpeg_utils.py (find_oxmpeg_binary never rebuilds an
+          #   explicit path) for local and manual runs.
+          #
+          # Trade-off: on a cold main push after a Cargo.lock change both
+          # jobs miss simultaneously and both build once - no worse than
+          # today, and the saved entry warms every later run. The measured
+          # duplicate build cost (~4-5 min per run) is eliminated on every
+          # warm-cache run.
+          key: oxmpeg-framecrc-release-${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache FATE H.264 samples
         if: needs.plan.outputs.suites == 'true'
@@ -340,7 +366,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: needs.plan.outputs.suites == 'true'
         with:
-          key: jvt-regression
+          # One cache entry shared by fate-regression and jvt-regression so
+          # the release build of oxmpeg-framecrc compiles once (warmed by
+          # main) and is reused by both jobs instead of being compiled from
+          # scratch on each runner. hashFiles('Cargo.lock') retires the entry
+          # when dependencies change.
+          #
+          # Why a shared cache key instead of a build-once artifact job:
+          # - No job-graph or `needs` changes, so the skip-propagation hazard
+          #   (a gated build-framecrc skipping its dependents on docs-only
+          #   PRs, breaking the required FATE/JVT checks) cannot arise; both
+          #   jobs always run and report success/skipped exactly as today.
+          # - Smallest possible diff: two `key:` lines change, nothing else.
+          # - Semantics are preserved verbatim: each job still runs the same
+          #   `cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate`;
+          #   cache hit -> cargo fingerprint check makes it a seconds-long
+          #   no-op, cache miss -> builds from scratch, identical to today.
+          # - No artifact upload/download failure surface, and no cross-job
+          #   binary reuse; OXMPEG_FRAMECRC_BIN remains honored by
+          #   scripts/oxmpeg_utils.py (find_oxmpeg_binary never rebuilds an
+          #   explicit path) for local and manual runs.
+          #
+          # Trade-off: on a cold main push after a Cargo.lock change both
+          # jobs miss simultaneously and both build once - no worse than
+          # today, and the saved entry warms every later run. The measured
+          # duplicate build cost (~4-5 min per run) is eliminated on every
+          # warm-cache run.
+          key: oxmpeg-framecrc-release-${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache JVT vectors
         if: needs.plan.outputs.suites == 'true'
