@@ -89,6 +89,15 @@ filter = "package(oxmpeg-encoder-vp9)"
 slow-timeout = { period = "30s", terminate-after = 10 }
 leak-timeout = "2s"
 
+# cli_shortest spawns FFmpeg subprocesses and hit the inherited 60s default
+# slow-timeout on all 5 tests under full-workspace CI load (run 51764253643,
+# 60.007-60.012s TIMEOUTs), while the binary finishes in 18.32s locally.
+# Give it a 300s cap, matching the other subprocess-heavy CI overrides.
+[[profile.ci.overrides]]
+filter = "binary(cli_shortest)"
+slow-timeout = { period = "30s", terminate-after = 10 }
+leak-timeout = "2s"
+
 # --- Test groups ---
 # FATE tests write to shared /tmp/oxmpeg-fate/ directories — limit concurrency
 # to avoid filename collisions on files like asynth-44100-2.wav
