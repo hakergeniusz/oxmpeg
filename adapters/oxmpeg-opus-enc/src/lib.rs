@@ -11,7 +11,8 @@
 //! §5.1.1), reordering the native-order input first. The encoder delay it
 //! declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
 //! CELT-only coding (restricted low delay, or 2.5/5 ms frames, which SILK
-//! cannot code), 312 for SILK/hybrid modes.
+//! cannot code, and general audio, which is CELT at typical rates), 312 for
+//! SILK/hybrid modes, where voice dominates.
 //!
 //! Below libopus's rate-dependent stereo threshold the single-stream encoder
 //! codes mono even for stereo input (opus_encoder.c `stream_channels`): the
@@ -125,13 +126,22 @@ fn valid_frame_size(rate: usize, frame_size: usize) -> bool {
 /// SILK cannot code frames shorter than 10 ms, so anything shorter is always
 /// CELT-only and carries just the Fs/400 overlap. Declaring the SILK delay
 /// there would trim 192 samples of real audio off the start of the stream.
+///
+/// rusty-opus has no SILK delay buffer, so its measured lookahead is
+/// mode-dependent: exactly 120 for CELT-only packets, and ~336-350 for
+/// SILK/hybrid (measured by correlating a decoded chirp with its source;
+/// libopus measures 311-312 on the same signal). A single pre-skip cannot
+/// match both, so pick the mode the application targets: general audio is
+/// music (CELT at typical rates), voice is SILK/hybrid, where libopus's 312
+/// stays within 28 samples.
 fn pre_skip_for(application: Application, frame_size: usize, rate: usize) -> u16 {
     if frame_size < rate / 100 {
         return 120;
     }
     match application {
-        Application::RestrictedLowDelay => 120,
-        _ => 312,
+        // CELT only, and music is CELT at typical rates.
+        Application::RestrictedLowDelay | Application::Audio => 120,
+        Application::Voip => 312,
     }
 }
 
@@ -499,10 +509,15 @@ impl RustyOpusEncoder {
     }
 
     /// Timestamp of the next packet in `time_base` units.
+    ///
+    /// The packet timeline follows FFmpeg's `audio_frame_queue`: the first
+    /// packet starts at `-pre_skip`, because the first decoded samples are the
+    /// codec delay that players discard. Muxers that store a granule
+    /// including the delay (Ogg) add the pre-skip back.
     fn next_pts(&self) -> i64 {
         self.pts_offset.unwrap_or(0)
             + rescale_q(
-                self.samples_in as i64,
+                self.samples_in as i64 - i64::from(self.pre_skip),
                 Rational::new(1, self.sample_rate as i32),
                 self.time_base,
             )
@@ -596,14 +611,29 @@ impl WEncoder for RustyOpusEncoder {
                     // `fed + pre_skip` (libopus pads at end of stream too) so
                     // the tail of the input is not lost.
                     let fed = self.samples_in as usize + self.input.len() / self.enc_channels;
-                    let target =
-                        (fed + self.pre_skip as usize).div_ceil(self.frame_size) * self.frame_size;
+                    let end = fed + self.pre_skip as usize;
+                    let target = end.div_ceil(self.frame_size) * self.frame_size;
                     // `input` holds encoder-order samples, which is one channel
                     // per sample after a stereo->mono downmix: pad at
                     // `enc_channels`, not at the input channel count.
                     self.input
                         .resize(self.input.len() + (target - fed) * self.enc_channels, 0.0);
                     self.encode_ready()?;
+                    // The final packet only carries the tail of the input and
+                    // the lookahead flush. End its duration at `input +
+                    // pre_skip` (FFmpeg's audio_frame_queue does the same) so
+                    // the container's last granule is exact even without a
+                    // separately supplied stream duration.
+                    if let Some(last) = self.pending.back_mut() {
+                        let start = self.samples_in as usize - self.frame_size;
+                        if end > start && end < self.samples_in as usize {
+                            last.duration = rescale_q(
+                                (end - start) as i64,
+                                Rational::new(1, self.sample_rate as i32),
+                                self.time_base,
+                            );
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -749,10 +779,21 @@ mod tests {
         assert_eq!(head[18], 0); // mapping family
     }
 
-    /// SILK/hybrid applications carry the extra Fs/250 delay in pre-skip.
+    /// General audio is music, which rusty-opus codes CELT at typical rates:
+    /// the declared delay is the measured CELT lookahead (the MDCT overlap).
     #[test]
-    fn audio_application_declares_312_pre_skip() {
+    fn audio_application_declares_celt_pre_skip() {
         let b = builder().option("application", "audio");
+        let enc = RustyOpusEncoder::new(&b).unwrap();
+        let head = enc.extradata().unwrap();
+        assert_eq!(u16::from_le_bytes([head[10], head[11]]), 120);
+    }
+
+    /// Voice is SILK/hybrid, where libopus's 312 (CELT overlap + SILK delay)
+    /// stays closest to rusty-opus's measured ~340.
+    #[test]
+    fn voip_application_declares_312_pre_skip() {
+        let b = builder().option("application", "voip");
         let enc = RustyOpusEncoder::new(&b).unwrap();
         let head = enc.extradata().unwrap();
         assert_eq!(u16::from_le_bytes([head[10], head[11]]), 312);
@@ -760,7 +801,8 @@ mod tests {
 
     /// SILK cannot code frames shorter than 10 ms, so 2.5/5 ms frames are CELT-only
     /// and declare just the 120-sample CELT lookahead even for the applications
-    /// that would otherwise use SILK. 10/20 ms keep the 312 pre-skip.
+    /// that would otherwise use SILK. Longer frames keep the application's
+    /// pre-skip: 120 for audio (CELT at typical rates) and lowdelay, 312 for voip.
     #[test]
     fn short_frames_declare_celt_pre_skip() {
         let pre_skip = |opts: &[(&str, &str)]| {
@@ -777,15 +819,23 @@ mod tests {
                 pre_skip(&[("application", app), ("frame_size", "240")]),
                 120
             );
-            assert_eq!(
-                pre_skip(&[("application", app), ("frame_size", "480")]),
-                312
-            );
-            assert_eq!(
-                pre_skip(&[("application", app), ("frame_size", "960")]),
-                312
-            );
         }
+        assert_eq!(
+            pre_skip(&[("application", "audio"), ("frame_size", "480")]),
+            120
+        );
+        assert_eq!(
+            pre_skip(&[("application", "audio"), ("frame_size", "960")]),
+            120
+        );
+        assert_eq!(
+            pre_skip(&[("application", "voip"), ("frame_size", "480")]),
+            312
+        );
+        assert_eq!(
+            pre_skip(&[("application", "voip"), ("frame_size", "960")]),
+            312
+        );
         assert_eq!(
             pre_skip(&[("application", "lowdelay"), ("frame_size", "960")]),
             120
@@ -808,9 +858,10 @@ mod tests {
             );
             assert!(pkt.size() > 0);
         }
-        // Timestamps advance by one frame in the 1/48000 time base.
-        assert_eq!(packets[0].pts, 0);
-        assert_eq!(packets[1].pts, 960);
+        // Timestamps advance by one frame in the 1/48000 time base, starting
+        // at -pre-skip (FFmpeg's audio_frame_queue convention).
+        assert_eq!(packets[0].pts, -120);
+        assert_eq!(packets[1].pts, 840);
         assert_eq!(packets[0].duration, 960);
     }
 

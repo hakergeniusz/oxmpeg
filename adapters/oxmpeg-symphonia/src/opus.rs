@@ -99,12 +99,14 @@ struct OpusDecoderWrapper {
     codec_descriptor: CodecDescriptor,
     /// Reusable decode buffer (f32, interleaved, max frame size).
     decode_buf: Vec<f32>,
-    /// Encoder delay from the Opus ID header, converted to output-rate samples.
+    /// Encoder delay from the Opus ID header, in output-rate samples.
     /// Container demuxers do not always surface this as packet trim (for
     /// example Matroska's CodecDelay), so the decoder applies it itself.
     pre_skip: u32,
-    /// Part of `pre_skip` still to remove from upcoming decoded frames.
-    pre_skip_remaining: u32,
+    /// Samples still to remove from the start of upcoming decoded frames:
+    /// the container's start trim when it provides one (it may span several
+    /// packets), otherwise the ID-header `pre_skip`.
+    start_trim_remaining: u32,
     /// Whether the first packet has been inspected for demuxer-supplied trim.
     saw_first_packet: bool,
 }
@@ -237,7 +239,7 @@ impl OpusDecoderWrapper {
             },
             decode_buf: vec![0.0f32; max_frame],
             pre_skip,
-            pre_skip_remaining: 0,
+            start_trim_remaining: 0,
             saw_first_packet: false,
         })
     }
@@ -305,26 +307,26 @@ impl Decoder for OpusDecoderWrapper {
             // Apply gapless trim. Demuxers do not always expose the Opus
             // ID-header pre-skip as packet trim: Symphonia ignores Matroska's
             // CodecDelay and Oxmpeg's Ogg demuxer emits SkipSamples side data
-            // that nothing consumes. Fall back to the ID-header value.
-            let mut trim_start = pkt.trim_start as usize;
-            let trim_end = pkt.trim_end as usize;
+            // that nothing consumes. Prefer the container's trim (start and
+            // end), and fall back to the ID-header value for the start.
+            let (pkt_trim_start, trim_end) = crate::decoder::packet_trim(&pkt);
             if !self.saw_first_packet {
                 self.saw_first_packet = true;
-                // A demuxer-supplied trim means gapless handling is already
-                // in place; do not remove the encoder delay twice.
-                self.pre_skip_remaining = if pkt.trim_start == 0 {
+                // A demuxer-supplied start trim means gapless handling is
+                // already in place; do not remove the encoder delay twice.
+                self.start_trim_remaining = if pkt_trim_start == 0 {
                     self.pre_skip
                 } else {
-                    0
+                    pkt_trim_start
                 };
+            } else if pkt_trim_start > self.start_trim_remaining {
+                // A new chain link restarts its own pre-skip.
+                self.start_trim_remaining = pkt_trim_start;
             }
-            if self.pre_skip_remaining > 0 {
-                let take = self.pre_skip_remaining.min(samples_per_channel as u32) as usize;
-                trim_start += take;
-                self.pre_skip_remaining -= take as u32;
-            }
+            let trim_start = self.start_trim_remaining.min(samples_per_channel as u32) as usize;
+            self.start_trim_remaining -= trim_start as u32;
             if trim_start > 0 || trim_end > 0 {
-                frame = trim_frame(frame, trim_start, trim_end)?;
+                frame = trim_frame(frame, trim_start, trim_end as usize)?;
             }
 
             // A frame that is entirely codec delay (the pre-skip outlasting the
@@ -354,7 +356,7 @@ impl Decoder for OpusDecoderWrapper {
         };
         self.pending_packets.clear();
         self.drained = false;
-        self.pre_skip_remaining = 0;
+        self.start_trim_remaining = 0;
         self.saw_first_packet = false;
     }
 
@@ -467,6 +469,74 @@ mod tests {
             }
             FrameData::Video(_) => panic!("expected an audio frame"),
         }
+    }
+
+    /// The Ogg demuxer reports gapless trim as `SkipSamples` side data (start
+    /// and end, u32 LE). Consuming only the ID-header pre-skip leaves the
+    /// encoder's tail padding in the output.
+    #[test]
+    fn skip_samples_side_data_trims_start_and_end() {
+        use oxmpeg_core::packet::{PacketSideData, PacketSideDataType};
+
+        let mut encoder = rusty_opus::OpusEncoder::new(48_000, 1, rusty_opus::Application::Audio)
+            .expect("mono encoder");
+        let input = vec![0.1f32; 960];
+        let mut packet = vec![0u8; 4000];
+        let len = encoder.encode(&input, 960, &mut packet).expect("encode");
+
+        let mut decoder =
+            OpusDecoderWrapper::new(params_with_head(without_pre_skip(opus_head(1, 0, &[]))))
+                .expect("mono decoder");
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&packet[..len]);
+        let mut side = Vec::new();
+        side.extend_from_slice(&100u32.to_le_bytes());
+        side.extend_from_slice(&200u32.to_le_bytes());
+        pkt.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SkipSamples,
+            data: side,
+        });
+        decoder.send_packet(Some(&pkt)).expect("send");
+        let frame = decoder.receive_frame().expect("decode");
+        let FrameData::Audio(audio) = frame.data else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(audio.nb_samples, 960 - 100 - 200);
+    }
+
+    /// A start trim can be longer than one packet (RFC 7845 allows any
+    /// pre-skip, and Opus packets go down to 120 samples): the remainder must
+    /// carry over to the next packet instead of being dropped.
+    #[test]
+    fn start_trim_spans_packets() {
+        let mut decoder =
+            OpusDecoderWrapper::new(params_with_head(without_pre_skip(opus_head(1, 0, &[]))))
+                .expect("mono decoder");
+        let mut packet = vec![0u8; 4000];
+        let mut encoder = rusty_opus::OpusEncoder::new(48_000, 1, rusty_opus::Application::Audio)
+            .expect("mono encoder");
+        let len = encoder
+            .encode(&vec![0.1f32; 960], 960, &mut packet)
+            .expect("encode");
+
+        // 1200 samples of start trim: all of the first frame and 240 of the
+        // second. Send both up front: the first frame is entirely trimmed and
+        // main's decoder skips empty frames, so the first returned frame is
+        // the second packet minus the 240-sample remainder.
+        for i in 0..2 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&packet[..len]);
+            if i == 0 {
+                pkt.trim_start = 1200;
+            }
+            decoder.send_packet(Some(&pkt)).expect("send");
+        }
+        let frame = decoder.receive_frame().expect("decode");
+        let FrameData::Audio(audio) = frame.data else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(audio.nb_samples, 720);
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
     }
 
     /// Build an OpusHead the way RFC 7845 lays it out.
