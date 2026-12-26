@@ -62,13 +62,13 @@ pub struct Stream {
     pub index: usize,
     pub codec_params: CodecParameters,
     pub time_base: Rational,
+    /// Sample aspect ratio (pixel aspect ratio), matching FFmpeg's
+    /// `AVStream::sample_aspect_ratio`. `0/1` means unset.
+    pub sample_aspect_ratio: Rational,
     pub duration: i64,
     pub nb_frames: i64,
     pub metadata: Metadata,
     pub discard: Discard,
-    /// Sample aspect ratio (FFmpeg's `AVStream::sample_aspect_ratio`).
-    /// `0/1` means unknown, matching FFmpeg's default.
-    pub sample_aspect_ratio: Rational,
 }
 
 impl Stream {
@@ -77,11 +77,11 @@ impl Stream {
             index,
             codec_params,
             time_base: Rational::new(0, 1),
+            sample_aspect_ratio: Rational::new(0, 1),
             duration: 0,
             nb_frames: 0,
             metadata: Metadata::new(),
             discard: Discard::Default,
-            sample_aspect_ratio: Rational::new(0, 1),
         }
     }
 }
