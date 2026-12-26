@@ -1513,9 +1513,24 @@ impl WebmDemuxer {
             let child_id = read_element_id(io)?;
             let child_size = read_vint_size(io)?;
             match child_id {
-                CHAP_STRING => chapter.title = Some(read_string(io, child_size)?),
-                CHAP_LANGUAGE => chapter.language = Some(read_string(io, child_size)?),
-                CHAP_LANGUAGE_IETF => chapter.language_ietf = Some(read_string(io, child_size)?),
+                CHAP_STRING => {
+                    let title = read_string(io, child_size)?;
+                    if !title.is_empty() {
+                        chapter.title = Some(title);
+                    }
+                }
+                CHAP_LANGUAGE => {
+                    let language = read_string(io, child_size)?;
+                    if !language.is_empty() {
+                        chapter.language = Some(language);
+                    }
+                }
+                CHAP_LANGUAGE_IETF => {
+                    let language = read_string(io, child_size)?;
+                    if !language.is_empty() {
+                        chapter.language_ietf = Some(language);
+                    }
+                }
                 CHAP_COUNTRY => skip_element(io, child_size)?,
                 _ => skip_element(io, child_size)?,
             }
@@ -3176,6 +3191,30 @@ mod tests {
 
         assert_eq!(header.chapters.len(), 1);
         assert_eq!(header.chapters[0].metadata.get("language"), Some("en-US"));
+    }
+
+    #[test]
+    fn chapter_display_empty_title_is_omitted() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        // Empty mandatory ChapString with only an IETF language: title is noise.
+        let mut display = element(&[0x85], b""); // ChapString = ""
+        display.extend_from_slice(&element(&[0x43, 0x7D], b"pl")); // ChapLanguageIETF
+
+        let mut atom = uint_element(&[0x73, 0xC4], 3);
+        atom.extend_from_slice(&uint_element(&[0x91], 0));
+        atom.extend_from_slice(&uint_element(&[0x92], 2_000_000_000));
+        atom.extend_from_slice(&element(&[0x80], &display));
+        let chapters = chapters_element(&[element(&[0xB6], &atom)]);
+
+        let header = read_header(matroska_segment(&[tracks, chapters]));
+
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].title(), None);
+        assert_eq!(header.chapters[0].metadata.get("title"), None);
+        assert_eq!(header.chapters[0].metadata.get("language"), Some("pl"));
     }
 
     #[test]
