@@ -1,43 +1,62 @@
 # oxmpeg
 
-> AI-generated Rust rewrite of FFmpeg.
+> AI-generated pure-Rust rewrite of FFmpeg, translated from FFmpeg's C source.
 
-oxmpeg translates FFmpeg's C source into idiomatic Rust, verified bit-for-bit
-against FFmpeg's FATE test suite. 18 crates, ~52K lines of Rust.
+- License: LGPL-2.1-or-later (same as FFmpeg). No bindgen, no c2rust, no FFI.
+- Verification target: bit-for-bit output parity against FFmpeg's FATE test suite.
+- Repo: `hakergeniusz/oxmpeg` (`origin`), fork of `sharifhsn/wedeo` (`upstream`, read-only). Integration is PR-only into `main`.
 
-## Project structure
+## Workspace layout (verified from this tree)
 
-- AGENTS.md: Full project context, architecture, conventions, debugging (READ THIS FIRST)
-- H264.md: H.264 decoder internals, module map, conformance status
-- CONTRIBUTING.md: Contribution guidelines, what we accept/reject
-- DIVERGENCES.md: Known behavioral differences vs FFmpeg
+- Workspace version: 0.5.0 (`Cargo.toml` `[workspace.package]`).
+- 134 workspace members (`Cargo.toml` `[workspace].members`).
+- ~454,837 lines of Rust across 792 `.rs` files (measured with `fd`/`wc -l`, excluding `target/`, `FFmpeg/`, `vendor/`, `agent/`).
+- Main areas: `crates/` (core/container libs), `codecs/` (native codecs and encoders), `formats/` (demuxers/muxers), `adapters/` (external/adapted codecs), `bins/`, `tools/`, `tests/fate/`, `scripts/`.
 
-## Key files for AI agents
+## Architecture
 
-- AGENTS.md — canonical rules, build commands, debugging procedures
-- codecs/oxmpeg-codec-h264/src/ — H.264 decoder (30K lines, 25 modules)
-- codecs/oxmpeg-codec-vp9/src/ — VP9 decoder (keyframe-only, 12 modules)
-- scripts/suite_runner.py — unified conformance runner
-- scripts/conformance_full.py — FATE conformance report
-- tests/fate/ — Rust FATE test harness
-- FFmpeg/ — reference C source (git submodule, n8.1)
+- Bottom-up: `oxmpeg-core` -> `oxmpeg-codec` / `oxmpeg-format` -> codec/format crates -> CLI/bins.
+- Each FFmpeg library maps to a Rust crate. Codecs/formats register via `inventory`.
+- Core traits: `Decoder`, `Demuxer`, `Muxer`, `Filter`. Contexts use the builder pattern.
+- Use `Vec<(String, String)>` for metadata (not `HashMap`) to keep deterministic ordering for FATE parity.
 
-## Build and verify
+## Measured conformance (verified 2026-12-12, see `STATUS.md`)
 
-- cargo clippy && cargo fmt --check — must pass before any PR
-- cargo nextest run — 462 tests
-- python3 scripts/suite_runner.py --suite all --format yuv420p — full conformance
+- H.264, four suites combined: 281/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135, JVT-FR-EXT 69/69).
+- HEVC, native port: 221/227 (97.4%) with reference flags `-reinit_filter 0 -noautorotate -an`.
+- VP9: 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error).
+- AV1 FATE: 4/4.
+- Opus: SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (9.80 dB PCM SNR vs FFmpeg native decoder is a libswresample difference).
+- Counts are bit-exact framecrc matches against FFmpeg unless STATUS.md states otherwise (JVT rows are MD5 against ITU reference YUV).
 
-## Current focus
+## Key rules for agents
 
-H.264 decoder: 79/79 progressive conformance BITEXACT, expanding to MBAFF
-interlaced and FRext profiles. Performance optimization via aarch64 NEON.
-VP9 decoder: keyframe-only native Rust decoder with IVF demuxer. Inter
-prediction deferred.
-Video player (oxmpeg-play): GPU-accelerated via wgpu+winit, ffplay-style
-A/V sync with pts_drift audio clock, 24fps 0-drop 1080p playback.
+- Read the FFmpeg C source first (`./FFmpeg/` submodule, e.g. `h264_cavlc.c`, `h264_cabac.c`, `h264_mb*.c`); reproduce C behavior for parity.
+- No bindgen/c2rust/FFI. Prefer safe Rust; `unsafe` needs a `// SAFETY:` comment.
+- Correctness before speed. No hypothesis-only patches; measure ground truth from both decoders.
+- Rust quality gates: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
+- Tests: `cargo nextest run` (process isolation). FATE: `FATE_SUITE=./fate-suite cargo nextest run --profile fate -p oxmpeg-fate`.
+- Always set `TMPDIR` (real disk, room for multi-GB artifacts) and `CARGO_TARGET_DIR` for suite/framecrc runs; use distinct dirs per checkout/parallel run.
+- Version control: Conventional Commits; AI-assisted commits end with:
+  `Assisted-by: <harness (model)>` and `Co-authored-by: hakergeniusz-agent <332055881+hakergeniusz-agent@users.noreply.github.com>`.
+- PR-only workflow: push only your own task branch, open PR against `main` on `hakergeniusz/oxmpeg`; never push to `main`, never merge your own PR. Pass `--repo hakergeniusz/oxmpeg` to `gh`.
+- Tooling: use `rg`/`fd` (not grep/find), `trash` (not rm), `uv` for Python, `bun`/`deno` for JS/TS.
 
-## Philosophy
+## Known caveats
 
-"Make it work, make it right, make it fast." Correctness first. Reproduce
-FFmpeg bugs when needed for behavioral parity. Copy FFmpeg comments verbatim.
+- HEVC 221/227 is native-only via `OXMPEG_DECODER=hevc`; default adapter sweep is 190/227.
+- The 6 remaining HEVC vectors: 3 the reference cannot decode, 1 truncated damaged stream with thread-dependent reference output, and 2 12-bit 4:4:4 vectors where FFmpeg output changed after the pinned reference.
+- H.264 CAVLC 50/52: FM2_SVA_B/C are FMO; FFmpeg cannot decode them (0 frames) while Oxmpeg matches JM 19.0/ITU golden MD5s (reference limitation).
+- Do not treat stale test counts as nextest measurements; `#[test]` occurrence count is only an upper bound.
+
+## Authoritative docs
+
+- `AGENTS.md` - project rules, build/debug workflow, version-control policy.
+- `STATUS.md` - measured conformance table (authoritative current numbers).
+- `H264.md` - H.264 decoder architecture and conformance details.
+- `HEVC_GAPS.md` / `VP9_GAPS.md` - codec gap maps.
+- `DIVERGENCES.md` - known behavioral differences vs FFmpeg.
+- `CONTRIBUTING.md` - how to add codecs/formats and contribution rules.
+- `SUPPORT_MATRIX.md` - codec/format/container support matrix.
+- `CODECS.md` - codec catalog.
+- `PERF_PROFILE.md` - measured hotspots and rejected speed experiments.

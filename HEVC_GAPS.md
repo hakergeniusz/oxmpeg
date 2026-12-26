@@ -25,17 +25,33 @@ pixels.
 
 ## Overall parity
 
-Current: **222/227** bit-exact vectors (97.8%, 2026-12-08) with the reference
+Current: **221/227** bit-exact vectors (97.4%, 2026-12-23) with the reference
 flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
 192/227 at `fda94c8`, 133/227 after `2d7af9c`, and 90/227, 87/227 and 83/227 at
 `5af2515`. The progression below is recorded at the commits named in each step.
-The 5 remaining are reference limitations, not Oxmpeg bugs: the two damaged
-streams `tile_row_order_damaged.hevc` and `two_first_slice.mp4` have
-thread-dependent reference output (no deterministic oracle;
-`two_first_slice.mp4` is also truncated; see the 2026-12-17 section "Thread
-dependence of the two damaged streams, measured"), and three vectors the
-reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
-`EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
+The 6 remaining failures (reference limitations or reference drift, not Oxmpeg
+bugs) are:
+- `two_first_slice.mp4` (FAIL): truncated damaged stream; Oxmpeg matches the
+  single-threaded reference on the 30 FATE-window frames, but the damaged tail
+  is thread-dependent.
+- `hdr10plus-padded-1f.mp4` (REFFAIL): reference cannot decode the padded
+  HDR10+ SEI.
+- `EXT_A_ericsson_3.bit` (REFFAIL): reference cannot decode (SPS
+  multilayer-extension overread).
+- `TSUNEQBD_A_MAIN10_Technicolor_2.bit` (REFFAIL): reference cannot decode
+  (luma/chroma bit-depth mismatch).
+- `12bit-444-qp74.hevc` (FAIL): FFmpeg output changed after the pinned 8.0.git
+  reference; Oxmpeg matches the pinned-reference CRC `0xe49d741e`, n9.1 emits
+  `0x676fd247`.
+- `12bit-444-qp75.hevc` (FAIL): FFmpeg output changed after the pinned 8.0.git
+  reference; Oxmpeg matches the pinned-reference CRC `0xd93c96fd`, n9.1 emits
+  `0x7305dde0`.
+
+`tile_row_order_damaged.hevc` now passes (matches the single-threaded reference
+on all 6 frames; see "Thread dependence of the two damaged streams, measured
+(2026-12-17)" below). `DSLICE_B_HHI_5.bit` has timed out occasionally under
+load but decodes normally when run directly on both decoders, so it is an
+environmental flake, not a remaining failure.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant
@@ -48,7 +64,7 @@ original three retained).
 
 `oxmpeg-framecrc` links both HEVC decoders: the native port registers as
 `hevc` at priority 100 and the `oxideav` adapter as `hevc_oxideav` at
-priority 110, so the adapter wins by default. The 222/227 numbers in this
+priority 110, so the adapter wins by default. The 221/227 numbers in this
 file are native (`OXMPEG_DECODER=hevc`): the recorded sweep logs pass
 `MVHEVCS_E/F` at 48 frames, which only the native decoder reproduces (the
 adapter emits 96). At `3492364c` a default sweep measures 190/227.
@@ -126,11 +142,11 @@ sweep.
 
 ## The three reference-undecodable vectors, characterized (2026-12-18)
 
-The three REFFAIL entries of the 222/227 sweep are vectors the reference
+The three REFFAIL entries of the 221/227 sweep are vectors the reference
 FFmpeg (N-129241-g05c674c913, `<ffmpeg-src>/ffmpeg_g`)
 rejects before emitting any frame. The system FFmpeg (n9.1) rejects all three
 identically. Measured with a fresh build of this tree at `3492364c` and
-`OXMPEG_DECODER=hevc`; the native sweep reproduces 222/227 exactly.
+`OXMPEG_DECODER=hevc`; the native sweep reproduces 221/227 exactly.
 
 | vector | reference failure | Oxmpeg native | verdict |
 |---|---|---|---|
@@ -1072,7 +1088,8 @@ position-weighted part differs. Measured: full CRC match 0/100, low-16 match
 Full 227-vector sweep with the shared script unchanged: 221/227, same 5
 reference errors and the same `tile_row_order_damaged.hevc` failure as before,
 so no regression. Adding `-noautorotate -an` for dv84.mov to the sweep
-reference command counts it as a pass: 222/227.
+reference command makes dv84 a pass: 222/227 at the time of this run
+(historical; current state is 221/227, see Overall parity above).
 
 ## 2026-12-17: inter MC and SAO CTB perf (PR #17)
 
@@ -1087,7 +1104,8 @@ pinned binary, 8 inter-heavy samples (4 x265 1080p sequences + 4 FATE inter
 vectors): motion compensation 389.7G -> 207.1G (-46.9%), SAO 209.71G ->
 175.02G (-16.5%), combined 389.7G -> 175.02G. Framecrc stayed byte-identical
 on all samples; the full HEVC sweep stayed at 222/227 with the same 5
-reference-limited vectors.
+reference-limited vectors (historical; current state is 221/227, see Overall
+parity above).
 
 ## 2026-12-17: SAO-aware weighted prediction (PR #52)
 
