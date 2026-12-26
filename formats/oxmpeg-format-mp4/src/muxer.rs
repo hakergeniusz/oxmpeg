@@ -351,6 +351,9 @@ pub struct Mp4Muxer {
     faststart: bool,
     /// Write stz2 instead of stsz when the sizes fit a compact field.
     compact_sample_sizes: bool,
+    /// Write metadata in the QuickTime `mdta` layout instead of iTunes
+    /// (`-movflags +use_metadata_tags`).
+    use_metadata_tags: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
     /// Container-level metadata (`-metadata key=value` without a stream
@@ -391,6 +394,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: false,
             compact_sample_sizes: false,
+            use_metadata_tags: false,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: None,
@@ -412,6 +416,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: options.faststart,
             compact_sample_sizes: options.compact_sample_sizes,
+            use_metadata_tags: false,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: options.fragment,
@@ -789,6 +794,7 @@ impl Muxer for Mp4Muxer {
                 &self.chapters,
                 &self.metadata,
                 self.compact_sample_sizes,
+                self.use_metadata_tags,
             );
             io.write_bytes(&moov)?;
             io.flush()?;
@@ -812,6 +818,7 @@ impl Muxer for Mp4Muxer {
                     match flag {
                         "faststart" => self.faststart = true,
                         "compact_sample_sizes" => self.compact_sample_sizes = true,
+                        "use_metadata_tags" => self.use_metadata_tags = true,
                         "frag_keyframe" => self.frag_options().frag_keyframe = true,
                         "frag_every_frame" => self.frag_options().frag_every_frame = true,
                         "default_base_moof" => self.frag_options().default_base_moof = true,
@@ -1023,6 +1030,7 @@ impl Mp4Muxer {
             self.movie_timescale,
             &self.chapters,
             &self.metadata,
+            self.use_metadata_tags,
         );
         io.write_bytes(&moov)?;
         self.moov_written = true;
@@ -1180,6 +1188,7 @@ impl Mp4Muxer {
             &self.chapters,
             &self.metadata,
             self.compact_sample_sizes,
+            self.use_metadata_tags,
         );
         let mut moov_size = trial_moov.len() as u64;
 
@@ -1195,6 +1204,7 @@ impl Mp4Muxer {
                 &self.chapters,
                 &self.metadata,
                 self.compact_sample_sizes,
+                self.use_metadata_tags,
             );
             let new_size = moov.len() as u64;
 
@@ -4291,7 +4301,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false);
+        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false, false);
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header
@@ -5647,6 +5657,77 @@ mod tests {
         ));
 
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// The iTunes-style `udta/meta/ilst` output must not change when the
+    /// mdta variant is added: the golden digest was produced by the code
+    /// before mdta support.
+    #[test]
+    fn test_itunes_metadata_output_unchanged() {
+        use md5::{Digest, Md5};
+
+        let tmp_path = "/tmp/oxmpeg_test_mp4_itunes_metadata.mp4";
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        for (key, value) in [
+            ("title", "T"),
+            ("artist", "A"),
+            ("album_artist", "AA"),
+            ("composer", "C"),
+            ("album", "Al"),
+            ("date", "2026"),
+            ("encoding_tool", "oxmpeg"),
+            ("comment", "Cm"),
+            ("genre", "G"),
+            ("copyright", "(c)"),
+            ("grouping", "Gr"),
+            ("lyrics", "L"),
+            ("description", "D"),
+            ("synopsis", "S"),
+            ("show", "Sh"),
+            ("episode_id", "E1"),
+            ("network", "N"),
+            ("keywords", "K"),
+            ("media_type", "9"),
+            ("hd_video", "1"),
+            ("gapless_playback", "1"),
+            ("compilation", "1"),
+            ("episode_sort", "4"),
+            ("season_number", "2"),
+            ("track", "3/11"),
+            ("disc", "1/2"),
+        ] {
+            muxer.set_metadata(key, value).unwrap();
+        }
+
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3u8 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[i; 100]);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64 * 1024;
+            pkt.dts = i as i64 * 1024;
+            pkt.duration = 1024;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+        std::fs::remove_file(tmp_path).ok();
+        let digest = Md5::digest(&data);
+        assert_eq!(format!("{digest:x}"), "7f4175b86d244899ea602c340e6cfa74");
     }
 
     /// Without metadata the muxed bytes must stay exactly what they were
