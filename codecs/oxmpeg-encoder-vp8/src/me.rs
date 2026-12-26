@@ -52,14 +52,15 @@ fn sad(source: &[u8; 256], reference: &FrameBuffer, mb_x: usize, mb_y: usize, mv
 /// Search the best luma MV for the macroblock at (`mb_x`, `mb_y`).
 ///
 /// `predictors` are tried first (zero and the near-MV candidates); ties keep
-/// the earliest candidate, which biases toward the cheap modes.
+/// the earliest candidate, which biases toward the cheap modes. Returns the
+/// winning MV and its SAD so callers can compare references.
 pub(crate) fn search(
     source: &[u8; 256],
     reference: &FrameBuffer,
     mb_x: usize,
     mb_y: usize,
     predictors: &[Mv],
-) -> Mv {
+) -> (Mv, u32) {
     let mut best = Mv::new(0, 0);
     let mut best_sad = sad(source, reference, mb_x, mb_y, best);
     let consider = |mv: Mv, best: &mut Mv, best_sad: &mut u32| {
@@ -117,5 +118,5 @@ pub(crate) fn search(
             );
         }
     }
-    best
+    (best, best_sad)
 }

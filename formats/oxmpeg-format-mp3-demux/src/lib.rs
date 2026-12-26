@@ -17,7 +17,7 @@
 //! Reference: FFmpeg `libavformat/mp3dec.c`,
 //! `libavcodec/mpegaudiodecheader.c`.
 
-mod mpa;
+pub mod mpa;
 mod xing;
 
 use oxmpeg_codec::decoder::CodecParameters;

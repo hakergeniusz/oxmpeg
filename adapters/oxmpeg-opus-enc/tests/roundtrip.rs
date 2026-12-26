@@ -112,6 +112,10 @@ fn decode(extradata: &[u8], channels: usize, packets: &[oxmpeg_core::packet::Pac
                 panic!("expected audio");
             };
             let nb_samples = audio.nb_samples as usize;
+            if nb_samples == 0 {
+                // Fully trimmed frame (pre-skip outlasting the frame).
+                continue;
+            }
             let bytes_per_sample = audio.format.bytes_per_sample();
             if audio.format.is_planar() {
                 for i in 0..nb_samples {
@@ -408,4 +412,193 @@ fn audio_application_roundtrip_uses_312_pre_skip() {
     let decoded = decode(&extradata, 1, &packets);
     assert_eq!(decoded.len(), 51 * FRAME_SIZE - 312);
     assert!(rms(&decoded) > 0.2, "decoded RMS {} too low", rms(&decoded));
+}
+
+/// OpusHead pre-skip in 48 kHz samples.
+fn pre_skip(head: &[u8]) -> usize {
+    u16::from_le_bytes([head[10], head[11]]) as usize
+}
+
+/// TOC configuration number (top 5 bits): 0-11 SILK, 12-15 hybrid,
+/// 16-31 CELT (RFC 6716 Table 2).
+fn toc_config(pkt: &oxmpeg_core::packet::Packet) -> u8 {
+    pkt.data.data()[0] >> 3
+}
+
+/// Integer lag of `decoded` relative to `source` (positive: decoded is
+/// delayed), by normalized cross-correlation.
+fn best_lag(source: &[f32], decoded: &[f32], max_lag: i32) -> i32 {
+    let mut best = (f64::NEG_INFINITY, 0);
+    for lag in -max_lag..=max_lag {
+        let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+        for (i, &s) in source.iter().enumerate() {
+            let j = i as i32 + lag;
+            if j < 0 || j as usize >= decoded.len() {
+                continue;
+            }
+            let d = f64::from(decoded[j as usize]);
+            let s = f64::from(s);
+            ab += s * d;
+            aa += s * s;
+            bb += d * d;
+        }
+        let corr = ab / (aa * bb).sqrt().max(1e-30);
+        if corr > best.0 {
+            best = (corr, lag);
+        }
+    }
+    best.1
+}
+
+/// Every frame size covers exactly its duration: one packet carries
+/// `48000 * ms / 1000` samples, PTS advances by that much and the drain pads
+/// to `ceil((input + pre-skip) / frame_size)` packets.
+#[test]
+fn frame_sizes_have_exact_sample_counts() {
+    let n = RATE as usize;
+    let source = sine(n);
+    for frame_size in [120usize, 240, 480, 960] {
+        let (extradata, packets) = encode(
+            &source,
+            1,
+            64_000,
+            &[
+                ("frame_size", &frame_size.to_string()),
+                ("application", "lowdelay"),
+            ],
+        );
+        assert_eq!(pre_skip(&extradata), 120, "lowdelay pre-skip");
+        assert_eq!(
+            packets.len(),
+            (n + 120).div_ceil(frame_size),
+            "packet count at {frame_size}"
+        );
+        for (i, pkt) in packets.iter().enumerate() {
+            assert_eq!(pkt.pts, (i * frame_size) as i64, "pts at {frame_size}");
+            assert_eq!(pkt.duration, frame_size as i64, "duration at {frame_size}");
+        }
+        let decoded = decode(&extradata, 1, &packets);
+        assert_eq!(decoded.len(), packets.len() * frame_size - 120);
+    }
+}
+
+/// 2.5/5 ms frames cannot use SILK (it needs at least 10 ms), so even the
+/// SILK-capable applications produce CELT packets, declare the 120-sample CELT
+/// pre-skip, and keep an impulse at its input position through the decoder.
+#[test]
+fn short_frames_are_celt_only_and_stay_aligned() {
+    let n = RATE as usize;
+    for frame_size in [120usize, 240] {
+        for application in ["audio", "voip"] {
+            let (extradata, packets) = encode(
+                &sine(n),
+                1,
+                64_000,
+                &[
+                    ("frame_size", &frame_size.to_string()),
+                    ("application", application),
+                ],
+            );
+            for pkt in &packets {
+                assert!(
+                    toc_config(pkt) >= 16,
+                    "{application} at {frame_size}: non-CELT TOC config {}",
+                    toc_config(pkt)
+                );
+            }
+            assert_eq!(
+                pre_skip(&extradata),
+                120,
+                "{application} at {frame_size}: CELT-only pre-skip"
+            );
+            let decoded = decode(&extradata, 1, &packets);
+            assert_eq!(decoded.len(), packets.len() * frame_size - 120);
+            assert!(decoded.len() >= n && decoded.len() < n + frame_size);
+        }
+    }
+}
+
+/// The pre-skip is the real codec delay: an impulse comes back at its input
+/// position after the decoder trims the OpusHead pre-skip, at every frame
+/// size (2.5/5 ms are CELT-only; 10/20 ms lowdelay is CELT too).
+#[test]
+fn impulse_stays_aligned_at_every_frame_size() {
+    let impulse = 2400usize;
+    let mut source = vec![0f32; RATE as usize];
+    source[impulse] = 0.9;
+    for frame_size in [120usize, 240, 480, 960] {
+        let (extradata, packets) = encode(
+            &source,
+            1,
+            64_000,
+            &[
+                ("frame_size", &frame_size.to_string()),
+                ("application", "lowdelay"),
+            ],
+        );
+        let decoded = decode(&extradata, 1, &packets);
+        let lag = best_lag(&source, &decoded, 400);
+        assert!(
+            lag.abs() <= 2,
+            "frame {frame_size}: decoded signal lags by {lag} samples"
+        );
+    }
+}
+
+/// Regression: with `application=audio` at 2.5/5 ms the declared pre-skip
+/// used to be the 312-sample SILK lookahead even though those frames are
+/// CELT-only (120-sample overlap), so the decoder cut 192 samples of real
+/// audio off the start and the signal came out early.
+#[test]
+fn short_frames_with_audio_application_keep_the_signal_aligned() {
+    let impulse = 2400usize;
+    let mut source = vec![0f32; RATE as usize];
+    source[impulse] = 0.9;
+    for frame_size in [120usize, 240] {
+        let (extradata, packets) = encode(
+            &source,
+            1,
+            64_000,
+            &[
+                ("frame_size", &frame_size.to_string()),
+                ("application", "audio"),
+            ],
+        );
+        assert_eq!(pre_skip(&extradata), 120);
+        let decoded = decode(&extradata, 1, &packets);
+        let lag = best_lag(&source, &decoded, 400);
+        assert!(lag.abs() <= 2, "frame {frame_size}: decoded lags by {lag}");
+    }
+}
+
+/// SILK remains legal at 10 and 20 ms: at 8 kbps a voip stream picks a
+/// SILK/hybrid TOC config there, unlike at 2.5/5 ms.
+#[test]
+fn silk_is_legal_at_10_and_20_ms() {
+    for frame_size in [480usize, 960] {
+        let (_, packets) = encode(
+            &sine(RATE as usize),
+            1,
+            8_000,
+            &[
+                ("frame_size", &frame_size.to_string()),
+                ("application", "voip"),
+            ],
+        );
+        assert!(
+            packets.iter().any(|p| toc_config(p) < 16),
+            "no SILK/hybrid packet at {frame_size}"
+        );
+    }
+}
+
+/// A stereo stream coded as mono is padded at the coded channel count on
+/// drain: padding at the input channel count emitted one extra packet.
+#[test]
+fn stereo_mono_coded_drain_emits_no_extra_packet() {
+    let mono = sine(RATE as usize);
+    let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
+    let (extradata, packets) = encode(&stereo, 2, 6_000, &[]);
+    assert_eq!(pre_skip(&extradata), 120);
+    assert_eq!(packets.len(), (RATE as usize + 120).div_ceil(FRAME_SIZE));
 }
