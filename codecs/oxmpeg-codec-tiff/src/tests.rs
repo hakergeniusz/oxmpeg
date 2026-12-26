@@ -907,3 +907,48 @@ fn cmyk16_be_expands_to_rgba64be() {
         .collect();
     assert_eq!(row(v, 0, 8), &expected[..]);
 }
+
+#[test]
+fn g3_2d_t4_options_are_honored() {
+    // G3 2D is selected by T4Options bit 0. The option must be applied
+    // regardless of IFD tag parse order (Compression vs T4Options).
+    // Payload is a G3 2D all-white 8px line: tag bit 0 (2D) + V0 (1).
+    let file = Builder::new(true)
+        .tag(0x100, SHORT, vec![8]) // Width
+        .tag(0x101, SHORT, vec![1]) // Height
+        .tag(0x102, SHORT, vec![1]) // BitsPerSample
+        .tag(0x103, SHORT, vec![3]) // Compression = G3
+        .tag(0x106, SHORT, vec![0]) // Photometric = WhiteIsZero
+        .tag(0x115, SHORT, vec![1]) // SamplesPerPixel
+        .tag(0x116, SHORT, vec![1]) // RowsPerStrip
+        .tag(0x124, LONG, vec![1]) // T4Options: 2D
+        .strips(vec![vec![0b0100_0000]])
+        .build();
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(row(v, 0, 1), &[0xFF]);
+}
+
+#[test]
+fn ycbcr_last_strip_block_rows_beyond_image_are_clamped() {
+    // width=2,height=3, subsampling 2x2, RowsPerStrip=2. The last strip has
+    // 1 image line but the 2-row block carries 2 luma rows; out-of-image
+    // samples must be clamped to the image edge (FFmpeg-compatible) and must
+    // not panic/OOB.
+    // Block layout (sub0=2,sub1=2): Y(j=0,k=0),Y(j=0,k=1), Y(j=1,k=0),Y(j=1,k=1), U, V.
+    let strip0 = vec![
+        10, 11, // row 0
+        20, 21, // row 1
+        128, 128,
+    ];
+    let strip1 = vec![
+        30, 31, // row 2 (inside image, last row)
+        99, 99, // row 3 (beyond image) clamps onto row 2
+        128, 128,
+    ];
+    let file = ycbcr_strips(true, 2, 3, (2, 2), 2, vec![strip0, strip1]);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Yuv420p);
+    assert_eq!(plane(v, 0), &[10, 11, 20, 21, 99, 99]);
+}
