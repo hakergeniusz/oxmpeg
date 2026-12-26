@@ -243,6 +243,18 @@ struct MfraEntry {
     moof_offset: u64,
 }
 
+/// One `sidx` entry of the segment index (ISO 14496-12 8.16.3): the earliest
+/// presentation time of a fragment and the absolute file offset of its `moof`,
+/// plus the fragment's size, duration and whether it starts with a SAP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidxEntry {
+    time: u64,
+    moof_offset: u64,
+    size: u32,
+    duration: u32,
+    starts_with_sap: bool,
+}
+
 struct TrackParseState {
     handler_type: [u8; 4],
     /// Track ID from tkhd, referenced by `tref` boxes.
@@ -278,6 +290,9 @@ struct TrackParseState {
     frag_samples: Vec<SampleEntry>,
     /// Random access index entries from the file-level `mfra`, if present.
     mfra_entries: Vec<MfraEntry>,
+    /// Segment index entries from `sidx`, if present (per track, keyed by
+    /// `reference_ID` == track ID).
+    sidx_entries: Vec<SidxEntry>,
 }
 
 impl TrackParseState {
@@ -305,6 +320,7 @@ impl TrackParseState {
             title: None,
             frag_samples: Vec::new(),
             mfra_entries: Vec::new(),
+            sidx_entries: Vec::new(),
         }
     }
 
@@ -371,6 +387,9 @@ struct Mp4TrackState {
     last_stsd_index: usize,
     /// Random access index entries from the file-level `mfra`, if present.
     mfra_entries: Vec<MfraEntry>,
+    /// Segment index entries from `sidx`, if present (per track, keyed by
+    /// `reference_ID` == track ID).
+    sidx_entries: Vec<SidxEntry>,
 }
 
 impl Mp4TrackState {
@@ -390,6 +409,23 @@ impl Mp4TrackState {
         // Samples are stored in fragment order and their payload offsets come
         // after the moof that describes them, so the first sample at or past
         // the moof offset starts the indexed fragment.
+        let idx = self.samples.partition_point(|s| s.offset < moof_offset);
+        (idx < self.samples.len()).then_some(idx)
+    }
+
+    /// First sample of the fragment whose earliest presentation time is at or
+    /// before `timestamp`, using the `sidx` segment index. `None` when there is
+    /// no index or it does not land inside the sample table.
+    fn sidx_sample_for(&self, timestamp: i64) -> Option<usize> {
+        if self.sidx_entries.is_empty() || self.samples.is_empty() {
+            return None;
+        }
+        let timestamp = timestamp.max(0) as u64;
+        let entry = self
+            .sidx_entries
+            .partition_point(|e| e.time <= timestamp)
+            .saturating_sub(1);
+        let moof_offset = self.sidx_entries[entry].moof_offset;
         let idx = self.samples.partition_point(|s| s.offset < moof_offset);
         (idx < self.samples.len()).then_some(idx)
     }
@@ -491,6 +527,10 @@ impl Demuxer for Mp4Demuxer {
             // the end so seek() can jump straight to a fragment start.
             if io.is_seekable() {
                 read_mfra(io, file_size, &mut track_states)?;
+                // The segment index (`sidx`, written right after `moov` by the
+                // muxer) lists the (time, moof offset) of each fragment and is
+                // the preferred seek index when present.
+                read_sidx(io, file_size, &mut track_states)?;
             }
         }
 
@@ -680,6 +720,7 @@ impl Demuxer for Mp4Demuxer {
                 stsd_entries: tps.stsd_entries.clone(),
                 last_stsd_index: primary_stsd_index,
                 mfra_entries: tps.mfra_entries.clone(),
+                sidx_entries: tps.sidx_entries.clone(),
             });
         }
 
@@ -797,16 +838,19 @@ impl Demuxer for Mp4Demuxer {
             .find(|t| t.stream_index == stream_index)
             .ok_or(Error::StreamNotFound)?;
 
-        // Prefer the mfra random access index when present: it names the
-        // first sample of the fragment covering the timestamp. Fall back to
-        // a binary search over the sample table.
-        let target_sample = match track.mfra_sample_for(timestamp) {
-            Some(i) => i,
-            None => match track.samples.binary_search_by_key(&timestamp, |s| s.dts) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            },
-        };
+        // Prefer the `sidx` segment index when present (it names the first
+        // sample of the fragment covering the timestamp), then the `mfra`
+        // random access index, then fall back to a binary search over the
+        // sample table.
+        let target_sample = track
+            .sidx_sample_for(timestamp)
+            .or_else(|| track.mfra_sample_for(timestamp))
+            .unwrap_or_else(
+                || match track.samples.binary_search_by_key(&timestamp, |s| s.dts) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                },
+            );
 
         // Walk backwards to find a keyframe
         let mut keyframe_idx = target_sample;
@@ -1600,6 +1644,105 @@ fn parse_tfra(io: &mut BufferedIo, end_pos: u64, tracks: &mut [TrackParseState])
         // Entries follow fragment order, which is ascending for a normal
         // stream; sort anyway so the seek lookup can rely on binary search.
         track.mfra_entries.sort_by_key(|e| e.time);
+    }
+    Ok(())
+}
+
+/// Read the `sidx` segment index boxes and attach their entries to the
+/// matching tracks (`mov_read_sidx()` in FFmpeg's mov.c). An `sidx` box lists
+/// the (earliest presentation time, moof offset) of each fragment of one
+/// track; the demuxer uses it for seeking when present. Version 1 uses
+/// 64-bit times and offsets. `first_offset` is measured from the byte after
+/// the box to the first referenced moof. The I/O position is restored
+/// afterwards. A file without one, or with a malformed box, is left without
+/// entries: the index only speeds up seeking, decoding does not need it.
+fn read_sidx(io: &mut BufferedIo, file_size: u64, tracks: &mut [TrackParseState]) -> Result<()> {
+    let original_pos = io.tell()?;
+    let mut pos: u64 = 0;
+    while pos + 8 <= file_size {
+        io.seek(pos)?;
+        let header = match boxes::read_box_header(io) {
+            Ok(header) => header,
+            Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        };
+        let box_end = if header.size == 0 {
+            file_size
+        } else {
+            pos + header.size
+        };
+        if &header.box_type == b"sidx" {
+            parse_sidx(io, box_end, tracks)?;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    io.seek(original_pos)?;
+    Ok(())
+}
+
+/// Parse one `sidx` box (ISO 14496-12 8.16.3): reference_ID, timescale,
+/// earliest_presentation_time, first_offset, then 12-byte entries
+/// (`referenced_size|reference_type`, `duration`, SAP). `first_offset` is the
+/// distance from the end of this box to the first referenced moof; subsequent
+/// moofs are found by accumulating `referenced_size`.
+fn parse_sidx(io: &mut BufferedIo, end_pos: u64, tracks: &mut [TrackParseState]) -> Result<()> {
+    ensure_box_budget(io, end_pos, 4)?;
+    let (version, _flags) = boxes::read_full_box_header(io)?;
+    let fixed = if version == 1 { 24 } else { 16 };
+    ensure_box_budget(io, end_pos, fixed)?;
+    let reference_id = io.read_u32be()?;
+    let _timescale = io.read_u32be()?;
+    let earliest = if version == 1 {
+        io.read_u64be()?
+    } else {
+        u64::from(io.read_u32be()?)
+    };
+    let first_offset = if version == 1 {
+        io.read_u64be()?
+    } else {
+        u64::from(io.read_u32be()?)
+    };
+    ensure_box_budget(io, end_pos, 4)?;
+    let _reserved = io.read_u16be()?;
+    let reference_count = io.read_u16be()?;
+
+    // first_offset is measured from the end of this box (end_pos) to the
+    // first referenced moof (ISO 14496-12 8.16.3).
+    let mut moof_offset = end_pos.saturating_add(first_offset);
+    let mut time = earliest;
+    let mut entries = Vec::with_capacity(reference_count as usize);
+    let room = end_pos.saturating_sub(io.tell()?);
+    if u64::from(reference_count).saturating_mul(12) > room {
+        return Err(Error::InvalidData);
+    }
+    for _ in 0..reference_count {
+        let referenced_size = io.read_u32be()?;
+        let reference_type = referenced_size >> 31;
+        let size = referenced_size & 0x7FFF_FFFF;
+        let duration = io.read_u32be()?;
+        let sap = io.read_u32be()?;
+        let starts_with_sap = sap & 0x8000_0000 != 0;
+        if reference_type == 0 {
+            entries.push(SidxEntry {
+                time,
+                moof_offset,
+                size,
+                duration,
+                starts_with_sap,
+            });
+        }
+        moof_offset = moof_offset.saturating_add(u64::from(size));
+        time = time.saturating_add(u64::from(duration));
+    }
+
+    if let Some(track) = tracks.iter_mut().find(|t| t.track_id == reference_id) {
+        track.sidx_entries.extend(entries);
+        // Entries follow fragment order, which is ascending for a normal
+        // stream; sort anyway so the seek lookup can rely on binary search.
+        track.sidx_entries.sort_by_key(|e| e.time);
     }
     Ok(())
 }
@@ -2909,6 +3052,71 @@ mod tests {
         assert_eq!(entries[1].time, 3);
         // Timestamp 4 falls in the second fragment, whose first sample is 3.
         assert_eq!(demuxer.tracks[0].mfra_sample_for(4), Some(3));
+
+        demuxer.seek(&mut io, 0, 4, SeekFlags::BACKWARD).unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.dts, 3);
+        assert!(pkt.flags.contains(PacketFlags::KEY));
+
+        demuxer.seek(&mut io, 0, 0, SeekFlags::BACKWARD).unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.dts, 0);
+        assert!(pkt.flags.contains(PacketFlags::KEY));
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// The demuxer reads `sidx` (written by the muxer between `moov` and the
+    /// first `moof`) and uses its (time, moof offset) entries for seeking,
+    /// mirroring `test_demux_fragmented_seek_uses_mfra`.
+    #[test]
+    fn test_demux_fragmented_seek_uses_sidx() {
+        let path = "/tmp/oxmpeg_test_mp4_sidx_seek.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            fragment: Some(FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..6i64 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0x40 + i as u8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1;
+            // Keyframes at 0 and 3: two fragments of three samples.
+            if i == 0 || i == 3 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+
+        // The sidx segment index was parsed: one entry per fragment start.
+        let entries = demuxer.tracks[0].sidx_entries.clone();
+        assert!(!entries.is_empty(), "sidx entries should be parsed");
+        assert_eq!(entries[0].time, 0);
+        // Timestamp 4 falls in the second fragment, whose first sample is 3.
+        assert_eq!(demuxer.tracks[0].sidx_sample_for(4), Some(3));
 
         demuxer.seek(&mut io, 0, 4, SeekFlags::BACKWARD).unwrap();
         let pkt = demuxer.read_packet(&mut io).unwrap();
