@@ -343,11 +343,13 @@ impl Filter for ScaleFilter {
                 || !target_h.is_multiple_of(2);
             let can_use_420 =
                 !odd_dims && can_convert_pixel_format(source_format, PixelFormat::Yuv420p);
-            if source_format == PixelFormat::Yuvj422p && (odd_dims || !can_use_420) {
-                // The 4:2:0 intermediate rejects odd dimensions and 4:2:2 has
-                // no planar dcv resize path. Scale the 4:2:2 planes directly
-                // (clamping the unpaired chroma column on odd widths), then
-                // convert to the negotiated output format if needed.
+            if source_format == PixelFormat::Yuvj422p {
+                // Scale all 4:2:2 frames directly, not just odd dimensions.
+                // The 4:2:0 intermediate rejects odd dimensions, subsamples
+                // vertical chroma on even dimensions, and has no conversion
+                // path back to Yuvj422p. Scaling the 4:2:2 planes directly
+                // (clamping the unpaired chroma column on odd widths) keeps
+                // 4:2:2 chroma intact before converting to `back`.
                 frame = scale_planar_422_bilinear(&frame, target_w, target_h)?;
                 let back = self.dst_format.unwrap_or(source_format);
                 if back != PixelFormat::Yuvj422p {

@@ -1722,3 +1722,162 @@ fn odd_width_yuvj422p_resizes_and_converts_to_rgba() {
         assert_eq!(data[px * 4 + 3], 255, "alpha pixel {px}");
     }
 }
+
+/// Even-dimension 4:2:2 JPEG YUV resized to another even size with `Yuvj422p`
+/// output (JPEG -> JPEG with `-s`): must stay in 4:2:2 instead of routing via
+/// `Yuv420p` (which has no path back to `Yuvj422p` and loses vertical chroma).
+#[test]
+fn even_size_yuvj422p_resizes_to_yuvj422p_without_420_roundtrip() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj422p])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Yuvj422p])
+                    .with_geometry(FilterGeometry::new(12, 12)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let (w, h, cw) = (16usize, 16usize, 8usize);
+    let y = vec![128u8; w * h];
+    let u: Vec<u8> = (0..cw * h).map(|i| (40 + (i / cw) * 12) as u8).collect();
+    let v: Vec<u8> = (0..cw * h).map(|i| (220 - (i / cw) * 10) as u8).collect();
+    let mut frame = Frame::new_video(16, 16, PixelFormat::Yuvj422p);
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: cw,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: cw,
+            },
+        ];
+    }
+
+    let out = g
+        .process(frame)
+        .expect("even 4:2:2 -> 4:2:2 resize must succeed");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Yuvj422p);
+    assert_eq!((video.width, video.height), (12, 12));
+    assert_eq!(video.color_range, oxmpeg_core::frame::ColorRange::Jpeg);
+    // 4:2:2 chroma has full output height (12 rows of 6 samples), not 4:2:0's 6 rows.
+    assert_eq!(video.planes[1].linesize, 6);
+    assert_eq!(video.planes[2].linesize, 6);
+    let u_out = &video.planes[1].buffer.data()[..6 * 12];
+    for row in 1..12 {
+        assert!(
+            u_out[row * 6] > u_out[(row - 1) * 6],
+            "vertical chroma ramp must stay monotonic (no 4:2:0 row pairing): row {row}"
+        );
+    }
+}
+
+/// Even-dimension 4:2:2 JPEG YUV resized and converted to RGBA (JPEG -> WebP)
+/// must not discard vertical chroma resolution via a `Yuv420p` intermediate.
+#[test]
+fn even_size_yuvj422p_resizes_to_rgba_preserving_vertical_chroma() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S")
+                    .with_formats(&[PixelFormat::Yuvj422p])
+                    .with_geometry(FilterGeometry::new(16, 16)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K")
+                    .with_formats(&[PixelFormat::Rgba])
+                    .with_geometry(FilterGeometry::new(12, 12)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    let (w, h, cw) = (16usize, 16usize, 8usize);
+    let y = vec![128u8; w * h];
+    let u: Vec<u8> = (0..cw * h)
+        .map(|i| if (i / cw) % 2 == 0 { 40 } else { 216 })
+        .collect();
+    let v: Vec<u8> = (0..cw * h)
+        .map(|i| if (i / cw) % 2 == 0 { 216 } else { 40 })
+        .collect();
+    let mut frame = Frame::new_video(16, 16, PixelFormat::Yuvj422p);
+    if let Some(video) = frame.video_mut() {
+        video.color_range = oxmpeg_core::frame::ColorRange::Jpeg;
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: cw,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: cw,
+            },
+        ];
+    }
+
+    let out = g
+        .process(frame)
+        .expect("even 4:2:2 -> RGBA resize must succeed");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Rgba);
+    assert_eq!((video.width, video.height), (12, 12));
+    let stride = video.planes[0].linesize;
+    let data = video.planes[0].buffer.data();
+    let row_means: Vec<f64> = (0..12)
+        .map(|row| {
+            let r = &data[row * stride..row * stride + 12 * 4];
+            r.chunks_exact(4).map(|px| px[0] as f64).sum::<f64>() / 12.0
+        })
+        .collect();
+    let mean_adjacent_diff: f64 = row_means
+        .windows(2)
+        .map(|p| (p[0] - p[1]).abs())
+        .sum::<f64>()
+        / (row_means.len() - 1) as f64;
+    assert!(
+        mean_adjacent_diff > 100.0,
+        "vertical chroma alternation lost to 4:2:0 subsampling: mean adjacent row R diff {mean_adjacent_diff:.3}"
+    );
+}
