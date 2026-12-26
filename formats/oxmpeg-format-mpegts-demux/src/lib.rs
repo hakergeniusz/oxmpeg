@@ -14,6 +14,7 @@
 //!  - this file - TS packet handling, PAT/PMT/SDT/EIT callbacks, `Demuxer` trait
 
 mod constants;
+mod descriptors;
 mod eit;
 mod pes;
 mod section;
@@ -39,6 +40,7 @@ use tracing::{debug, trace, warn};
 use constants::{
     SYNC_BYTE, TS_DVHS_PACKET_SIZE, TS_FEC_PACKET_SIZE, TS_PACKET_SIZE, descriptor, stream_type,
 };
+use descriptors::parse_caption_service_descriptor;
 use eit::parse_eit_section;
 use pes::PesContext;
 use section::{SectionFilter, SectionKind, parse_section_header};
@@ -342,6 +344,7 @@ impl MpegTsDemuxer {
             let mut es_reg_desc = 0u32;
             let mut language = None;
             let mut desc_codec = None;
+            let mut caption_services = Vec::new();
             let mut dp = p;
             while dp + 2 <= desc_end {
                 let tag = section[dp];
@@ -353,14 +356,12 @@ impl MpegTsDemuxer {
                 if tag == descriptor::REGISTRATION && len >= 4 {
                     es_reg_desc = u32::from_le_bytes(section[dp..dp + 4].try_into().unwrap());
                 } else if tag == descriptor::ISO_639_LANGUAGE && len >= 3 {
-                    language = Some(
-                        section[dp..dp + 3]
-                            .iter()
-                            .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
-                            .collect::<String>(),
-                    );
+                    language = Some(descriptors::language_code(&section[dp..dp + 3]));
                 } else if let Some(codec) = descriptor_codec(tag) {
                     desc_codec = Some(codec);
+                } else if tag == descriptor::CAPTION_SERVICE {
+                    caption_services
+                        .extend(parse_caption_service_descriptor(&section[dp..dp + len]));
                 }
                 dp += len;
             }
@@ -375,6 +376,19 @@ impl MpegTsDemuxer {
             {
                 codec_id = desc_codec_id;
                 media_type = desc_media_type;
+            }
+            // ATSC A/65: a private-data stream announced with a caption
+            // service descriptor carries CEA-608/708 closed captions. A
+            // video stream keeps its codec (the caption services are stored
+            // as metadata below), and the 0x86 stream type is SCTE-35, not a
+            // caption stream. Prefer the 708 decoder when both are announced.
+            if stream_type == stream_type::PRIVATE_DATA && !caption_services.is_empty() {
+                codec_id = if caption_services.iter().any(|s| s.digital_cc) {
+                    CodecId::SubCea708
+                } else {
+                    CodecId::SubEia608
+                };
+                media_type = MediaType::Subtitle;
             }
             if codec_id == CodecId::None {
                 trace!(stream_type, es_pid, "skipping unknown stream type");
@@ -409,6 +423,22 @@ impl MpegTsDemuxer {
             if let Some(stream) = self.streams.get_mut(stream_index) {
                 stream.codec_params.codec_id = codec_id;
                 stream.codec_params.media_type = media_type;
+                // ATSC A/65 caption services: one metadata entry per service.
+                for (i, service) in caption_services.iter().enumerate() {
+                    stream
+                        .metadata
+                        .set(format!("caption_service_{i}"), service.to_string());
+                }
+                // The ISO 639 language of the stream wins when present; a
+                // caption stream falls back to its first 708 service
+                // language. A video stream keeps its own language (the
+                // caption languages are in caption_service_<n>).
+                if matches!(codec_id, CodecId::SubEia608 | CodecId::SubCea708)
+                    && stream.metadata.get("language").is_none()
+                    && let Some(service) = caption_services.iter().find(|s| s.digital_cc)
+                {
+                    stream.metadata.set("language", &service.language);
+                }
             }
             // FFmpeg's av_program_add_stream_index().
             if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id))
@@ -1344,6 +1374,20 @@ mod tests {
         section(constants::PMT_TID, 1, &body)
     }
 
+    /// A PMT where each entry carries its own ES descriptor bytes.
+    fn pmt_with_descriptors(entries: &[(u8, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for (st, pid, desc) in entries {
+            body.push(*st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
     /// Demux a PAT plus the given PMT and return the parsed header.
     fn header_for_pmt(pmt_section: &[u8]) -> DemuxerHeader {
         let mut data = Vec::new();
@@ -1352,6 +1396,32 @@ mod tests {
         let mut io = mem_io(data);
         let mut demuxer = MpegTsDemuxer::new();
         demuxer.read_header(&mut io).unwrap()
+    }
+
+    /// One PMT descriptor: tag, 8-bit length, payload.
+    fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut d = vec![tag, payload.len() as u8];
+        d.extend_from_slice(payload);
+        d
+    }
+
+    /// Payload of an ATSC A/65 caption service descriptor (tag and length
+    /// excluded): `(language, digital_cc, cc_number, easy_reader, wide)`.
+    fn caption_services(services: &[(&[u8; 3], bool, u8, bool, bool)]) -> Vec<u8> {
+        let mut payload = vec![services.len() as u8 & 0x1f];
+        for &(lang, digital, number, easy, wide) in services {
+            payload.extend_from_slice(lang);
+            // digital: 0x80 | 6-bit service number.
+            // analog:  digital_cc=0, reserved=1, reserved=11111, line21_field.
+            payload.push(if digital {
+                0x80 | (number & 0x3f)
+            } else {
+                0x7e | (number & 0x01)
+            });
+            payload.push(0x3f | if easy { 0x80 } else { 0 } | if wide { 0x40 } else { 0 });
+            payload.push(0xff); // reserved
+        }
+        payload
     }
 
     fn pes(stream_id: u8, pts: i64, payload: &[u8]) -> Vec<u8> {
@@ -1890,6 +1960,90 @@ mod tests {
         let text = &header.streams[1].codec_params;
         assert_eq!(text.codec_id, CodecId::SubHdmvText);
         assert_eq!(text.media_type, MediaType::Subtitle);
+    }
+
+    #[test]
+    fn atsc_caption_service_descriptor_maps_cc_streams() {
+        let video_captions = caption_services(&[
+            (b"eng", false, 1, false, false),
+            (b"spa", true, 2, true, true),
+        ]);
+        let digital_captions = caption_services(&[(b"fra", true, 3, false, true)]);
+        let analog_captions = caption_services(&[(b"deu", false, 1, false, false)]);
+        let fallback_captions = caption_services(&[(b"jpn", true, 4, false, false)]);
+        let mut digital_desc = descriptor(constants::descriptor::ISO_639_LANGUAGE, b"ita\x00");
+        digital_desc.extend(descriptor(
+            constants::descriptor::CAPTION_SERVICE,
+            &digital_captions,
+        ));
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_descriptors(&[
+                (
+                    0x1b,
+                    0x100,
+                    descriptor(constants::descriptor::CAPTION_SERVICE, &video_captions),
+                ),
+                (0x06, 0x101, digital_desc),
+                (
+                    0x06,
+                    0x102,
+                    descriptor(constants::descriptor::CAPTION_SERVICE, &analog_captions),
+                ),
+                (
+                    0x06,
+                    0x104,
+                    descriptor(constants::descriptor::CAPTION_SERVICE, &fallback_captions),
+                ),
+                // Stream type 0x86 is SCTE-35, not a caption stream.
+                (stream_type::SCTE_35, 0x103, Vec::new()),
+            ]),
+        ));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 4, "SCTE-35 is not a caption stream");
+
+        // The video stream keeps its codec; the services land in metadata.
+        let video = &header.streams[0];
+        assert_eq!(video.codec_params.codec_id, CodecId::H264);
+        assert_eq!(video.codec_params.media_type, MediaType::Video);
+        assert_eq!(
+            video.metadata.get("caption_service_0"),
+            Some("language=eng,digital_cc=0,cc_number=1,easy_reader=0,wide_aspect_ratio=0")
+        );
+        assert_eq!(
+            video.metadata.get("caption_service_1"),
+            Some("language=spa,digital_cc=1,cc_number=2,easy_reader=1,wide_aspect_ratio=1")
+        );
+        // Caption languages do not overwrite the video stream's language.
+        assert_eq!(video.metadata.get("language"), None);
+
+        // A private-data stream with a 708 service is a CEA-708 caption
+        // stream; the ISO 639 language wins over the service language.
+        let digital = &header.streams[1];
+        assert_eq!(digital.codec_params.codec_id, CodecId::SubCea708);
+        assert_eq!(digital.codec_params.media_type, MediaType::Subtitle);
+        assert_eq!(digital.metadata.get("language"), Some("ita"));
+
+        // Without a digital service it maps to CEA-608. The 608 language
+        // field has no meaning, so no language is set.
+        let analog = &header.streams[2];
+        assert_eq!(analog.codec_params.codec_id, CodecId::SubEia608);
+        assert_eq!(analog.codec_params.media_type, MediaType::Subtitle);
+        assert_eq!(analog.metadata.get("language"), None);
+
+        // Without an ISO 639 descriptor the first 708 service language is
+        // used.
+        let fallback = &header.streams[3];
+        assert_eq!(fallback.codec_params.codec_id, CodecId::SubCea708);
+        assert_eq!(fallback.metadata.get("language"), Some("jpn"));
+
+        assert!(!demuxer.pid_to_stream.contains_key(&0x103));
     }
 
     #[test]

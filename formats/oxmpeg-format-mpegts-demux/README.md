@@ -20,6 +20,12 @@ Pure-Rust MPEG-2 Transport Stream demuxer:
   MPEG-2 video, MP3, AAC, AC-3/E-AC-3, AV1/Opus via registration descriptors)
 - AC-3/E-AC-3 descriptor mapping (DVB 0x6a/0x7a, ATSC 0x81) for private-data
   streams whose codec is not named by the stream type
+- ATSC A/65 caption service descriptors (0x86) on PMT elementary streams: each
+  announced CEA-608/708 service is stored as `caption_service_<n>` stream
+  metadata (`language`, `digital_cc`, `cc_number`, `easy_reader`,
+  `wide_aspect_ratio`), and a private-data (0x06) caption stream is mapped to
+  the CEA-608/CEA-708 codec. Stream type 0x86 (SCTE-35) is not a caption
+  stream.
 - PES assembly with PTS/DTS extraction, PES length handling and padding skip
 - `Demuxer` trait (`read_header`/`read_packet`/`seek`), `DemuxerFactory` and
   `inventory::submit!` registration under the name `mpegts`
