@@ -53,7 +53,7 @@ subtitles, chapters and seeking.
 
 ## ✨ Highlights
 
-- **Bit-exact decoders**: H.264 281/283, HEVC 222/227 (native,
+- **Bit-exact decoders**: H.264 281/283, HEVC 221/227 (native,
   `OXMPEG_DECODER=hevc`; default adapter 190/227,
   [HEVC_GAPS.md](HEVC_GAPS.md)) and VP9 226/226 over their full vector suites;
   AV1 FATE 4/4 through the rav1d adapter.
@@ -74,7 +74,7 @@ subtitles, chapters and seeking.
 | Area | Result | Notes |
 |---|---:|---|
 | H.264 (four suites) | **281/283** | 2 left are FMO vectors FFmpeg cannot decode; Oxmpeg matches the ITU/JM MD5s |
-| HEVC | **222/227** (native, `OXMPEG_DECODER=hevc`) | 3 vectors the reference cannot decode, 2 damaged streams with thread-dependent output; default adapter measures 190/227 ([HEVC_GAPS.md](HEVC_GAPS.md)) |
+| HEVC | **221/227** (native, `OXMPEG_DECODER=hevc`) | 6 remaining: 3 vectors the reference itself cannot decode, 1 truncated damaged stream with thread-dependent reference output, and 2 12-bit 4:4:4 vectors where FFmpeg's output changed after the pinned reference; default adapter measures 190/227 ([HEVC_GAPS.md](HEVC_GAPS.md)) |
 | VP9 | **226/226** | All bit-exact: 0 FAIL, 0 zero-frame, 0 error |
 | AV1 (FATE) | **4/4** | rav1d adapter; the 30-clip corpus pass is branch-only |
 
