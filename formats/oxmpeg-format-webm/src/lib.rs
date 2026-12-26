@@ -24,7 +24,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use std::collections::VecDeque;
@@ -70,6 +70,9 @@ const TRACK_LANGUAGE: u32 = 0x22B59C;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const DEFAULT_DURATION: u32 = 0x0023_E383;
+// CodecDelay / SeekPreRoll are both in nanoseconds.
+const CODEC_DELAY: u32 = 0x56AA;
+const SEEK_PRE_ROLL: u32 = 0x56BB;
 
 // Video
 const VIDEO: u32 = 0xE0;
@@ -437,6 +440,15 @@ fn ns_to_samples(ns: i64, sample_rate: u32) -> i64 {
     rounded as i64
 }
 
+/// Convert a nanosecond duration to Matroska timestamp units (the file time
+/// base), rounding to nearest like FFmpeg's `av_rescale_q`.
+fn ns_to_ticks(ns: u64, timecode_scale_ns: u64) -> i64 {
+    if ns == 0 || timecode_scale_ns == 0 {
+        return 0;
+    }
+    rescale(ns.min(i64::MAX as u64) as i64, 1, timecode_scale_ns as i64)
+}
+
 /// Skip `size` bytes in the stream.
 fn skip_element(io: &mut BufferedIo, size: u64) -> Result<()> {
     if size == SIZE_UNKNOWN {
@@ -561,6 +573,11 @@ struct TrackInfo {
     channels: u16,
     /// Default frame duration in nanoseconds (0 if not present).
     default_duration_ns: u64,
+    /// CodecDelay in nanoseconds: encoder delay the block timestamps are
+    /// shifted back by, so decoding/output starts at the intended time.
+    codec_delay_ns: u64,
+    /// SeekPreRoll in nanoseconds: how much decoder pre-roll a seek needs.
+    seek_preroll_ns: u64,
     /// CodecPrivate data (SPS/PPS, OpusHead, AV1 config OBUs, etc.).
     codec_private: Vec<u8>,
     /// AV1 config OBUs have been prepended to the first frame.
@@ -914,8 +931,16 @@ impl WebmDemuxer {
         };
 
         // Every lace shares the block timestamp: Matroska timestamps the
-        // block, not its individual frames.
-        let pts = self.cluster_timecode + timecode_delta as i64;
+        // block, not its individual frames. CodecDelay shifts every block
+        // timestamp back, mirroring matroskadec.c's
+        // `timecode -= track->codec_delay_in_track_tb` (the first packets
+        // can therefore carry negative timestamps).
+        let codec_delay = self
+            .tracks
+            .iter()
+            .find(|t| t.number == track_number)
+            .map_or(0, |t| ns_to_ticks(t.codec_delay_ns, self.timecode_scale_ns));
+        let pts = self.cluster_timecode + timecode_delta as i64 - codec_delay;
 
         let laces = frames.len();
 
@@ -1228,6 +1253,8 @@ impl WebmDemuxer {
         let mut channels: u16 = 0;
         let mut bit_depth: u32 = 0;
         let mut default_duration_ns: u64 = 0;
+        let mut codec_delay_ns: u64 = 0;
+        let mut seek_preroll_ns: u64 = 0;
 
         while io.tell()? < end {
             let child_id = read_element_id(io)?;
@@ -1264,6 +1291,12 @@ impl WebmDemuxer {
                 }
                 DEFAULT_DURATION => {
                     default_duration_ns = read_uint(io, child_size)?;
+                }
+                CODEC_DELAY => {
+                    codec_delay_ns = read_uint(io, child_size)?;
+                }
+                SEEK_PRE_ROLL => {
+                    seek_preroll_ns = read_uint(io, child_size)?;
                 }
                 VIDEO => {
                     Self::parse_video_element(io, child_size, &mut width, &mut height)?;
@@ -1327,6 +1360,8 @@ impl WebmDemuxer {
             sample_rate,
             channels,
             default_duration_ns,
+            codec_delay_ns,
+            seek_preroll_ns,
             codec_private,
             av1_config_sent: false,
             stream_index,
@@ -1801,8 +1836,21 @@ impl WebmDemuxer {
     }
 
     /// Whether a packet with this pts falls before the post-seek skip target.
-    fn before_seek_target(&self, pts: i64) -> bool {
-        matches!(self.skip_before, Some(target) if pts < target)
+    fn before_seek_target(&self, stream_index: usize, pts: i64) -> bool {
+        let Some(target) = self.skip_before else {
+            return false;
+        };
+        // FFmpeg compares the unshifted block timestamp for exact-audio
+        // tracks: matroskadec.c adds the codec delay back before the
+        // `skip_to_keyframe` check. Do the same here so a seek to t keeps the
+        // packet whose raw timestamp is t even though its pts was shifted
+        // back by CodecDelay.
+        let delay = self
+            .tracks
+            .iter()
+            .find(|t| t.stream_index == stream_index && t.track_type == TRACK_TYPE_AUDIO)
+            .map_or(0, |t| ns_to_ticks(t.codec_delay_ns, self.timecode_scale_ns));
+        pts.saturating_add(delay) < target
     }
 
     /// Post-seek packet gate. Packets before the seek target are dropped.
@@ -1813,7 +1861,7 @@ impl WebmDemuxer {
     /// delivery starts at a complete GOP for every stream. Returns the
     /// next packet to deliver, if any.
     fn handle_seek_packet(&mut self, pkt: Packet) -> Option<Packet> {
-        if self.before_seek_target(pkt.pts) {
+        if self.before_seek_target(pkt.stream_index, pkt.pts) {
             return None;
         }
         let Some(video_stream) = self.seek_keyframe_stream else {
@@ -2445,6 +2493,25 @@ impl Demuxer for WebmDemuxer {
                         2 => ChannelLayout::stereo(),
                         n => ChannelLayout::unspec(n as i32),
                     };
+                    // CodecDelay and SeekPreRoll are stored in nanoseconds;
+                    // FFmpeg exposes them in samples on the codec parameters
+                    // (matroskadec.c mka_parse_audio). Both are audio-only.
+                    if track.codec_delay_ns > 0 {
+                        params.initial_padding = ns_to_samples(
+                            track.codec_delay_ns.min(i64::MAX as u64) as i64,
+                            track.sample_rate,
+                        )
+                        .clamp(0, i64::from(u32::MAX))
+                            as u32;
+                    }
+                    if track.seek_preroll_ns > 0 {
+                        params.seek_preroll = ns_to_samples(
+                            track.seek_preroll_ns.min(i64::MAX as u64) as i64,
+                            track.sample_rate,
+                        )
+                        .clamp(0, i64::from(u32::MAX))
+                            as u32;
+                    }
                 }
                 // Subtitles carry their header (ASS script info, WebVTT
                 // header) in CodecPrivate, which becomes extradata.
@@ -2942,6 +3009,33 @@ mod tests {
         if bit_depth > 0 {
             audio.extend_from_slice(&uint_element(&[0x62, 0x64], bit_depth));
         }
+        entry.extend_from_slice(&element(&[0xE1], &audio));
+        element(&[0xAE], &entry)
+    }
+
+    /// Audio TrackEntry carrying the CodecDelay / SeekPreRoll elements
+    /// (both nanoseconds), omitted when zero.
+    fn audio_entry_with_delay(
+        number: u64,
+        codec: &str,
+        sample_rate: f64,
+        channels: u64,
+        codec_delay_ns: u64,
+        seek_preroll_ns: u64,
+    ) -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&uint_element(&[0xD7], number));
+        entry.extend_from_slice(&uint_element(&[0x83], 2));
+        entry.extend_from_slice(&element(&[0x86], codec.as_bytes()));
+        if codec_delay_ns > 0 {
+            entry.extend_from_slice(&uint_element(&[0x56, 0xAA], codec_delay_ns));
+        }
+        if seek_preroll_ns > 0 {
+            entry.extend_from_slice(&uint_element(&[0x56, 0xBB], seek_preroll_ns));
+        }
+        let mut audio = Vec::new();
+        audio.extend_from_slice(&element(&[0xB5], &sample_rate.to_be_bytes()));
+        audio.extend_from_slice(&uint_element(&[0x9F], channels));
         entry.extend_from_slice(&element(&[0xE1], &audio));
         element(&[0xAE], &entry)
     }
@@ -3750,6 +3844,40 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // CodecDelay / SeekPreRoll
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn codec_delay_shifts_timestamps_and_fills_codec_parameters() {
+        // Typical Opus values: 6.5 ms of encoder delay and 80 ms of seek
+        // pre-roll. The file clock is 1 ms, so the 6.5 ms delay rounds to 7
+        // ticks (av_rescale_q rounds to nearest); FFmpeg's exact-audio clock
+        // is 1/48000 and represents it exactly as 312 samples.
+        let entry = audio_entry_with_delay(2, "A_OPUS", 48_000.0, 2, 6_500_000, 80_000_000);
+        let mut bytes = matroska_file(&[entry]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(2, 0, true, &[1, 2, 3])]));
+        bytes.extend_from_slice(&cluster(100, &[simple_block(2, 0, true, &[4, 5, 6])]));
+        let (mut demuxer, mut io, header) = open_demuxer_with_header(bytes);
+        // matroskadec.c converts both fields to samples on the codec
+        // parameters: 6.5 ms * 48 kHz = 312, 80 ms * 48 kHz = 3840.
+        assert_eq!(header.streams[0].codec_params.initial_padding, 312);
+        assert_eq!(header.streams[0].codec_params.seek_preroll, 3840);
+        // Every block timestamp is shifted back by the delay, like
+        // `timecode -= track->codec_delay_in_track_tb` in matroskadec.c.
+        assert_eq!(demuxer.read_packet(&mut io).unwrap().pts, -7);
+        assert_eq!(demuxer.read_packet(&mut io).unwrap().pts, 93);
+    }
+
+    #[test]
+    fn without_codec_delay_timestamps_and_padding_stay_unshifted() {
+        let bytes = audio_file_with_block(simple_block(2, 0, true, &[1, 2, 3]));
+        let (mut demuxer, mut io, header) = open_demuxer_with_header(bytes);
+        assert_eq!(header.streams[0].codec_params.initial_padding, 0);
+        assert_eq!(header.streams[0].codec_params.seek_preroll, 0);
+        assert_eq!(demuxer.read_packet(&mut io).unwrap().pts, 0);
+    }
+
+    // -----------------------------------------------------------------------
     // Seek tests
     // -----------------------------------------------------------------------
 
@@ -3938,6 +4066,15 @@ mod tests {
         (demuxer, io)
     }
 
+    /// Like [`open_seek_demuxer`], but also returns the parsed header so a
+    /// test can inspect stream codec parameters.
+    fn open_demuxer_with_header(bytes: Vec<u8>) -> (WebmDemuxer, BufferedIo, DemuxerHeader) {
+        let mut demuxer = WebmDemuxer::new();
+        let mut io = BufferedIo::new(Box::new(CursorIo(Cursor::new(bytes))));
+        let header = demuxer.read_header(&mut io).expect("parse header");
+        (demuxer, io, header)
+    }
+
     /// (stream_index, pts, payload) for every remaining packet.
     fn collect_packets(
         demuxer: &mut WebmDemuxer,
@@ -4009,6 +4146,25 @@ mod tests {
             .expect("seek by audio stream");
         let after = collect_packets(&mut demuxer, &mut io);
         assert_eq!(payloads(&after), vec![b"a3100".to_vec()]);
+    }
+
+    #[test]
+    fn seek_to_zero_keeps_codec_delay_shifted_first_packet() {
+        // The first block's pts is shifted to -7 by the 6.5 ms CodecDelay.
+        // Seeking to 0 must compare the unshifted timestamp (FFmpeg adds the
+        // delay back for exact-audio tracks) and keep the packet.
+        let entry = audio_entry_with_delay(2, "A_OPUS", 48_000.0, 2, 6_500_000, 0);
+        let mut bytes = matroska_file(&[entry]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(2, 0, true, b"a0")]));
+        bytes.extend_from_slice(&cluster(100, &[simple_block(2, 0, true, b"a100")]));
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        demuxer
+            .seek(&mut io, 0, 0, SeekFlags::empty())
+            .expect("seek");
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert_eq!(after[0].1, -7);
+        assert_eq!(after[0].2, b"a0".to_vec());
+        assert_eq!(after[1].1, 93);
     }
 
     #[test]
