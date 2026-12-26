@@ -58,7 +58,7 @@ for the authoritative compact table and the evidence links.
   ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.3.0)
 
 Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`; workspace test count not re-measured at HEAD; `rg '#\[test\]' --glob '*.rs' --glob '!target/**' --glob '!FFmpeg/**' --glob '!vendor/**' --glob '!agent/**'` reports 3,881 occurrences (upper bound, not a nextest pass count). CI is green on PR #75. Running suites needs a `TMPDIR` on local disk
+`cargo clippy --workspace --all-targets -- -D warnings`; workspace test count not re-measured at HEAD; `rg '#\[test\]' --glob '*.rs' --glob '!target/**' --glob '!FFmpeg/**' --glob '!vendor/**' --glob '!agent/**'` reports 3,879 occurrences (upper bound, not a nextest pass count). CI is green on PR #75. Running suites needs a `TMPDIR` on local disk
 with room for large artifacts and a persistent `CARGO_TARGET_DIR`; see `AGENTS.md`.
 
 ## VP9 Decoder (historical snapshot, 2026-04-05)
