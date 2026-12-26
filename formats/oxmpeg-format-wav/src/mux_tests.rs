@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
@@ -48,6 +48,9 @@ fn test_params() -> CodecParameters {
 fn test_params_be() -> CodecParameters {
     let mut params = test_params();
     params.codec_id = CodecId::PcmS16be;
+    // Big-endian PCM is outside riffenc.c's bytespersec PCM list, so the
+    // header takes bit_rate / 8 (48000 * 4 bytes * 8 = 1536000).
+    params.bit_rate = 1_536_000;
     params
 }
 
@@ -125,7 +128,7 @@ fn pcm_fmt_payload() -> Vec<u8> {
 }
 
 /// Find a chunk in a WAV file, returning the offset of its id and its payload.
-fn find_chunk<'a>(bytes: &'a [u8], id: &[u8; 4]) -> Option<(usize, &'a [u8])> {
+fn find_chunk_payload<'a>(bytes: &'a [u8], id: &[u8; 4]) -> Option<(usize, &'a [u8])> {
     let mut pos = 12; // skip RIFF size + WAVE
     while pos + 8 <= bytes.len() {
         let size = u32_at(bytes, pos + 4) as usize;
@@ -622,6 +625,149 @@ fn rifx_rejects_rf64_option() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Find a chunk in a RIFX file (big-endian chunk sizes), returning the
+/// payload offset and size.
+fn find_chunk_be(bytes: &[u8], id: &[u8; 4]) -> Option<(usize, usize)> {
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let size = u32_at_be(bytes, pos + 4) as usize;
+        if &bytes[pos..pos + 4] == id {
+            return Some((pos + 8, size));
+        }
+        pos = pos.checked_add(8 + size + (size & 1))?;
+    }
+    None
+}
+
+/// The fact chunk is big-endian in RIFX, size field included: a little-endian
+/// size makes the demuxer skip past the data chunk and reject the file.
+#[test]
+fn rifx_float_fact_round_trips_through_demuxer() {
+    let path = temp_path("rifx-f32be-fact");
+    let data = test_pcm();
+    let params = non_pcm_params(CodecId::PcmF32be, 48000, ChannelLayout::stereo(), 32);
+    mux_params_to_file(&mut WavMuxer::new(), &path, params, &data);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFX");
+    let (fact_ofs, fact_size) = find_chunk_be(&bytes, b"fact").expect("fact chunk");
+    assert_eq!(fact_size, 4, "fact size field is big-endian");
+    // 8192 bytes / 8-byte stereo f32 frames.
+    assert_eq!(
+        u32_at_be(&bytes, fact_ofs),
+        1024,
+        "fact count is big-endian"
+    );
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmF32be);
+    assert_eq!(header.streams[0].duration, 1024);
+    assert_eq!(demuxed, data);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A WAVEFORMATEXTENSIBLE SubFormat GUID in RIFX must survive the demuxer's
+/// `AV_RB16` quirk (riffdec.c reads only the first two GUID bytes).
+#[test]
+fn rifx_waveformatextensible_subformat_round_trips() {
+    let path = temp_path("rifx-wfx");
+    let data = vec![0u8; 4 * 6 * 100]; // 100 frames of 5.1 f32
+    let params = non_pcm_params(CodecId::PcmF32be, 48000, ChannelLayout::surround_5_1(), 32);
+    mux_params_to_file(&mut WavMuxer::new(), &path, params, &data);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, fmt_size) = find_chunk_be(&bytes, b"fmt ").unwrap();
+    assert_eq!(fmt_size, 40, "5.1 forces WAVEFORMATEXTENSIBLE");
+
+    let (header, demuxed) = demux_file(&path);
+    let params = &header.streams[0].codec_params;
+    assert_eq!(params.codec_id, CodecId::PcmF32be);
+    assert_eq!(params.channel_layout.nb_channels, 6);
+    assert_eq!(header.streams[0].duration, 100);
+    assert_eq!(demuxed, data);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// riffenc.c gates the layout clause of `waveformatextensible` on
+/// AV_CHANNEL_ORDER_NATIVE: an unspecified layout keeps WAVEFORMATEX.
+#[test]
+fn waveformatextensible_only_for_native_layouts() {
+    for (layout, expected_fmt_size) in [
+        (ChannelLayout::unspec(2), 18),
+        (ChannelLayout::surround_5_1(), 40),
+    ] {
+        let path = temp_path("wfx-condition");
+        let params = non_pcm_params(CodecId::PcmAlaw, 48000, layout, 8);
+        mux_params_to_file(&mut WavMuxer::new(), &path, params, &[0u8; 64]);
+        let bytes = std::fs::read(&path).unwrap();
+        let (_, fmt_size) = find_chunk(&bytes, b"fmt ").unwrap();
+        assert_eq!(fmt_size, expected_fmt_size);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// High AVChannel positions (>= 32) must not overflow the mask shift; the
+/// 64-bit mask puts them past 0x40000, so the written dwChannelMask is 0.
+#[test]
+fn channel_mask_shift_past_32_is_guarded() {
+    let layout = ChannelLayout {
+        order: oxmpeg_core::channel_layout::ChannelOrder::Native,
+        nb_channels: 1,
+        channels: vec![Channel::BottomFrontCenter], // AVChannel 38
+    };
+    assert_eq!(crate::layout_channel_mask(&layout) as u64, 1u64 << 38);
+
+    let params = non_pcm_params(CodecId::PcmAlaw, 48000, layout, 8);
+    let fmt = crate::build_wav_fmt(&params, 0x0006, 8, false);
+    let payload = fmt.payload();
+    // WAVEFORMATEXTENSIBLE: mask at offset 20 of the payload is zeroed.
+    assert_eq!(payload.len(), 40);
+    assert_eq!(
+        u32::from_le_bytes(payload[20..24].try_into().unwrap()),
+        0,
+        "mask above 0x40000 is written as 0"
+    );
+}
+
+/// riffenc.c's `bytespersec` switch: alaw/mulaw take `bit_rate / 8`, while
+/// the PCM codecs in its list keep `sample_rate * blkalign` even when the
+/// bit rate field is bogus.
+#[test]
+fn byte_rate_uses_bit_rate_for_non_pcm_codecs() {
+    let mut alaw = non_pcm_params(CodecId::PcmAlaw, 8000, ChannelLayout::mono(), 8);
+    alaw.bit_rate = 64_000;
+    assert_eq!(
+        crate::build_wav_fmt(&alaw, 0x0006, 8, false).byte_rate,
+        8_000
+    );
+
+    // The C trusts the field even when it disagrees with the sample layout.
+    alaw.bit_rate = 123_456;
+    assert_eq!(
+        crate::build_wav_fmt(&alaw, 0x0006, 8, false).byte_rate,
+        15_432
+    );
+
+    let mut pcm = test_params();
+    pcm.bit_rate = 1; // ignored: pcm_s16le is in the C's PCM list
+    assert_eq!(
+        crate::build_wav_fmt(&pcm, 0x0001, 16, false).byte_rate,
+        192_000
+    );
+}
+
+/// A sample rate above 48 kHz alone forces WAVEFORMATEXTENSIBLE.
+#[test]
+fn high_sample_rate_forces_waveformatextensible() {
+    let params = non_pcm_params(CodecId::PcmAlaw, 96000, ChannelLayout::mono(), 8);
+    let payload = crate::build_wav_fmt(&params, 0x0006, 8, false).payload();
+    assert_eq!(payload.len(), 40);
+    assert_eq!(
+        u16::from_le_bytes(payload[0..2].try_into().unwrap()),
+        0xFFFE
+    );
+}
+
 #[test]
 fn w64_rejects_big_endian_codec() {
     // Wave64 stays little-endian, like FFmpeg's w64 muxer.
@@ -630,6 +776,330 @@ fn w64_rejects_big_endian_codec() {
     let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
     assert!(W64Muxer::new().write_header(&mut io, &[stream]).is_err());
     let _ = std::fs::remove_file(&path);
+}
+
+// --- Non-PCM WAVEFORMATEX / fact chunk -------------------------------------
+
+/// Codec parameters for a non-PCM stream, with the block align derived from
+/// the channel count and bit depth like FFmpeg's encoder sets it.
+fn non_pcm_params(
+    codec_id: CodecId,
+    sample_rate: u32,
+    layout: ChannelLayout,
+    bits: u32,
+) -> CodecParameters {
+    let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+    params.sample_rate = sample_rate;
+    params.channel_layout = layout;
+    params.bits_per_coded_sample = bits;
+    params.block_align = (params.channel_layout.nb_channels as u32) * (bits / 8);
+    // Consistent bit rate: alaw/mulaw/f32be take bit_rate / 8 for the
+    // header's byte rate, which then equals sample_rate * block_align.
+    params.bit_rate =
+        i64::from(sample_rate) * i64::from(params.channel_layout.nb_channels) * i64::from(bits);
+    params
+}
+
+fn mux_params_to_file<M: Muxer>(muxer: &mut M, path: &Path, params: CodecParameters, data: &[u8]) {
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    muxer
+        .write_header(&mut io, &[Stream::new(0, params)])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(data);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+}
+
+/// Find a RIFF chunk by id and return (payload offset, payload size).
+fn find_chunk(bytes: &[u8], id: &[u8; 4]) -> Option<(usize, usize)> {
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let size = u32_at(bytes, pos + 4) as usize;
+        if &bytes[pos..pos + 4] == id {
+            return Some((pos + 8, size));
+        }
+        pos += 8 + size + (size & 1);
+    }
+    None
+}
+
+/// alaw/mulaw/f32 get FFmpeg's WAVEFORMATEX fmt (cbSize = 0) and a fact chunk
+/// whose count is the number of frames, patched by the trailer.
+#[test]
+fn non_pcm_fmt_has_cb_size_and_fact_chunk() {
+    let cases = [
+        (CodecId::PcmAlaw, 8000, ChannelLayout::mono(), 8),
+        (CodecId::PcmMulaw, 8000, ChannelLayout::stereo(), 8),
+        (CodecId::PcmF32le, 48000, ChannelLayout::stereo(), 32),
+    ];
+    for (codec_id, sample_rate, layout, bits) in cases {
+        let path = temp_path(&format!("nonpcm-{codec_id:?}"));
+        let params = non_pcm_params(codec_id, sample_rate, layout, bits);
+        let block_align = params.block_align as usize;
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        mux_params_to_file(&mut WavMuxer::new(), &path, params, &data);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let (fmt_ofs, fmt_size) = find_chunk(&bytes, b"fmt ").unwrap();
+        assert_eq!(fmt_size, 18, "{codec_id:?}: WAVEFORMATEX fmt size");
+        // cbSize sits right after the 16 WAVEFORMAT bytes; no extension here.
+        let cb_size = u16::from_le_bytes(bytes[fmt_ofs + 16..fmt_ofs + 18].try_into().unwrap());
+        assert_eq!(cb_size, 0, "{codec_id:?}: cbSize");
+
+        let (fact_ofs, fact_size) = find_chunk(&bytes, b"fact").unwrap();
+        assert_eq!(fact_size, 4, "{codec_id:?}: fact size");
+        assert_eq!(
+            u32_at(&bytes, fact_ofs) as usize,
+            data.len() / block_align,
+            "{codec_id:?}: fact sample count"
+        );
+
+        let (data_ofs, data_size) = find_chunk(&bytes, b"data").unwrap();
+        assert!(fact_ofs < data_ofs, "{codec_id:?}: fact precedes data");
+        assert_eq!(data_size, data.len(), "{codec_id:?}: data size");
+        assert_eq!(&bytes[data_ofs..data_ofs + data.len()], &data[..]);
+
+        let (header, demuxed) = demux_file(&path);
+        assert_eq!(header.streams[0].codec_params.codec_id, codec_id);
+        assert_eq!(demuxed, data, "{codec_id:?}: demux round trip");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A pipe cannot seek back to patch the fact count, so wav_write_header()
+/// skips the chunk entirely (the fmt is still WAVEFORMATEX).
+#[test]
+fn non_seekable_non_pcm_has_no_fact() {
+    let path = temp_path("nonpcm-non-seekable");
+    let params = non_pcm_params(CodecId::PcmAlaw, 8000, ChannelLayout::mono(), 8);
+    let data: Vec<u8> = (0..32u32).map(|i| i as u8).collect();
+    let io = FileIo::create(path.to_str().unwrap()).unwrap();
+    let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
+    let mut muxer = WavMuxer::new();
+    muxer
+        .write_header(&mut io, &[Stream::new(0, params)])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(&data);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(find_chunk(&bytes, b"fmt ").is_some());
+    assert!(find_chunk(&bytes, b"fact").is_none());
+    // fmt 18 bytes: 12 (RIFF) + 8 + 18 = data header at 38.
+    assert_eq!(&bytes[38..42], b"data");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Run FFmpeg over a raw audio file and copy it into a WAV in `out` (a
+/// stream copy keeps the raw bytes intact; some codecs do not survive a
+/// decode/re-encode round trip, e.g. mulaw 0x7f becomes 0xff).
+fn ffmpeg_raw_to_wav(
+    ffmpeg: &str,
+    demuxer: &str,
+    sample_rate: u32,
+    channels: i32,
+    raw: &Path,
+    out: &Path,
+) {
+    let status = std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            demuxer,
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+            "-i",
+            raw.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-fflags",
+            "+bitexact",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write {out:?}");
+}
+
+/// The whole file for alaw, mulaw and f32le is byte-identical to FFmpeg's
+/// output: WAVEFORMATEX fmt, fact chunk and the odd-size data pad.
+#[test]
+fn non_pcm_output_matches_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    type Case = (CodecId, &'static str, u32, ChannelLayout, u32, Vec<u8>);
+    let cases: [Case; 3] = [
+        (
+            CodecId::PcmAlaw,
+            "alaw",
+            8000,
+            ChannelLayout::mono(),
+            8,
+            // Odd size: also exercises the data chunk pad byte.
+            (0..769u32).map(|i| (i % 251) as u8).collect(),
+        ),
+        (
+            CodecId::PcmMulaw,
+            "mulaw",
+            8000,
+            ChannelLayout::stereo(),
+            8,
+            (0..1024u32).map(|i| (i % 253) as u8).collect(),
+        ),
+        (
+            CodecId::PcmF32le,
+            "f32le",
+            48000,
+            ChannelLayout::stereo(),
+            32,
+            (0..2000u32).map(|i| (i % 255) as u8).collect(),
+        ),
+    ];
+
+    for (codec_id, demuxer, sample_rate, layout, bits, data) in cases {
+        let tag = format!("{codec_id:?}");
+        let raw = temp_path_ext(&format!("nonpcm-raw-{tag}"), "raw");
+        std::fs::write(&raw, &data).unwrap();
+        let theirs = temp_path(&format!("nonpcm-ff-{tag}"));
+        ffmpeg_raw_to_wav(
+            &ffmpeg,
+            demuxer,
+            sample_rate,
+            layout.nb_channels,
+            &raw,
+            &theirs,
+        );
+
+        let ours = temp_path(&format!("nonpcm-ours-{tag}"));
+        let params = non_pcm_params(codec_id, sample_rate, layout, bits);
+        mux_params_to_file(&mut WavMuxer::new(), &ours, params, &data);
+
+        let a = std::fs::read(&ours).unwrap();
+        let b = std::fs::read(&theirs).unwrap();
+        assert_eq!(a.len(), b.len(), "{codec_id:?}: file size differs");
+        assert_eq!(a, b, "{codec_id:?}: output differs from ffmpeg");
+
+        for path in [&raw, &ours, &theirs] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 6-channel 48 kHz f32 needs WAVEFORMATEXTENSIBLE: a 40-byte fmt with the
+/// 5.1 channel mask and the IEEE-float SubFormat GUID, plus a fact chunk.
+#[test]
+fn waveformatextensible_matches_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let layout = ChannelLayout::from_wav_channel_mask(0x3f); // 5.1
+    let params = non_pcm_params(CodecId::PcmF32le, 48000, layout.clone(), 32);
+    assert_eq!(params.block_align, 24);
+    let data = vec![0u8; 4 * 6 * 100];
+
+    let raw = temp_path_ext("wfx-raw", "raw");
+    std::fs::write(&raw, &data).unwrap();
+    let theirs = temp_path("wfx-ff");
+    ffmpeg_raw_to_wav(&ffmpeg, "f32le", 48000, 6, &raw, &theirs);
+
+    let ours = temp_path("wfx-ours");
+    mux_params_to_file(&mut WavMuxer::new(), &ours, params, &data);
+
+    let bytes = std::fs::read(&ours).unwrap();
+    let (fmt_ofs, fmt_size) = find_chunk(&bytes, b"fmt ").unwrap();
+    assert_eq!(fmt_size, 40);
+    assert_eq!(
+        u16::from_le_bytes(bytes[fmt_ofs..fmt_ofs + 2].try_into().unwrap()),
+        0xFFFE
+    );
+    let cb_size = u16::from_le_bytes(bytes[fmt_ofs + 16..fmt_ofs + 18].try_into().unwrap());
+    assert_eq!(cb_size, 22);
+    // wValidBitsPerSample, then the 5.1 channel mask.
+    assert_eq!(
+        u16::from_le_bytes(bytes[fmt_ofs + 18..fmt_ofs + 20].try_into().unwrap()),
+        32
+    );
+    assert_eq!(u32_at(&bytes, fmt_ofs + 20), 0x3f);
+
+    assert_eq!(
+        std::fs::read(&ours).unwrap(),
+        std::fs::read(&theirs).unwrap(),
+        "extensible output differs from ffmpeg"
+    );
+
+    for path in [&raw, &ours, &theirs] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// RF64 always mode with a non-PCM codec: FFmpeg writes -1 as the fact
+/// sample count (the real count lives in ds64) and -1 for the data size.
+#[test]
+fn non_pcm_rf64_always_matches_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let data: Vec<u8> = (0..769u32).map(|i| (i % 251) as u8).collect();
+    let raw = temp_path_ext("rf64-nonpcm-raw", "raw");
+    std::fs::write(&raw, &data).unwrap();
+    let theirs = temp_path("rf64-nonpcm-ff");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "alaw",
+            "-ar",
+            "8000",
+            "-ac",
+            "1",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-fflags",
+            "+bitexact",
+            "-rf64",
+            "always",
+            theirs.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write RF64");
+
+    let ours = temp_path("rf64-nonpcm-ours");
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    mux_params_to_file(
+        &mut muxer,
+        &ours,
+        non_pcm_params(CodecId::PcmAlaw, 8000, ChannelLayout::mono(), 8),
+        &data,
+    );
+
+    let bytes = std::fs::read(&ours).unwrap();
+    let (fact_ofs, _) = find_chunk(&bytes, b"fact").unwrap();
+    assert_eq!(u32_at(&bytes, fact_ofs), u32::MAX, "fact count is -1");
+    assert_eq!(bytes, std::fs::read(&theirs).unwrap());
+
+    for path in [&raw, &ours, &theirs] {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 // --- Wave64 ---------------------------------------------------------------
@@ -711,6 +1181,32 @@ fn w64_fact_chunk_counts_samples_for_non_pcm() {
     let (header, demuxed) = demux_file(&path);
     assert_eq!(header.streams[0].duration, 100);
     assert_eq!(demuxed, vec![0u8; 800]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// w64_write_header() shares ff_put_wav_header(): a 5.1 f32 stream gets the
+/// 40-byte WAVEFORMATEXTENSIBLE fmt instead of the historical 16-byte one,
+/// and the demuxer reads it back.
+#[test]
+fn w64_non_pcm_fmt_is_waveformatextensible() {
+    let path = temp_path_ext("w64-wfx", "w64");
+    let params = non_pcm_params(CodecId::PcmF32le, 48000, ChannelLayout::surround_5_1(), 32);
+    let data = vec![0u8; 4 * 6 * 100];
+    mux_params_to_file(&mut W64Muxer::new(), &path, params, &data);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[40..56], &W64_GUID_FMT);
+    assert_eq!(u64_at(&bytes, 56), 24 + 40);
+    assert_eq!(
+        u16::from_le_bytes(bytes[64..66].try_into().unwrap()),
+        0xFFFE
+    );
+    assert_eq!(u32_at(&bytes, 84), 0x3f); // dwChannelMask at fmt payload + 20
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmF32le);
+    assert_eq!(header.streams[0].codec_params.channel_layout.nb_channels, 6);
+    assert_eq!(demuxed, data);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -858,8 +1354,8 @@ fn disp_chunk_round_trips_through_demux_and_mux() {
     mux_to_file(&mut muxer, &out_path, &pcm);
 
     let output = std::fs::read(&out_path).unwrap();
-    let (offset, payload) = find_chunk(&output, b"DISP").expect("DISP chunk re-emitted");
-    let (input_offset, _) = find_chunk(&input, b"DISP").unwrap();
+    let (offset, payload) = find_chunk_payload(&output, b"DISP").expect("DISP chunk re-emitted");
+    let (input_offset, _) = find_chunk_payload(&input, b"DISP").unwrap();
     // The whole chunk (id, size and payload) is identical to the input's.
     assert_eq!(
         &output[offset..offset + 8 + payload.len()],
@@ -868,7 +1364,10 @@ fn disp_chunk_round_trips_through_demux_and_mux() {
     assert_eq!(payload, disp.as_slice());
 
     // Audio preserved and the display data still parses after a second demux.
-    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    assert_eq!(
+        find_chunk_payload(&output, b"data").unwrap().1,
+        pcm.as_slice()
+    );
     let (reheader, redemuxed) = demux_file(&out_path);
     assert_eq!(redemuxed, pcm);
     assert_eq!(reheader.metadata.get(DISP_KEY), Some(hex.as_str()));
@@ -895,7 +1394,7 @@ fn no_disp_output_is_byte_identical() {
     }
     mux_to_file(&mut muxer, &second_path, &pcm);
     assert_eq!(first, std::fs::read(&second_path).unwrap());
-    assert!(find_chunk(&first, b"DISP").is_none());
+    assert!(find_chunk_payload(&first, b"DISP").is_none());
 
     let _ = std::fs::remove_file(&first_path);
     let _ = std::fs::remove_file(&second_path);
@@ -1238,8 +1737,8 @@ fn inst_chunk_round_trips_through_demux_and_mux() {
     mux_to_file(&mut muxer, &out_path, &pcm);
 
     let output = std::fs::read(&out_path).unwrap();
-    let (offset, payload) = find_chunk(&output, b"inst").expect("inst chunk re-emitted");
-    let (input_offset, _) = find_chunk(&input, b"inst").unwrap();
+    let (offset, payload) = find_chunk_payload(&output, b"inst").expect("inst chunk re-emitted");
+    let (input_offset, _) = find_chunk_payload(&input, b"inst").unwrap();
     // The whole chunk (id, size, payload and padding) is identical.
     let chunk_len = 8 + inst.len() + (inst.len() & 1);
     assert_eq!(
@@ -1249,7 +1748,10 @@ fn inst_chunk_round_trips_through_demux_and_mux() {
     assert_eq!(payload, inst.as_slice());
 
     // Audio preserved and the instrument data still parses after a second demux.
-    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    assert_eq!(
+        find_chunk_payload(&output, b"data").unwrap().1,
+        pcm.as_slice()
+    );
     let (reheader, redemuxed) = demux_file(&out_path);
     assert_eq!(redemuxed, pcm);
     assert_eq!(reheader.metadata.get(INST_KEY), Some(hex.as_str()));
@@ -1276,7 +1778,7 @@ fn no_inst_output_is_byte_identical() {
     }
     mux_to_file(&mut muxer, &second_path, &pcm);
     assert_eq!(first, std::fs::read(&second_path).unwrap());
-    assert!(find_chunk(&first, b"inst").is_none());
+    assert!(find_chunk_payload(&first, b"inst").is_none());
 
     let _ = std::fs::remove_file(&first_path);
     let _ = std::fs::remove_file(&second_path);
