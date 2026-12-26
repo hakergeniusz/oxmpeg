@@ -156,6 +156,14 @@ impl EncoderParams {
         self.ctu_size.trailing_zeros()
     }
 
+    /// `log2` of the I_PCM coding block signalled in the SPS: the CTB size
+    /// capped at 32. H.265 7.4.3.2 requires both the minimum and maximum PCM
+    /// coding block size to be at most `Min(CtbLog2SizeY, 5)`, so a 64x64 CTB
+    /// cannot carry a 64x64 PCM block.
+    pub fn pcm_log2(&self) -> u32 {
+        self.ctb_log2().min(5)
+    }
+
     /// The full coding-tree depth: `log2(ctu) - log2(min CB)`.
     pub fn full_cu_depth(&self) -> u32 {
         self.ctb_log2() - MIN_CB_LOG2
@@ -323,7 +331,9 @@ impl EncoderParams {
         bw.put_bit(true); // pcm_enabled_flag
         bw.put_bits(7, 4); // pcm_sample_bit_depth_luma_minus1
         bw.put_bits(7, 4); // pcm_sample_bit_depth_chroma_minus1
-        bw.put_ue(self.ctb_log2() - 3); // log2_min_pcm_luma_coding_block_size_minus3
+        // H.265 7.4.3.2: both PCM coding block sizes are at most
+        // Min(CtbLog2SizeY, 5), so a 64 CTB signals 32x32 PCM.
+        bw.put_ue(self.pcm_log2() - 3); // log2_min_pcm_luma_coding_block_size_minus3
         bw.put_ue(0); // log2_diff_max_min_pcm_luma_coding_block_size
         bw.put_bit(true); // pcm_loop_filter_disabled_flag
         // One short-term RPS: the previous picture (delta POC 1, used).
@@ -453,8 +463,10 @@ mod tests {
             let sps = parse_sps(&p.sps_rbsp(), 0).unwrap();
             assert_eq!(sps.log2_ctb_size, ctu.trailing_zeros());
             assert_eq!(sps.log2_min_cb_size, MIN_CB_LOG2);
-            assert_eq!(sps.pcm.log2_min_pcm_cb_size, ctu.trailing_zeros());
-            assert_eq!(sps.pcm.log2_max_pcm_cb_size, ctu.trailing_zeros());
+            // H.265 7.4.3.2 caps the PCM coding block at Min(CtbLog2SizeY, 5).
+            assert_eq!(sps.pcm.log2_min_pcm_cb_size, ctu.trailing_zeros().min(5));
+            assert_eq!(sps.pcm.log2_max_pcm_cb_size, ctu.trailing_zeros().min(5));
+            assert!(sps.pcm.log2_max_pcm_cb_size <= sps.log2_ctb_size.min(5));
         }
         // Only the three HEVC CTB sizes are accepted.
         assert!(EncoderParams::with_ctu_size(64, 48, 8).is_err());
