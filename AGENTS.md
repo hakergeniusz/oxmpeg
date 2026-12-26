@@ -12,12 +12,12 @@ This repo is `hakergeniusz/oxmpeg` (`origin`), a fork of `sharifhsn/wedeo`
 rejected because of 52 conflicts. Integration happens only via pull requests
 to `main` - see Version control below.
 
-Measured state (verified 2026-12-12, see `STATUS.md` for the authoritative table):
+Measured state at HEAD `e2a95517` (2026-12-23), from `STATUS.md`:
 
 | Area | Result |
 |---|---|
 | H.264, four suites combined | 281/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135, JVT-FR-EXT 69/69) |
-| HEVC, native port | 222/227 (native-only via `OXMPEG_DECODER=hevc`; default adapter sweep 190/227) |
+| HEVC, native port | 221/227 (native-only via `OXMPEG_DECODER=hevc`; default adapter sweep 190/227) |
 | VP9 | 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error) |
 | AV1 FATE | 4/4 |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
