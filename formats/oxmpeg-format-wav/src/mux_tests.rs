@@ -1386,3 +1386,108 @@ fn malformed_bext_raw_is_rejected() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn bext_roundtrip_rifx_is_byte_identical() {
+    use crate::test_util::bext_payload;
+
+    fn be_u16(v: u16) -> [u8; 2] {
+        v.to_be_bytes()
+    }
+    fn be_u32(v: u32) -> [u8; 4] {
+        v.to_be_bytes()
+    }
+    fn riff_chunk_be(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&be_u32(payload.len() as u32));
+        out.extend_from_slice(payload);
+        if !payload.len().is_multiple_of(2) {
+            out.push(0);
+        }
+        out
+    }
+    fn find_bext_chunk_be(bytes: &[u8]) -> Option<Vec<u8>> {
+        let pos = bytes.windows(4).position(|w| w == b"bext")?;
+        let size = u32::from_be_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
+        let end = pos + 8 + size + (size & 1);
+        bytes.get(pos..end).map(|s| s.to_vec())
+    }
+
+    let payload = bext_payload();
+    assert!(!payload.len().is_multiple_of(2));
+
+    // Build a RIFX (big-endian) WAV with a bext chunk.
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&be_u16(1)); // PCM
+    fmt.extend_from_slice(&be_u16(2)); // channels
+    fmt.extend_from_slice(&be_u32(48000));
+    fmt.extend_from_slice(&be_u32(192_000));
+    fmt.extend_from_slice(&be_u16(4)); // block align
+    fmt.extend_from_slice(&be_u16(16)); // bits per sample
+
+    let pcm: Vec<u8> = (0..4096u16)
+        .flat_map(|i| {
+            let s = i as i16;
+            let neg = -s;
+            [s.to_be_bytes(), neg.to_be_bytes()].into_iter().flatten()
+        })
+        .collect();
+
+    let fmt_chunk = riff_chunk_be(b"fmt ", &fmt);
+    let mut bext_chunk = riff_chunk_be(b"bext", &payload);
+    // use a non-zero pad byte to prove verbatim preservation (payload is odd)
+    if !payload.len().is_multiple_of(2) {
+        *bext_chunk.last_mut().unwrap() = 0xAB;
+    }
+    let data_chunk = riff_chunk_be(b"data", &pcm);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&fmt_chunk);
+    body.extend_from_slice(&bext_chunk);
+    body.extend_from_slice(&data_chunk);
+
+    let mut src = Vec::new();
+    src.extend_from_slice(b"RIFX");
+    src.extend_from_slice(&be_u32((4 + body.len()) as u32));
+    src.extend_from_slice(b"WAVE");
+    src.extend_from_slice(&body);
+
+    let in_path = temp_path("bext-rifx-in");
+    std::fs::write(&in_path, &src).unwrap();
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.metadata.get("description"), Some("Broadcast test"));
+
+    // The stored raw chunk must be a valid RIFX chunk (BE size field).
+    let raw = crate::decode_hex(header.metadata.get(BEXT_RAW_KEY).unwrap()).unwrap();
+    let raw_size = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    assert_eq!(&raw[..4], b"bext");
+    assert_eq!(raw_size, payload.len());
+    assert_eq!(raw.len(), 8 + raw_size + (raw_size & 1));
+
+    let out_path = temp_path("bext-rifx-out");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file_params(&mut muxer, &out_path, test_params_be(), &demuxed);
+
+    let out = std::fs::read(&out_path).unwrap();
+    let src_bext = find_bext_chunk_be(&src).unwrap();
+    let out_bext = find_bext_chunk_be(&out).unwrap();
+    assert_eq!(out_bext, src_bext);
+    assert_eq!(*out_bext.last().unwrap(), 0xAB);
+
+    // Size field in the output must be big-endian for RIFX.
+    let out_size =
+        u32::from_be_bytes([out_bext[4], out_bext[5], out_bext[6], out_bext[7]]) as usize;
+    assert_eq!(out_size, payload.len());
+
+    let (header2, pcm2) = demux_file(&out_path);
+    assert_eq!(pcm2, pcm);
+    assert_eq!(header2.metadata.get("time_reference"), Some("123456789"));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}

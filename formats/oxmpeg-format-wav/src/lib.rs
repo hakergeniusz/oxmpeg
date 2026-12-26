@@ -341,7 +341,13 @@ impl Muxer for WavMuxer {
             let chunk = decode_hex(raw).ok_or(Error::InvalidData)?;
             let size = chunk
                 .get(4..8)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                .map(|b| {
+                    if self.big_endian {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    } else {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    }
+                })
                 .ok_or(Error::InvalidData)?;
             if chunk.len() < 8 || &chunk[..4] != b"bext" || chunk.len() != 8 + size + (size & 1) {
                 return Err(Error::InvalidData);

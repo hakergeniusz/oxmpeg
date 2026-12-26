@@ -916,11 +916,16 @@ impl Demuxer for WavDemuxer {
                 if payload_size >= BEXT_FIXED_SIZE {
                     parse_bext(payload, &mut metadata);
                 }
-                // Keep the chunk (id, little-endian size, payload and pad
-                // byte) so the muxer can re-emit it losslessly.
+                // Keep the chunk (id, size, payload and pad byte) in the
+                // container's endianness so the muxer can re-emit it losslessly.
                 let mut raw = Vec::with_capacity(8 + blob.len());
                 raw.extend_from_slice(b"bext");
-                raw.extend_from_slice(&(payload_size as u32).to_le_bytes());
+                let size_bytes = if self.big_endian {
+                    (payload_size as u32).to_be_bytes()
+                } else {
+                    (payload_size as u32).to_le_bytes()
+                };
+                raw.extend_from_slice(&size_bytes);
                 raw.extend_from_slice(&blob);
                 metadata.set(BEXT_RAW_KEY, encode_hex(&raw));
             }
