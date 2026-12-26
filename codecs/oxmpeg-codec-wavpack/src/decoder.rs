@@ -205,16 +205,13 @@ fn level_decay(a: i32) -> i32 {
     a.wrapping_add(0x80) >> 8
 }
 
-/// `update_error_limit()` from `wavpack.c`. Returns `false` where the C
-/// version returns `AVERROR_INVALIDDATA` (bitrate accumulator overflow).
+/// `update_error_limit()` from `wavpack.c`. FFmpeg accumulates with plain
+/// unsigned wrapping (`bitrate_acc += bitrate_delta`) and always returns 0.
 fn update_error_limit(ctx: &mut FrameContext) -> bool {
     let mut br = [0i32; 2];
     let mut sl = [0i32; 2];
     for i in 0..=usize::from(ctx.stereo_in) {
         let ch = &mut ctx.ch[i];
-        if ch.bitrate_acc > u32::MAX - ch.bitrate_delta {
-            return false;
-        }
         ch.bitrate_acc = ch.bitrate_acc.wrapping_add(ch.bitrate_delta);
         br[i] = (ch.bitrate_acc >> 16) as i32;
         sl[i] = level_decay(ch.slow_level);
