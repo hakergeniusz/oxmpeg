@@ -1997,6 +1997,11 @@ impl<'a> PPicture<'a> {
         self.f.skip_plane = header.mbskip_plane.clone().ok_or_else(invalid)?;
         self.f.skip_is_raw = header.skip_is_raw;
         self.mc.mspel = header.mspel;
+        // FFmpeg vc1_parse_frame_header_adv() always re-reads RND for
+        // non-skipped pictures; vc1dec.c reapplies the parsed header on a
+        // sliced picture with pic_header_flag set, so MC must use the
+        // reparsed rounding.
+        self.mc.rnd = header.rnd.unwrap_or(false);
         if header.mv_mode == Some(MV_PMODE_INTENSITY_COMP) {
             // The C slice header re-runs INIT_LUT on the last LUTs
             // (chained); rotate_luts stays suppressed for non-first
