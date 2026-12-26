@@ -125,8 +125,21 @@ pub fn quantize_skip(residual: &[i32], qp: i32) -> Vec<i32> {
 
 /// Dequantise one transform-skip block exactly as `oxmpeg-codec-hevc`'s
 /// `decode_residual` does: coefficient dequantisation (flat scaling list),
-/// then the transform-skip `dequant` shift and no inverse transform.
-pub fn reconstruct_skip(levels: &[i32], log2_size: u32, qp: i32, bit_depth: u8) -> Vec<i16> {
+/// the optional 4x4 rotation and the transform-skip `dequant` shift, with no
+/// inverse transform.
+///
+/// `rotation` is the SPS `transform_skip_rotation_enabled_flag` for an intra
+/// block (H.265 8.6.3): an intra 4x4 block swaps coefficient `i` with
+/// `15 - i` for `i < 8` before the transform-skip shift. Both shifts are
+/// pointwise, so rotating the reconstructed residual after them is
+/// equivalent to rotating between them.
+pub fn reconstruct_skip(
+    levels: &[i32],
+    log2_size: u32,
+    qp: i32,
+    bit_depth: u8,
+    rotation: bool,
+) -> Vec<i16> {
     let n = 1usize << log2_size;
     let scale = 16 * i64::from(scale_for_qp(qp));
     let shift = i32::from(bit_depth) + log2_size as i32 - 5;
@@ -140,6 +153,11 @@ pub fn reconstruct_skip(levels: &[i32], log2_size: u32, qp: i32, bit_depth: u8) 
         *dst = v.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
     }
     dequant(&mut coeffs, log2_size as u8, bit_depth).expect("validated block size");
+    if rotation && log2_size == 2 {
+        for i in 0..8 {
+            coeffs.swap(i, 15 - i);
+        }
+    }
     coeffs
 }
 
@@ -238,7 +256,7 @@ mod tests {
         for qp in [8, 26, 40] {
             let residual = [100i32; 256];
             let levels = quantize_skip(&residual, qp);
-            let recon = reconstruct_skip(&levels, 4, qp, 8);
+            let recon = reconstruct_skip(&levels, 4, qp, 8, false);
             let step = f64::from(scale_for_qp(qp)) / 64.0;
             for (i, &v) in recon.iter().enumerate() {
                 assert!(

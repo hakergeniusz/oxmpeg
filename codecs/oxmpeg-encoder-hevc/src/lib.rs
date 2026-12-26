@@ -113,6 +113,13 @@
 //!   `deblock_tc` (-6..=6 div2) pin explicit PPS offsets and turn the
 //!   search off.
 //! - `sao` (default on): enable sample adaptive offset.
+//! - `transform_skip` (default off): let 4x4 residual blocks code their
+//!   residual without the transform (PPS `transform_skip_enabled_flag`); each
+//!   block picks the lower-RD of the two. `transform_skip_rotation` (default
+//!   off) additionally signals the SPS range extension that rotates intra 4x4
+//!   transform-skip residuals by 90 degrees before the transform-skip
+//!   dequantisation (H.265 8.6.3); the encoder applies the same rotation to
+//!   its reconstruction.
 //! - `weighted_pred` (default off): enable weighted prediction. The PPS then
 //!   allows a `pred_weight_table` in P and B slices: each picture estimates
 //!   luma and chroma weights per reference by least squares over its coded
