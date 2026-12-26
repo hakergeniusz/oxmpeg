@@ -727,12 +727,12 @@ fn config_fails_when_linked_pads_have_no_common_format() {
             Box::new(DummyFilter::new(&DUMMY_V0O1, "S").with_formats(&[PixelFormat::Yuv420p])),
         )
         .unwrap();
-    // yuv444p has no oxmpeg-scale conversion from yuv420p, so negotiation
-    // cannot fall back to an auto-inserted converter.
+    // Gray8 has no oxmpeg-scale/dcp mapping, so negotiation cannot fall back
+    // to an auto-inserted converter.
     let sink = g
         .add_node(
             "sink",
-            Box::new(DummyFilter::new(&DUMMY_V1O0, "K").with_formats(&[PixelFormat::Yuv444p])),
+            Box::new(DummyFilter::new(&DUMMY_V1O0, "K").with_formats(&[PixelFormat::Gray8])),
         )
         .unwrap();
     g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
@@ -1879,6 +1879,133 @@ fn even_size_yuvj422p_resizes_to_rgba_preserving_vertical_chroma() {
     assert!(
         mean_adjacent_diff > 100.0,
         "vertical chroma alternation lost to 4:2:0 subsampling: mean adjacent row R diff {mean_adjacent_diff:.3}"
+    );
+}
+
+/// Limited-range 4:4:4 YUV must resize directly (not via 4:2:0 round-trip).
+/// Alternating chroma rows survive 4:4:4 direct resize but would be averaged by
+/// a Yuv420p intermediate. Also confirms limited-range format/range are preserved.
+#[test]
+fn limited_range_yuv444p_resizes_without_420_roundtrip() {
+    fn build_graph(dst_w: u32, dst_h: u32) -> Graph {
+        let mut g = Graph::new();
+        let src = g
+            .add_node(
+                "src",
+                Box::new(
+                    DummyFilter::new(&DUMMY_V0O1, "S")
+                        .with_formats(&[PixelFormat::Yuv444p])
+                        .with_geometry(FilterGeometry::new(16, 16)),
+                ),
+            )
+            .unwrap();
+        let sink = g
+            .add_node(
+                "sink",
+                Box::new(
+                    DummyFilter::new(&DUMMY_V1O0, "K")
+                        .with_formats(&[PixelFormat::Yuv444p])
+                        .with_geometry(FilterGeometry::new(dst_w, dst_h)),
+                ),
+            )
+            .unwrap();
+        g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+        g.config().unwrap();
+        g
+    }
+
+    fn make_frame() -> Frame {
+        let (w, h) = (16usize, 16usize);
+        let y = vec![128u8; w * h];
+        // Alternating chroma rows: 4:2:0 vertical subsampling would average
+        // these to ~120 and destroy the row-to-row alternation.
+        let mut u = vec![0u8; w * h];
+        let mut v = vec![0u8; w * h];
+        for row in 0..h {
+            let (u_val, v_val) = if row % 2 == 0 {
+                (40u8, 200u8)
+            } else {
+                (200u8, 40u8)
+            };
+            for col in 0..w {
+                u[row * w + col] = u_val;
+                v[row * w + col] = v_val;
+            }
+        }
+        let mut frame = Frame::new_video(16, 16, PixelFormat::Yuv444p);
+        if let Some(video) = frame.video_mut() {
+            video.color_range = oxmpeg_core::frame::ColorRange::Mpeg;
+            video.planes = vec![
+                FramePlane {
+                    buffer: Buffer::from_slice(&y),
+                    offset: 0,
+                    linesize: w,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&u),
+                    offset: 0,
+                    linesize: w,
+                },
+                FramePlane {
+                    buffer: Buffer::from_slice(&v),
+                    offset: 0,
+                    linesize: w,
+                },
+            ];
+        }
+        frame
+    }
+
+    // Same-size "resize" (16x16 -> 16x16) must preserve alternating rows.
+    let out = build_graph(16, 16)
+        .process(make_frame())
+        .expect("same-size Yuv444p resize");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Yuv444p);
+    assert_eq!((video.width, video.height), (16, 16));
+    assert_eq!(video.color_range, oxmpeg_core::frame::ColorRange::Mpeg);
+    assert_eq!(video.planes[1].linesize, 16);
+    let u_out = video.planes[1].buffer.data();
+    let row0_mean: f64 = u_out[0..16].iter().map(|&b| b as f64).sum::<f64>() / 16.0;
+    let row1_mean: f64 = u_out[16..32].iter().map(|&b| b as f64).sum::<f64>() / 16.0;
+    assert!(
+        row0_mean < 80.0,
+        "row0 U averaged toward 120 (4:2:0 round-trip?): {row0_mean}"
+    );
+    assert!(
+        row1_mean > 160.0,
+        "row1 U averaged toward 120 (4:2:0 round-trip?): {row1_mean}"
+    );
+
+    // Actual resize (16x16 -> 12x12) must also preserve alternation and format.
+    let out = build_graph(12, 12)
+        .process(make_frame())
+        .expect("Yuv444p resize");
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!(video.format, PixelFormat::Yuv444p);
+    assert_eq!((video.width, video.height), (12, 12));
+    assert_eq!(video.color_range, oxmpeg_core::frame::ColorRange::Mpeg);
+    assert_eq!(video.planes[1].linesize, 12);
+    let u_out = video.planes[1].buffer.data();
+    let row_means: Vec<f64> = (0..12)
+        .map(|row| {
+            u_out[row * 12..row * 12 + 12]
+                .iter()
+                .map(|&b| b as f64)
+                .sum::<f64>()
+                / 12.0
+        })
+        .collect();
+    let mean_adjacent_diff: f64 = row_means
+        .windows(2)
+        .map(|p| (p[0] - p[1]).abs())
+        .sum::<f64>()
+        / (row_means.len() - 1) as f64;
+    assert!(
+        mean_adjacent_diff > 40.0,
+        "vertical chroma alternation lost to 4:2:0 subsampling: mean adjacent row U diff {mean_adjacent_diff:.3}, rows={row_means:?}"
     );
 }
 

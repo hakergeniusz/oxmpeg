@@ -97,7 +97,9 @@ const CONVERTIBLE_PIXEL_FORMATS: &[PixelFormat] = &[
     // counterpart; the range lives in `VideoFrameData::color_range` and is
     // applied by `oxmpeg-scale`'s dcp color space selection.
     PixelFormat::Yuvj420p,
+    PixelFormat::Yuv422p,
     PixelFormat::Yuvj422p,
+    PixelFormat::Yuv444p,
     PixelFormat::Yuvj444p,
     PixelFormat::Nv12,
     PixelFormat::Rgb24,
@@ -343,27 +345,25 @@ impl Filter for ScaleFilter {
                 || !target_h.is_multiple_of(2);
             let can_use_420 =
                 !odd_dims && can_convert_pixel_format(source_format, PixelFormat::Yuv420p);
-            if source_format == PixelFormat::Yuvj422p {
+            if matches!(source_format, PixelFormat::Yuvj422p | PixelFormat::Yuv422p) {
                 // Scale all 4:2:2 frames directly, not just odd dimensions.
                 // The 4:2:0 intermediate rejects odd dimensions, subsamples
-                // vertical chroma on even dimensions, and has no conversion
-                // path back to Yuvj422p. Scaling the 4:2:2 planes directly
-                // (clamping the unpaired chroma column on odd widths) keeps
-                // 4:2:2 chroma intact before converting to `back`.
+                // vertical chroma on even dimensions, and loses chroma on the
+                // way back. Scaling the 4:2:2 planes directly (clamping the
+                // unpaired chroma column on odd widths) keeps 4:2:2 chroma
+                // intact before converting to `back`.
                 frame = scale_planar_422_bilinear(&frame, target_w, target_h)?;
                 let back = self.dst_format.unwrap_or(source_format);
-                if back != PixelFormat::Yuvj422p {
+                if back != source_format {
                     frame = oxmpeg_scale::convert_frame(&frame, back)?;
                 }
-            } else if source_format == PixelFormat::Yuvj444p {
+            } else if matches!(source_format, PixelFormat::Yuvj444p | PixelFormat::Yuv444p) {
                 // Scale 4:4:4 frames directly. The 4:2:0 intermediate subsamples
-                // full-resolution chroma and has no conversion path back to
-                // Yuvj444p, so even-dimension Yuvj444p -> Yuvj444p resizes
-                // failed with Error::InvalidArgument. Scaling 4:4:4 planes keeps
-                // chroma intact before converting to `back`.
+                // full-resolution chroma and loses chroma on the way back, so
+                // even-dimension 4:4:4 resizes must stay in 4:4:4.
                 frame = scale_planar_444_bilinear(&frame, target_w, target_h)?;
                 let back = self.dst_format.unwrap_or(source_format);
-                if back != PixelFormat::Yuvj444p {
+                if back != source_format {
                     frame = oxmpeg_scale::convert_frame(&frame, back)?;
                 }
             } else if source_format != PixelFormat::Yuv420p && can_use_420 {
@@ -453,7 +453,7 @@ fn pick_packed_hub(src: PixelFormat, dst: PixelFormat) -> Result<PixelFormat> {
     Err(Error::InvalidArgument)
 }
 
-/// Bilinear resize for planar 4:2:2 JPEG YUV.
+/// Bilinear resize for planar 4:2:2 YUV (full-range JPEG or limited-range).
 ///
 /// The swscale port in `oxmpeg-filter-scale` only handles planar 8-bit
 /// yuv420p, and the 4:2:0 intermediate rejects odd dimensions. 4:2:2 frames
@@ -461,7 +461,9 @@ fn pick_packed_hub(src: PixelFormat, dst: PixelFormat) -> Result<PixelFormat> {
 /// stays in 4:2:2 without a lossy 4:2:0 round trip.
 fn scale_planar_422_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame> {
     let video = frame.video().ok_or(Error::InvalidData)?;
-    if video.format != PixelFormat::Yuvj422p || video.planes.len() < 3 {
+    if !matches!(video.format, PixelFormat::Yuvj422p | PixelFormat::Yuv422p)
+        || video.planes.len() < 3
+    {
         return Err(Error::InvalidArgument);
     }
     let src_w = video.width as usize;
@@ -547,7 +549,7 @@ fn scale_planar_422_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Fr
         ],
         width: dst_w,
         height: dst_h,
-        format: PixelFormat::Yuvj422p,
+        format: video.format,
         picture_type: video.picture_type,
         color_range: video.color_range,
         color_space: video.color_space,
@@ -565,15 +567,17 @@ fn scale_planar_422_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Fr
     Ok(result)
 }
 
-/// Bilinear resize for planar 4:4:4 JPEG YUV.
+/// Bilinear resize for planar 4:4:4 YUV (full-range JPEG or limited-range).
 ///
 /// Same bilinear kernel as [`scale_planar_422_bilinear`], but chroma is
 /// full-resolution (same dimensions as luma). Scaling stays in 4:4:4 to
 /// avoid the 4:2:0 intermediate, which would both lose vertical chroma
-/// resolution and fail to convert back to `Yuvj444p` (no dcv path).
+/// resolution and fail to convert back.
 fn scale_planar_444_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame> {
     let video = frame.video().ok_or(Error::InvalidData)?;
-    if video.format != PixelFormat::Yuvj444p || video.planes.len() < 3 {
+    if !matches!(video.format, PixelFormat::Yuvj444p | PixelFormat::Yuv444p)
+        || video.planes.len() < 3
+    {
         return Err(Error::InvalidArgument);
     }
     let src_w = video.width as usize;
@@ -657,7 +661,7 @@ fn scale_planar_444_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Fr
         ],
         width: dst_w,
         height: dst_h,
-        format: PixelFormat::Yuvj444p,
+        format: video.format,
         picture_type: video.picture_type,
         color_range: video.color_range,
         color_space: video.color_space,

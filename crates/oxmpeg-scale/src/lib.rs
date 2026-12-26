@@ -123,7 +123,9 @@ pub fn is_supported(src: PixelFormat, dst: PixelFormat) -> bool {
 const DCP_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv420p,
     PixelFormat::Yuvj420p,
+    PixelFormat::Yuv422p,
     PixelFormat::Yuvj422p,
+    PixelFormat::Yuv444p,
     PixelFormat::Yuvj444p,
     PixelFormat::Nv12,
     PixelFormat::Rgb24,
@@ -1428,5 +1430,81 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limited_422p_444p_conversion_paths_and_noop() {
+        // Yuv420p -> Yuv422p / Yuv444p: path must exist and convert_frame must work.
+        for dst in [PixelFormat::Yuv422p, PixelFormat::Yuv444p] {
+            let path = conversion_path(PixelFormat::Yuv420p, dst).expect("path");
+            assert_eq!(*path.first().unwrap(), PixelFormat::Yuv420p);
+            assert_eq!(*path.last().unwrap(), dst);
+
+            let src = make_i420_frame(4, 2, 16, 128, 128);
+            let out = convert_frame(&src, dst).expect("convert");
+            let v = out.video().unwrap();
+            assert_eq!(v.format, dst);
+            assert_eq!((v.width, v.height), (4, 2));
+            assert_eq!(v.planes.len(), 3);
+            // Chroma plane sizes follow destination layout.
+            let chroma_w = if dst == PixelFormat::Yuv422p { 2 } else { 4 };
+            let chroma_h = 2usize;
+            assert!(v.planes[0].buffer.data().len() >= 4 * 2);
+            assert!(v.planes[1].buffer.data().len() >= chroma_w * chroma_h);
+            assert!(v.planes[2].buffer.data().len() >= chroma_w * chroma_h);
+            // Black limited-range luma/chroma stays near neutral/black.
+            assert!(v.planes[0].buffer.data()[0] <= 18);
+            let u = v.planes[1].buffer.data()[0];
+            let vv = v.planes[2].buffer.data()[0];
+            assert!((126..=130).contains(&u), "U={u}");
+            assert!((126..=130).contains(&vv), "V={vv}");
+        }
+
+        // Bgra -> Yuv422p must be reachable via conversion_path/convert_frame.
+        let mut bgra_pixels = Vec::with_capacity(4 * 2 * 4);
+        for _ in 0..(4 * 2) {
+            bgra_pixels.extend_from_slice(&[40, 60, 200, 255]); // B,G,R,A
+        }
+        let mut bgra = Frame::new_video(4, 2, PixelFormat::Bgra);
+        if let Some(video) = bgra.video_mut() {
+            video.planes = vec![FramePlane {
+                buffer: Buffer::from_slice(&bgra_pixels),
+                offset: 0,
+                linesize: 4 * 4,
+            }];
+        }
+        let path =
+            conversion_path(PixelFormat::Bgra, PixelFormat::Yuv422p).expect("bgra->422p path");
+        assert_eq!(*path.last().unwrap(), PixelFormat::Yuv422p);
+        let out = convert_frame(&bgra, PixelFormat::Yuv422p).expect("bgra->422p convert");
+        let v = out.video().unwrap();
+        assert_eq!(v.format, PixelFormat::Yuv422p);
+        assert_eq!((v.width, v.height), (4, 2));
+        assert_eq!(v.planes.len(), 3);
+        assert!(v.planes[1].buffer.data().len() >= 2 * 2);
+
+        // Yuv422p -> Yuvj422p is a same-dcp layout/tag noop: must succeed and
+        // preserve planes/values while changing the format tag.
+        let src422 = make_planar_yuv_frame(PixelFormat::Yuv422p, 4, 2, ColorRange::Mpeg);
+        let path =
+            conversion_path(PixelFormat::Yuv422p, PixelFormat::Yuvj422p).expect("422p->j422p path");
+        assert_eq!(path, vec![PixelFormat::Yuv422p, PixelFormat::Yuvj422p]);
+        let out = convert_frame(&src422, PixelFormat::Yuvj422p).expect("422p->j422p convert");
+        let v = out.video().unwrap();
+        assert_eq!(v.format, PixelFormat::Yuvj422p);
+        assert_eq!((v.width, v.height), (4, 2));
+        assert_eq!(v.planes.len(), 3);
+        let src_v = src422.video().unwrap();
+        for i in 0..3 {
+            assert_eq!(
+                v.planes[i].buffer.data(),
+                src_v.planes[i].buffer.data(),
+                "plane {i} changed"
+            );
+            assert_eq!(
+                v.planes[i].linesize, src_v.planes[i].linesize,
+                "plane {i} linesize"
+            );
+        }
     }
 }
