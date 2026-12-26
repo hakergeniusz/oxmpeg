@@ -124,10 +124,27 @@ jobs:
             *) echo "unexpected FFmpeg version: $version" >&2; exit 1 ;;
           esac
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
+      # The FFmpeg-backed interop assertions skip when the tools are missing,
+      # which is how eight real failures stayed hidden before PR #7 (issue
+      # #40). Fail here with a clear error instead of running a Test job that
+      # silently skips them.
+      - name: Verify FFmpeg toolchain
+        run: |
+          set -euo pipefail
+          for tool in ffmpeg ffprobe; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::$tool is not on PATH; the interop tests would silently skip (issue #40)"
+              exit 1
+            fi
+            "$tool" -version | sed -n '1p'
+          done
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
       - name: Unit & integration tests
+        env:
+          # Turn a missing FFmpeg into a test failure instead of a skip.
+          OXMPEG_REQUIRE_FFMPEG: "1"
         run: cargo nextest run --profile ci
       - name: Upload test results
         if: always()
