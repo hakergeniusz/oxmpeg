@@ -531,8 +531,10 @@ are unaffected.
 **FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
 `ff_convert_lang_to()` (e.g. `en` -> `eng`).
 
-**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
-metadata.
+**Oxmpeg**: Fixed (`fix/asf-language-iso639`): converts the RFC 1766 primary
+tag to ISO 639-2/B via `rfc1766_to_iso639_2` (e.g. `en` -> `eng`), and leaves
+`language` unset when no equivalent exists, matching FFmpeg's `if (iso6392)`
+guard.
 
 ### Attached pictures and ID3 tags in metadata
 
