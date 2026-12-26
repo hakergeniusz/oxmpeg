@@ -9,8 +9,8 @@ One-page index of what Oxmpeg supports, combining the measured numbers in
 
 - **Full tree**: the Decode/Encode columns describe every crate under
   `codecs/`, `formats/` and `adapters/`, whether or not the CLI links it.
-- **CLI registry**: the generated matrix in the
-  [README](README.md#support-matrix) lists only what the shipped
+- **CLI registry**: the generated
+  [support matrix](SUPPORT_MATRIX.md) lists only what the shipped
   `oxmpeg-cli` binary registers (`-formats`, `-decoders`, `-encoders`;
   regenerate with `python3 scripts/gen_support_matrix.py`). It can lag the
   tree, so the live registry output is authoritative for the CLI.
@@ -34,10 +34,10 @@ One-page index of what Oxmpeg supports, combining the measured numbers in
 | MPEG-4 Part 2 | oxideav adapter; no data | oxideav adapter; no data | `mpeg4_oxideav` |
 | VC-1/WMV3 | native, progressive I/BI/P pictures; B pictures, interlaced, slices, intrax8 are unsupported (no frame produced); no data | - | `codecs/oxmpeg-codec-vc1/VC1_M0.md` |
 | MJPEG/JPEG | native baseline + progressive; no data | native baseline (M1, marked † in the matrix) | optimal Huffman tables on encode |
-| PNG | native, **17/17** decode bit-exact vs ffmpeg framemd5 | native encoder with per-row filter heuristic, **17/17** CLI roundtrip | README marks decode †: M1 gaps (APNG after the first image, most colour metadata) |
-| GIF | native decoder (linked by the CLI, absent from the committed matrix) | branch only (`agent/gif-m1`), not in main | - |
+| PNG | native, **17/17** decode bit-exact vs ffmpeg framemd5 | native encoder with per-row filter heuristic, **17/17** CLI roundtrip | the support matrix marks decode †: M1 gaps (APNG after the first image, most colour metadata) |
+| GIF | native decoder | native encoder + GIF muxer | `codecs/oxmpeg-codec-gif`, `formats/oxmpeg-format-gif`; both directions are in the support matrix |
 | WebP | native still + animated decoder; no data | native lossless still encoder (VP8L transforms, colour cache) + muxer | lossy/animated encode not implemented |
-| JPEG XL | header parser only (M1 slice), no full decode | - | not in the README matrix |
+| JPEG XL | header parser only (M1 slice), no full decode | - | not in the support matrix |
 | ProRes | oxideav adapter; no data | oxideav adapter; no data | `prores_oxideav` |
 | FFV1 | oxideav adapter (lossless); no data | oxideav adapter; no data | `ffv1_oxideav` |
 
@@ -48,7 +48,7 @@ One-page index of what Oxmpeg supports, combining the measured numbers in
 | AAC | native AAC-LC/HE-AAC/PS, SNR 139.2-139.4 dB (LC), 135.2 dB (HE), 145.3 dB (PS) vs FFmpeg fixtures; symphonia and oxideav adapters | native AAC-LC encoder (stereo PNS gated on inter-channel coherence); oxideav adapter | residual is float rounding, see `codecs/oxmpeg-codec-aac/README.md` |
 | AC-3 / E-AC-3 | oxideav adapter; no data | oxideav adapter; no data | raw ac3/eac3 demux+mux; E-AC-3 dependent-substream merge in the parser |
 | FLAC | native decoder + symphonia adapter; no data | native encoder M1: fixed/LPC subframes, no exhaustive search | FATE `fate_codec_flac_native.rs` |
-| MP1/MP2/MP3 | symphonia adapter; no data | native MP2 (`mp2_native`) and MP3 (`mp3_native`: MPEG-1 CBR, long blocks, mono/stereo) | `mp3_native` is linked by the CLI but missing from the committed README matrix - regenerate it |
+| MP1/MP2/MP3 | symphonia adapter; no data | native MP2 (`mp2_native`) and MP3 (`mp3_native`: MPEG-1 CBR, long blocks, mono/stereo) | both native encoders are in the support matrix |
 | Opus | rusty-opus adapter; SILK RFC vectors bit-exact with libopus, CELT/hybrid f32 136-161 dB SNR | rusty-opus adapter: CBR/VBR/CVBR, FEC, DTX, mapping-family-1 multistream (3-8 ch) | resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
 | Vorbis | native decoder + symphonia adapter; no data | vorbis-enc (aoTuV) adapter; no data | FATE decode and encode tests |
 | WavPack | symphonia adapter; no data | - | - |
@@ -91,8 +91,8 @@ One-page index of what Oxmpeg supports, combining the measured numbers in
 | Raw video | H.264/HEVC/MJPEG demux only; rawvideo demux+mux | - | - |
 | PNG/WebP image | yes | yes | - |
 | Subtitle | SRT yes | SRT yes, ASS and WebVTT yes | - |
-| CAF | native demux crate linked by the CLI | - | the committed README matrix currently lists only `caf_symphonia` |
+| CAF | native demux crate linked by the CLI | - | `caf` and `caf_symphonia` are both in the support matrix |
 
-Sources: the documents linked above plus the generated README matrix. For
+Sources: the documents linked above plus the generated support matrix. For
 per-codec detail read the linked doc instead of expanding this page; for
 FFmpeg behavioural differences see [DIVERGENCES.md](DIVERGENCES.md).
