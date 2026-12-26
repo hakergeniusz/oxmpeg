@@ -301,7 +301,9 @@ const FLV_CODECID_AAC: u8 = 10 << 4;
 fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
     let mut starts = Vec::new();
     let mut i = 0usize;
-    while i + 3 <= data.len() {
+    // Match ff_nal_find_startcode(): scan while i < end - 3, so a start code
+    // at the final three bytes is not considered a match.
+    while i + 3 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             starts.push(i + 3);
             i += 3;
@@ -325,12 +327,13 @@ fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Find the next Annex B start code at or after `from`; returns `data.len()`
-/// when there is none. Mirrors `ff_nal_find_startcode()` (libavformat/nal.c);
-/// the optional leading zero of a 4-byte start code is handled by the caller's
-/// trailing-zero trimming.
+/// when there is none. Mirrors `ff_nal_find_startcode()` (libavformat/nal.c):
+/// scans while `p < end - 3`, so a 3-byte start code occupying only the last
+/// three bytes of the buffer is not a match. The optional leading zero of a
+/// 4-byte start code is handled by the caller's trailing-zero trimming.
 fn find_startcode(data: &[u8], from: usize) -> usize {
     let mut p = from;
-    while p + 2 < data.len() {
+    while p + 3 < data.len() {
         if data[p] == 0 && data[p + 1] == 0 && data[p + 2] == 1 {
             return p;
         }
@@ -1623,6 +1626,31 @@ mod tests {
         );
         // No start code: the C helper produces nothing.
         assert!(annexb_to_mp4(&[0x26, 0x01, 0xaa]).is_empty());
+    }
+
+    #[test]
+    fn find_startcode_ignores_trailing_three_byte_sequence() {
+        // FFmpeg's ff_nal_find_startcode() scans while p < end - 3, so a
+        // 00 00 01 sequence that occupies only the last three bytes is not a
+        // match (there is no room for a NAL payload after the start code).
+        assert_eq!(find_startcode(&[0x00, 0x00, 0x01], 0), 3);
+        assert_eq!(find_startcode(&[0x26, 0x00, 0x00, 0x01], 0), 4);
+        assert!(annexb_to_mp4(&[0x00, 0x00, 0x01]).is_empty());
+        assert!(annexb_to_mp4(&[0x26, 0x00, 0x00, 0x01]).is_empty());
+
+        // A start code followed by payload is still found.
+        assert_eq!(find_startcode(&[0x00, 0x00, 0x01, 0x40], 0), 0);
+        assert_eq!(find_startcode(&[0xaa, 0x00, 0x00, 0x01, 0x40], 0), 1);
+    }
+
+    #[test]
+    fn annexb_units_ignores_trailing_three_byte_sequence() {
+        // Same ff_nal_find_startcode() boundary as find_startcode.
+        assert!(annexb_units(&[0x00, 0x00, 0x01]).is_empty());
+        assert!(annexb_units(&[0x26, 0x00, 0x00, 0x01]).is_empty());
+        // Valid start code with payload is still found.
+        let units = annexb_units(&[0x00, 0x00, 0x01, 0x67, 0x42]);
+        assert_eq!(units, vec![(3, 5)]);
     }
 
     #[test]

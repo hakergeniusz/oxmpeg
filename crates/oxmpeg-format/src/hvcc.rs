@@ -400,4 +400,85 @@ mod tests {
         assert!(hvcc.windows(vps.len()).any(|w| w == vps));
         assert!(hvcc.windows(sps.len()).any(|w| w == sps));
     }
+
+    #[test]
+    fn hvcc_array_completeness_flv_vs_hvc1() {
+        // FFmpeg flvenc.c calls ff_isom_write_hvcc(..., 0, s) so FLV gets
+        // array_completeness=0 (0x20/0x21/0x22). hvc1 sample entries use
+        // array_completeness=1 (0xA0/0xA1/0xA2).
+        let mut w = BitWriter::new();
+        w.push(0, 4); // sps_video_parameter_set_id
+        w.push(0, 3); // sps_max_sub_layers_minus1
+        w.push(1, 1); // sps_temporal_id_nesting_flag
+        w.push(0, 2); // general_profile_space
+        w.push(0, 1); // general_tier_flag
+        w.push(1, 5); // general_profile_idc = 1 (Main)
+        w.push(0x6000_0000, 32); // compat flags
+        w.push(0, 48); // constraint flags
+        w.push(30, 8); // general_level_idc = 30
+        w.push_ue(0); // sps_seq_parameter_set_id
+        w.push_ue(1); // chroma_format_idc = 1 (4:2:0)
+        w.push_ue(320); // pic_width_in_luma_samples
+        w.push_ue(240); // pic_height_in_luma_samples
+        w.push(0, 1); // conformance_window_flag
+        w.push_ue(0); // bit_depth_luma_minus8
+        w.push_ue(0); // bit_depth_chroma_minus8
+        let sps_rbsp = w.finish();
+
+        let mut sps = vec![0x42, 0x01]; // NAL header (type 33)
+        sps.extend_from_slice(&sps_rbsp);
+        let vps = [0x40, 0x01, 0xaa, 0xbb]; // type 32
+        let pps = [0x44, 0x01, 0xcc]; // type 34
+
+        let mut annex_b = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..]] {
+            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+            annex_b.extend_from_slice(nal);
+        }
+
+        let hvcc_flv = build_hvcc(&annex_b, false).unwrap();
+        let hvcc_hvc1 = build_hvcc(&annex_b, true).unwrap();
+
+        // Both have 3 arrays (VPS/SPS/PPS) starting at byte 22 (numArrays).
+        assert_eq!(hvcc_flv[22], 3);
+        assert_eq!(hvcc_hvc1[22], 3);
+
+        // First array header: array_completeness(1) | reserved(1) | nal_unit_type(6).
+        // VPS (32)
+        assert_eq!(
+            hvcc_flv[23], 0x20,
+            "FLV/ps_array_completeness=0 must produce array_completeness=0 for VPS"
+        );
+        assert_eq!(
+            hvcc_hvc1[23], 0xA0,
+            "hvc1/ps_array_completeness=1 must produce array_completeness=1 for VPS"
+        );
+
+        // Walk to SPS and PPS array headers to check them too.
+        let sps_array_off = 23 + 3 + 2 + vps.len();
+        assert_eq!(
+            hvcc_flv[sps_array_off], 0x21,
+            "FLV SPS array_completeness must be 0"
+        );
+        assert_eq!(
+            hvcc_hvc1[sps_array_off], 0xA1,
+            "hvc1 SPS array_completeness must be 1"
+        );
+        let pps_array_off = sps_array_off + 3 + 2 + sps.len();
+        assert_eq!(
+            hvcc_flv[pps_array_off], 0x22,
+            "FLV PPS array_completeness must be 0"
+        );
+        assert_eq!(
+            hvcc_hvc1[pps_array_off], 0xA2,
+            "hvc1 PPS array_completeness must be 1"
+        );
+
+        // Everything except the three array header bytes must be identical.
+        let mut expected_flv = hvcc_hvc1.clone();
+        for off in [23, sps_array_off, pps_array_off] {
+            expected_flv[off] &= 0x3f; // clear array_completeness bit
+        }
+        assert_eq!(hvcc_flv, expected_flv);
+    }
 }
