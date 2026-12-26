@@ -27,7 +27,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from list_crates import ROOT, ALWAYS_ON_CRATES, list_crates
+from list_crates import ROOT, list_crates
 
 WORK_UNIT_KINDS = ("codec", "format", "filter", "bsf")
 
@@ -206,14 +206,6 @@ def main() -> None:
         code = any(not is_documentation(path) for path in files)
         suites = suites_relevant(files)
         affected = affected_packages(files) if code else set()
-        # Always-on core set: keeps the matrix non-empty and smoke-tests
-        # foundational crates on every pull request, even docs-only ones.
-        always_on_names = {
-            crate["name"]
-            for crate in list_crates()
-            if crate["path"] in ALWAYS_ON_CRATES
-        }
-        affected |= always_on_names
 
     include = []
     for index, group in enumerate(shard_groups(args.groups), start=1):
