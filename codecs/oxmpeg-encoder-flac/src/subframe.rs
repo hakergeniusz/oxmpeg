@@ -5,10 +5,13 @@
 //! FFmpeg reference: `libavcodec/flacenc.c` (`encode_residual_ch`,
 //! `encode_residual_fixed`, `lpc_encode_with_residual_limit`,
 //! `find_subframe_rice_params`, `calc_rice_params`,
-//! `remove_wasted_bits`, `estimate_stereo_mode`, `write_subframes`)
-//! and `libavcodec/golomb.h` (`set_sr_golomb_flac`).
+//! `remove_wasted_bits`, `write_subframes`) and
+//! `libavcodec/golomb.h` (`set_sr_golomb_flac`).
 //!
 //! Deviations from FFmpeg, all bit-lossless:
+//! - The stereo channel assignment is chosen by each candidate's
+//!   exact subframe bits instead of `estimate_stereo_mode`'s
+//!   second-order-residual estimate (see `FlacEncoder::decorrelate`).
 //! - Rice parameters are always searched exactly (near-optimal is
 //!   FFmpeg's default; exact search only changes which valid Rice
 //!   parameter is written and can pick the escape code).
@@ -525,61 +528,23 @@ fn write_rice(w: &mut BitWriter, value: i32, k: u32) {
     }
 }
 
-/// FFmpeg's `find_optimal_param` approximation, used only by the
-/// stereo-mode estimate.
-fn find_optimal_param(sum: u64, n: usize, max_param: u32) -> u32 {
-    let n = n as u64;
-    if sum <= n >> 1 {
-        return 0;
-    }
-    let sum2 = sum - (n >> 1);
-    let ratio = (sum2 / n).min(i32::MAX as u64) as u32;
-    let k = if ratio == 0 {
+/// Plan one channel: strip wasted bits (the 33 bps side path collects
+/// none) and run [`plan`]. Returns the shifted samples the plan was
+/// scored on and the plan itself.
+pub fn plan_channel(
+    samples: &[i64],
+    obits: u32,
+    opts: &SubframeOptions,
+    verbatim_only: bool,
+) -> (Vec<i64>, Plan) {
+    let wasted = if obits == 33 {
         0
     } else {
-        31 - ratio.leading_zeros()
+        wasted_bits(samples, obits)
     };
-    k.min(max_param)
-}
-
-fn rice_encode_count(sum: u64, n: usize, k: u32) -> u64 {
-    let n = n as u64;
-    n * (k as u64 + 1) + ((sum.saturating_sub(n >> 1)) >> k)
-}
-
-/// Estimate the stereo decorrelation mode from second-order residual
-/// magnitudes, mirroring `estimate_stereo_mode`. Returns 0
-/// (independent), 1 (left/side), 2 (right/side) or 3 (mid/side).
-pub fn estimate_stereo_mode(left: &[i64], right: &[i64], max_rice_param: u32) -> u32 {
-    let n = left.len();
-    let mut sum = [0u64; 4];
-    for i in 2..n {
-        let lt = left[i] - 2 * left[i - 1] + left[i - 2];
-        let rt = right[i] - 2 * right[i - 1] + right[i - 2];
-        sum[0] += lt.unsigned_abs();
-        sum[1] += rt.unsigned_abs();
-        sum[2] += ((lt + rt) >> 1).unsigned_abs();
-        sum[3] += (lt - rt).unsigned_abs();
-    }
-    let mut bits = [0u64; 4];
-    for i in 0..4 {
-        let k = find_optimal_param(2 * sum[i], n, max_rice_param);
-        bits[i] = rice_encode_count(2 * sum[i], n, k);
-    }
-    // Scores in FFmpeg order: indep, left/side, right/side, mid/side.
-    let score = [
-        bits[0] + bits[1],
-        bits[0] + bits[3],
-        bits[1] + bits[3],
-        bits[2] + bits[3],
-    ];
-    let mut best = 0usize;
-    for mode in 1..4 {
-        if score[mode] < score[best] {
-            best = mode;
-        }
-    }
-    best as u32
+    let shifted = shift_samples(samples, wasted);
+    let plan = plan(&shifted, obits - wasted, wasted, opts, verbatim_only);
+    (shifted, plan)
 }
 
 #[cfg(test)]
@@ -718,13 +683,21 @@ mod tests {
     }
 
     #[test]
-    fn stereo_estimate_prefers_mid_side_for_correlated() {
-        let left: Vec<i64> = (0..256).map(|i| (i * i % 97) as i64 * 10 - 480).collect();
-        // Identical channels: modes 1/2/3 tie (zero side channel);
-        // FFmpeg's strict-< scan keeps the first minimum, mode 1.
-        assert_eq!(estimate_stereo_mode(&left, &left, 14), 1);
-        // Negated channels: the mid channel is all zero, so mid/side wins.
-        let neg: Vec<i64> = left.iter().map(|v| -v).collect();
-        assert_eq!(estimate_stereo_mode(&left, &neg, 14), 3);
+    fn plan_channel_strips_wasted_bits() {
+        let opts = SubframeOptions {
+            lpc_type: LpcType::Fixed,
+            min_order: 0,
+            max_order: 4,
+            min_partition: 0,
+            max_partition: 0,
+            coeff_precision: 15,
+        };
+        let samples: Vec<i64> = (0..64).map(|i| (i as i64 - 32) * 16).collect();
+        let (shifted, plan) = plan_channel(&samples, 16, &opts, false);
+        assert_eq!(plan.wasted, 4);
+        assert_eq!(shifted[0], -32);
+        // The 33 bps side path never collects wasted bits.
+        let (_, plan) = plan_channel(&samples, 33, &opts, false);
+        assert_eq!(plan.wasted, 0);
     }
 }

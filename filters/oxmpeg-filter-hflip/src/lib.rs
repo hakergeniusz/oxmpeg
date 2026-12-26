@@ -107,6 +107,14 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         PixelFormat::Argb | PixelFormat::Rgba | PixelFormat::Abgr | PixelFormat::Bgra => {
             FormatInfo::new([4, 0, 0, 0], 0, 0)
         }
+        // Packed 32-bit RGB with a padding byte: 0RGB, RGB0, 0BGR, BGR0.
+        PixelFormat::Xrgb | PixelFormat::Rgbx | PixelFormat::Xbgr | PixelFormat::Bgrx => {
+            FormatInfo::new([4, 0, 0, 0], 0, 0)
+        }
+        // Packed 16-bit RGB: RGB565, RGB555, RGB444.
+        PixelFormat::Rgb565 | PixelFormat::Rgb555 | PixelFormat::Rgb444 => {
+            FormatInfo::new([2, 0, 0, 0], 0, 0)
+        }
         // Packed 48-bit RGB (step 6).
         PixelFormat::Rgb48be | PixelFormat::Rgb48le => FormatInfo::new([6, 0, 0, 0], 0, 0),
         // 16-bit single plane (step 2); endianness is irrelevant because the

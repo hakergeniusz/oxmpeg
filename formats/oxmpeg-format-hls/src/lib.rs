@@ -13,7 +13,29 @@
 //!
 //! Supported options: `hls_time` (seconds, default 2) and
 //! `hls_segment_filename` (a `%d`-style pattern).
+//!
+//! The same crate also provides the Apple HTTP Live Streaming demuxer,
+//! ported from FFmpeg's `libavformat/hls.c` (RFC 8216): the playlist is
+//! parsed into variants or segments, the first variant of a Master Playlist
+//! is followed, and each Media Playlist segment is opened in order through the
+//! registered protocols and demuxed as one continuous stream.
+//!
+//! Layout:
+//!  - `playlist.rs` - playlist text parsing, tags and relative URL resolution
+//!  - `demuxer.rs` - segment sequencing, stream mapping, timestamp stitching
 
+mod demuxer;
+mod playlist;
+
+// Link the MPEG-TS demuxer registration: HLS segments are usually TS and are
+// demuxed through the format registry.
+use oxmpeg_format_mpegts_demux as _;
+
+pub use demuxer::HlsDemuxer;
+pub use playlist::{
+    AV_TIME_BASE, InitSection, KeyInfo, KeyMethod, MasterPlaylist, MediaPlaylist, ParsedPlaylist,
+    PlaylistType, Rendition, Segment, Variant, parse_playlist, resolve_url,
+};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -37,8 +59,8 @@ const DEFAULT_SEGMENT_FILENAME: &str = "segment_%03d.ts";
 /// Version 3 is the first playlist version that allows float `EXTINF`
 /// durations, which this muxer writes (FFmpeg without `HLS_ROUND_DURATIONS`).
 const PLAYLIST_VERSION: u32 = 3;
-const AV_TIME_BASE: i32 = 1_000_000;
-const TIME_BASE_US: Rational = Rational::new(1, AV_TIME_BASE);
+const AV_TIME_BASE_I32: i32 = 1_000_000;
+const TIME_BASE_US: Rational = Rational::new(1, AV_TIME_BASE_I32);
 
 /// One `#EXTINF` entry of the media playlist.
 struct PlaylistEntry {
@@ -180,7 +202,7 @@ impl HlsMuxer {
         // packets arrive in decode order, so their maximum PTS is not a
         // reliable segment boundary.
         let end_us = end_us.max(segment.start_us);
-        let duration = (end_us - segment.start_us) as f64 / AV_TIME_BASE as f64;
+        let duration = (end_us - segment.start_us) as f64 / AV_TIME_BASE_I32 as f64;
         debug!(
             filename = segment.filename,
             duration,
@@ -310,7 +332,7 @@ impl Muxer for HlsMuxer {
                     && stream_index == self.reference_stream
                     && (media_type != MediaType::Video || is_key)
                     && pts_us > segment.start_us
-                    && (pts_us - segment.start_us) as f64 >= self.hls_time * AV_TIME_BASE as f64
+                    && (pts_us - segment.start_us) as f64 >= self.hls_time * AV_TIME_BASE_I32 as f64
             };
             if split {
                 self.close_segment(io, pts_us)?;

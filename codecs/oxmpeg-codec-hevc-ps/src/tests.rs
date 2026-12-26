@@ -111,6 +111,11 @@ fn make_vps() -> Vec<u8> {
 /// Build an SPS. `vui` selects a minimal VUI block; `scaling` selects a
 /// default (all-copy) scaling list block.
 fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
+    make_sps_dims(64, 64, vui, scaling, rps)
+}
+
+/// Build an SPS with an explicit luma picture size in samples.
+fn make_sps_dims(width: u32, height: u32, vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.bits(0, 4); // sps_video_parameter_set_id
     w.bits(0, 3); // sps_max_sub_layers_minus1
@@ -118,8 +123,8 @@ fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     write_ptl(&mut w);
     w.ue(0); // sps_seq_parameter_set_id
     w.ue(1); // chroma_format_idc = 4:2:0
-    w.ue(64); // pic_width_in_luma_samples
-    w.ue(64); // pic_height_in_luma_samples
+    w.ue(width); // pic_width_in_luma_samples
+    w.ue(height); // pic_height_in_luma_samples
     w.flag(false); // conformance_window_flag
     w.ue(0); // bit_depth_luma_minus8
     w.ue(0); // bit_depth_chroma_minus8
@@ -184,7 +189,22 @@ fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     w.finish()
 }
 
+/// Tile syntax for [`make_pps_with`].
+struct TileConfig {
+    num_columns_minus1: u32,
+    num_rows_minus1: u32,
+    uniform_spacing: bool,
+    /// `column_width_minus1` values for the non-last columns (non-uniform only).
+    column_width_minus1: Vec<u32>,
+    /// `row_height_minus1` values for the non-last rows (non-uniform only).
+    row_height_minus1: Vec<u32>,
+}
+
 fn make_pps() -> Vec<u8> {
+    make_pps_with(None, false)
+}
+
+fn make_pps_with(tiles: Option<&TileConfig>, scaling: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.ue(0); // pps_pic_parameter_set_id
     w.ue(0); // pps_seq_parameter_set_id
@@ -205,15 +225,32 @@ fn make_pps() -> Vec<u8> {
     w.flag(false); // weighted_pred_flag
     w.flag(false); // weighted_bipred_flag
     w.flag(false); // transquant_bypass_enabled_flag
-    w.flag(false); // tiles_enabled_flag
+    w.flag(tiles.is_some()); // tiles_enabled_flag
     w.flag(false); // entropy_coding_sync_enabled_flag
+    if let Some(t) = tiles {
+        w.ue(t.num_columns_minus1);
+        w.ue(t.num_rows_minus1);
+        w.flag(t.uniform_spacing);
+        if !t.uniform_spacing {
+            for &cw in &t.column_width_minus1 {
+                w.ue(cw);
+            }
+            for &rh in &t.row_height_minus1 {
+                w.ue(rh);
+            }
+        }
+        w.flag(true); // loop_filter_across_tiles_enabled_flag
+    }
     w.flag(true); // pps_loop_filter_across_slices_enabled_flag
     w.flag(true); // deblocking_filter_control_present_flag
     w.flag(true); // pps_deblocking_filter_override_enabled_flag
     w.flag(false); // pps_deblocking_filter_disabled_flag
     w.se(0); // pps_beta_offset_div2
     w.se(0); // pps_tc_offset_div2
-    w.flag(false); // pps_scaling_list_data_present_flag
+    w.flag(scaling); // pps_scaling_list_data_present_flag
+    if scaling {
+        write_scaling_list_data(&mut w, |w, _, _| write_scaling_default(w));
+    }
     w.flag(false); // lists_modification_present_flag
     w.ue(0); // log2_parallel_merge_level_minus2
     w.flag(false); // slice_segment_header_extension_present_flag
@@ -339,6 +376,69 @@ fn pps_roundtrip_and_tile_tables() {
 }
 
 #[test]
+fn pps_tile_scan_mapping() {
+    // 320x256 with 64x64 CTBs -> 5x4 CTBs. 2 tile columns, 3 tile rows,
+    // uniform spacing: column_width = [2, 3], row_height = [1, 1, 2].
+    let sps = parse_sps(&make_sps_dims(320, 256, false, false, false), 0).unwrap();
+    assert_eq!((sps.ctb_width, sps.ctb_height), (5, 4));
+    let cfg = TileConfig {
+        num_columns_minus1: 1,
+        num_rows_minus1: 2,
+        uniform_spacing: true,
+        column_width_minus1: Vec::new(),
+        row_height_minus1: Vec::new(),
+    };
+    let pps = parse_pps(&make_pps_with(Some(&cfg), false), &sps).unwrap();
+    assert_eq!(pps.column_width, vec![2, 3]);
+    assert_eq!(pps.row_height, vec![1, 1, 2]);
+    assert_eq!(pps.tile.col_bd, vec![0, 2, 5]);
+    assert_eq!(pps.tile.row_bd, vec![0, 1, 2, 4]);
+    // FFmpeg setup_pps(): val = sum_{i<tx} row_height[ty]*column_width[i]
+    //                    + sum_{i<ty} ctb_width*row_height[i]
+    //                    + (tb_y - row_bd[ty])*column_width[tx] + tb_x - col_bd[tx]
+    let rs_to_ts = vec![
+        0, 1, 2, 3, 4, // row 0
+        5, 6, 7, 8, 9, // row 1
+        10, 11, 14, 15, 16, // row 2
+        12, 13, 17, 18, 19, // row 3
+    ];
+    assert_eq!(pps.tile.ctb_addr_rs_to_ts, rs_to_ts);
+    let mut ts_to_rs = vec![0; rs_to_ts.len()];
+    for (rs, &ts) in rs_to_ts.iter().enumerate() {
+        ts_to_rs[ts as usize] = rs as i32;
+    }
+    assert_eq!(pps.tile.ctb_addr_ts_to_rs, ts_to_rs);
+    // tile ids in tile-grid order (row-major over tiles), indexed by ts.
+    assert_eq!(
+        pps.tile.tile_id,
+        vec![0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5]
+    );
+
+    // Non-uniform spacing: first column 1 CTB wide, first row 3 CTBs high.
+    let cfg = TileConfig {
+        num_columns_minus1: 1,
+        num_rows_minus1: 1,
+        uniform_spacing: false,
+        column_width_minus1: vec![0],
+        row_height_minus1: vec![2],
+    };
+    let pps = parse_pps(&make_pps_with(Some(&cfg), false), &sps).unwrap();
+    assert_eq!(pps.column_width, vec![1, 4]);
+    assert_eq!(pps.row_height, vec![3, 1]);
+    assert_eq!(pps.tile.col_bd, vec![0, 1, 5]);
+    assert_eq!(pps.tile.row_bd, vec![0, 3, 4]);
+    assert_eq!(
+        pps.tile.ctb_addr_rs_to_ts,
+        vec![
+            0, 3, 4, 5, 6, //
+            1, 7, 8, 9, 10, //
+            2, 11, 12, 13, 14, //
+            15, 16, 17, 18, 19,
+        ]
+    );
+}
+
+#[test]
 fn slice_header_roundtrip() {
     let sps = parse_sps(&make_sps(false, false, false), 0).unwrap();
     let pps = parse_pps(&make_pps(), &sps).unwrap();
@@ -450,4 +550,237 @@ fn stream_info_probe_fills_geometry_from_packet() {
     assert_eq!(params.width, 64);
     assert_eq!(params.height, 64);
     assert_eq!(params.pixel_format, PixelFormat::Yuv420p);
+}
+
+// ---------------------------------------------------------------------------
+// scaling_list_data() coverage
+// ---------------------------------------------------------------------------
+
+use crate::scaling::{DEFAULT_SCALING_LIST_INTER, DEFAULT_SCALING_LIST_INTRA};
+use crate::{BitReader, ScalingList, parse_scaling_list_data, scaling_list_defaults};
+
+/// One list in the "default" form: `scaling_list_pred_mode_flag = 0` with
+/// `scaling_list_pred_matrix_id_delta = 0` (keep the defaults).
+fn write_scaling_default(w: &mut BitWriter) {
+    w.flag(false);
+    w.ue(0);
+}
+
+/// One list in the copy form: `pred_mode_flag = 0` with a non-zero
+/// `scaling_list_pred_matrix_id_delta`.
+fn write_scaling_copy(w: &mut BitWriter, delta: u32) {
+    w.flag(false);
+    w.ue(delta);
+}
+
+/// One list in the explicit form. `dc_minus8` is only coded for 16x16/32x32
+/// lists; `deltas` are the AC delta coefficients in diagonal-scan order.
+fn write_scaling_explicit(w: &mut BitWriter, dc_minus8: Option<i32>, deltas: &[i32]) {
+    w.flag(true);
+    if let Some(dc) = dc_minus8 {
+        w.se(dc);
+    }
+    for &d in deltas {
+        w.se(d);
+    }
+}
+
+/// Write a full `scaling_list_data()` block, calling `list` for every coded
+/// (size_id, matrix_id) pair (matrix_id steps by 3 for 32x32 lists).
+fn write_scaling_list_data(w: &mut BitWriter, mut list: impl FnMut(&mut BitWriter, usize, usize)) {
+    for size_id in 0..4 {
+        let step = if size_id == 3 { 3 } else { 1 };
+        let mut matrix_id = 0;
+        while matrix_id < 6 {
+            list(w, size_id, matrix_id);
+            matrix_id += step;
+        }
+    }
+}
+
+/// Parse a scaling_list_data() block written by `list` on top of the defaults.
+fn parse_scaling_block(
+    chroma_format_idc: u32,
+    list: impl FnMut(&mut BitWriter, usize, usize),
+) -> oxmpeg_core::Result<ScalingList> {
+    let mut w = BitWriter::new();
+    write_scaling_list_data(&mut w, list);
+    let rbsp = w.finish();
+    let mut br = BitReader::new(&rbsp);
+    let mut sl = scaling_list_defaults();
+    parse_scaling_list_data(&mut br, &mut sl, chroma_format_idc)?;
+    Ok(sl)
+}
+
+#[test]
+fn scaling_list_defaults_match_ps_c() {
+    let sl = scaling_list_defaults();
+    for matrix in 0..6 {
+        assert_eq!(sl.sl[0][matrix][..16], [16u8; 16], "4x4 matrix {matrix}");
+        for size_id in 1..4 {
+            let expected = if matrix < 3 {
+                DEFAULT_SCALING_LIST_INTRA
+            } else {
+                DEFAULT_SCALING_LIST_INTER
+            };
+            assert_eq!(
+                sl.sl[size_id][matrix], expected,
+                "size_id={size_id} matrix={matrix}"
+            );
+        }
+    }
+    assert_eq!(sl.sl_dc, [[16; 6], [16; 6]]);
+}
+
+#[test]
+fn scaling_list_explicit_4x4_uses_diagonal_scan_order() {
+    // FFmpeg's 4x4 diagonal scan starts at (0,0) then (0,1), i.e. stored
+    // positions 0 and 4. The first two deltas move 8 -> 9 -> 8; every later
+    // position keeps 8.
+    let mut deltas = [0i32; 16];
+    deltas[0] = 1;
+    deltas[1] = -1;
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| {
+        if size_id == 0 && matrix_id == 0 {
+            write_scaling_explicit(w, None, &deltas);
+        } else {
+            write_scaling_default(w);
+        }
+    })
+    .unwrap();
+    assert_eq!(sl.sl[0][0][0], 9);
+    assert_eq!(sl.sl[0][0][4], 8);
+    for (i, &v) in sl.sl[0][0][..16].iter().enumerate().skip(1) {
+        assert_eq!(v, 8, "4x4 position {i}");
+    }
+}
+
+#[test]
+fn scaling_list_explicit_8x8_uses_diagonal_scan_order() {
+    // 8x8 scan starts at (0,0) then (0,1): stored positions 0 then 8.
+    let mut deltas = [0i32; 64];
+    deltas[0] = 1;
+    deltas[1] = -1;
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| {
+        if size_id == 1 && matrix_id == 0 {
+            write_scaling_explicit(w, None, &deltas);
+        } else {
+            write_scaling_default(w);
+        }
+    })
+    .unwrap();
+    assert_eq!(sl.sl[1][0][0], 9);
+    assert_eq!(sl.sl[1][0][8], 8);
+    for (i, &v) in sl.sl[1][0].iter().enumerate().skip(1) {
+        assert_eq!(v, 8, "8x8 position {i}");
+    }
+}
+
+#[test]
+fn scaling_list_dc_coefficient_and_copy_delta() {
+    // 16x16 matrix 0 explicit with DC minus 8 = 3 (next_coef starts at 11);
+    // matrix 1 copies matrix 0 through scaling_list_pred_matrix_id_delta.
+    let deltas = [0i32; 64];
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| match (size_id, matrix_id) {
+        (2, 0) => write_scaling_explicit(w, Some(3), &deltas),
+        (2, 1) => write_scaling_copy(w, 1),
+        _ => write_scaling_default(w),
+    })
+    .unwrap();
+    assert_eq!(sl.sl_dc[0][0], 11);
+    assert_eq!(sl.sl_dc[0][1], 11);
+    assert_eq!(sl.sl[2][0], [11u8; 64]);
+    assert_eq!(sl.sl[2][1], [11u8; 64]);
+}
+
+#[test]
+fn scaling_list_32x32_copy_delta_is_multiplied_by_matrix_step() {
+    // Only 32x32 matrices 0 and 3 are coded; a copy delta of 1 becomes 3, so
+    // matrix 3 copies matrix 0 (including its DC coefficient).
+    let deltas = [0i32; 64];
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| match (size_id, matrix_id) {
+        (3, 0) => write_scaling_explicit(w, Some(5), &deltas),
+        (3, 3) => write_scaling_copy(w, 1),
+        _ => write_scaling_default(w),
+    })
+    .unwrap();
+    assert_eq!(sl.sl_dc[1][0], 13);
+    assert_eq!(sl.sl_dc[1][3], 13);
+    assert_eq!(sl.sl[3][0], [13u8; 64]);
+    assert_eq!(sl.sl[3][3], [13u8; 64]);
+}
+
+#[test]
+fn scaling_list_copy_delta_past_matrix_zero_is_rejected() {
+    // matrix_id 0 with a non-zero delta would index before the array.
+    let result = parse_scaling_block(1, |w, size_id, matrix_id| {
+        if size_id == 0 && matrix_id == 0 {
+            write_scaling_copy(w, 1);
+        } else {
+            write_scaling_default(w);
+        }
+    });
+    assert!(result.is_err());
+}
+
+#[test]
+fn scaling_list_coefficients_wrap_modulo_256() {
+    // next_coef is (next_coef + 256 + delta) % 256: 8 + 250 -> 2 and
+    // 8 - 10 -> 254, then every later delta is 0.
+    let mut up = [0i32; 16];
+    up[0] = 250;
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| {
+        if size_id == 0 && matrix_id == 0 {
+            write_scaling_explicit(w, None, &up);
+        } else {
+            write_scaling_default(w);
+        }
+    })
+    .unwrap();
+    assert_eq!(sl.sl[0][0][..16], [2u8; 16]);
+
+    let mut down = [0i32; 16];
+    down[0] = -10;
+    let sl = parse_scaling_block(1, |w, size_id, matrix_id| {
+        if size_id == 0 && matrix_id == 0 {
+            write_scaling_explicit(w, None, &down);
+        } else {
+            write_scaling_default(w);
+        }
+    })
+    .unwrap();
+    assert_eq!(sl.sl[0][0][..16], [254u8; 16]);
+}
+
+#[test]
+fn scaling_list_444_copies_chroma_matrices_to_32x32() {
+    // chroma_format_idc = 3 fills the uncoded 32x32 chroma matrices and DC
+    // coefficients from the 16x16 ones.
+    let deltas = [0i32; 64];
+    let sl = parse_scaling_block(3, |w, size_id, matrix_id| match (size_id, matrix_id) {
+        (2, 1) => write_scaling_explicit(w, Some(2), &deltas),
+        (2, 2) => write_scaling_explicit(w, Some(4), &deltas),
+        _ => write_scaling_default(w),
+    })
+    .unwrap();
+    assert_eq!(sl.sl[3][1], sl.sl[2][1]);
+    assert_eq!(sl.sl[3][2], sl.sl[2][2]);
+    assert_eq!(sl.sl[3][4], sl.sl[2][4]);
+    assert_eq!(sl.sl[3][5], sl.sl[2][5]);
+    assert_eq!(sl.sl_dc[1][1], sl.sl_dc[0][1]);
+    assert_eq!(sl.sl_dc[1][2], sl.sl_dc[0][2]);
+    assert_eq!(sl.sl[3][1], [10u8; 64]);
+    assert_eq!(sl.sl_dc[1][2], 12);
+}
+
+#[test]
+fn pps_with_scaling_list_data() {
+    let sps = parse_sps(&make_sps(false, false, false), 0).unwrap();
+    let pps = parse_pps(&make_pps_with(None, true), &sps).unwrap();
+    assert!(pps.scaling_list_data_present_flag);
+    // The PPS block starts from the defaults: all lists copied verbatim.
+    assert_eq!(pps.scaling_list.sl[0][0][..16], [16u8; 16]);
+    assert_eq!(pps.scaling_list.sl[1][0], DEFAULT_SCALING_LIST_INTRA);
+    assert_eq!(pps.scaling_list.sl[1][5], DEFAULT_SCALING_LIST_INTER);
+    assert_eq!(pps.scaling_list.sl_dc, [[16; 6], [16; 6]]);
 }

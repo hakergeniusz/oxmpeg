@@ -16,6 +16,10 @@ pub mod muxer;
 // enable it so the canvas and dispose-to-background rects use the colour
 // the file declares (FFmpeg defaults to 0 and ignores it). The loop
 // count is not repeated, matching `ignore_loop=1`.
+// count is not repeated, matching `ignore_loop=1`. ICCP, EXIF and XMP
+// chunks are exposed as packet side data on the first packet
+// (`IccProfile`, `Exif`), mirroring FFmpeg's coded side data; the XMP
+// text is additionally put into the animated stream metadata.
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_codec::decoder::CodecParameters;
@@ -36,6 +40,8 @@ use oxmpeg_format::registry::DemuxerFactory;
 
 /// VP8X flag: animation bitstream present.
 const VP8X_FLAG_ANIMATION: u8 = 0x02;
+/// VP8X flag: ICC profile present (ICCP chunk).
+const VP8X_FLAG_ICC: u8 = 0x20;
 
 /// One ANMF frame payload inside the buffered file.
 #[derive(Debug, Clone, Copy)]
@@ -348,6 +354,7 @@ impl Demuxer for WebpDemuxer {
         pkt.duration = 1;
         pkt.stream_index = 0;
         pkt.flags = PacketFlags::KEY;
+        pkt.side_data = self.first_side_data.clone();
         Ok(pkt)
     }
 
@@ -538,5 +545,18 @@ mod tests {
         let info = scan_header(&data).unwrap();
         assert_eq!((info.width, info.height), (640, 480));
         assert_eq!(info.pixel_format, PixelFormat::Yuva420p);
+    }
+
+    #[test]
+    fn scan_header_reads_iccp_chunk() {
+        let mut vp8x = vec![VP8X_FLAG_ICC, 0, 0, 0];
+        vp8x.extend_from_slice(&1u32.to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&1u32.to_le_bytes()[..3]);
+        let profile = [0u8, 1, 2, 3, 4];
+        let vp8l = [0x2F, 0x01, 0x40, 0, 0];
+        let data = riff(&[(b"VP8X", &vp8x), (b"ICCP", &profile), (b"VP8L", &vp8l)]);
+        let info = scan_header(&data).unwrap();
+        assert_eq!(info.iccp.as_deref(), Some(&profile[..]));
+        assert_eq!((info.width, info.height), (2, 2));
     }
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Raw subtitle muxers: SubRip, WebVTT and ASS/SSA (FFmpeg srtenc.c, webvttenc.c, assenc.c)"
+description = "Raw subtitle muxers: SubRip, WebVTT, ASS/SSA, MicroDVD and TTML (FFmpeg srtenc.c, webvttenc.c, assenc.c, ttmlenc.c)"
 repository.workspace = true
 publish = false
 

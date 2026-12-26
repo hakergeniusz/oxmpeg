@@ -26,7 +26,7 @@ pub use color_primaries::ColorPrimaries;
 pub use color_trc::ColorTransferCharacteristic;
 pub use error::{Error, Result};
 pub use frame::Frame;
-pub use frame_side_data::{FrameSideData, FrameSideDataType};
+pub use frame_side_data::{FilmGrainAomParams, FilmGrainParams, FrameSideData, FrameSideDataType};
 pub use media_type::MediaType;
 pub use metadata::Metadata;
 pub use packet::Packet;

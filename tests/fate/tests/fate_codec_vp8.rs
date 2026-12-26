@@ -16,8 +16,9 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_codec::registry;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::FrameFlags;
+use oxmpeg_core::frame::{Frame, FrameData, FrameFlags};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 
 // Ensure the decoder and encoder registrations are linked into this test
@@ -301,4 +302,113 @@ fn vp8_encode_decode_crosscheck() {
         psnr >= 25.0,
         "VP8 encode/decode luma PSNR {psnr:.1} dB below the 25 dB floor"
     );
+}
+
+/// Split an IVF file into its per-frame VP8 payloads.
+fn ivf_payloads(data: &[u8]) -> Vec<Vec<u8>> {
+    assert_eq!(&data[..4], b"DKIF", "not an IVF file");
+    let mut payloads = Vec::new();
+    let mut pos = 32;
+    while pos + 12 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        payloads.push(data[pos + 12..pos + 12 + size].to_vec());
+        pos += 12 + size;
+    }
+    payloads
+}
+
+fn decode_vp8(payloads: &[Vec<u8>]) -> Vec<Frame> {
+    let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+    let mut decoder = registry::find_decoder(CodecId::Vp8)
+        .expect("VP8 decoder not registered")
+        .create(params)
+        .unwrap();
+    let mut frames = Vec::new();
+    for payload in payloads {
+        let pkt = Packet::from_slice(payload);
+        decoder.send_packet(Some(&pkt)).unwrap();
+        while let Ok(frame) = decoder.receive_frame() {
+            frames.push(frame);
+        }
+    }
+    decoder.send_packet(None).unwrap();
+    while let Ok(frame) = decoder.receive_frame() {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Tightly packed Y, U, V samples in framecrc order.
+fn packed_yuv(frame: &Frame) -> Vec<u8> {
+    let FrameData::Video(v) = &frame.data else {
+        panic!("expected a video frame");
+    };
+    let mut raw = Vec::new();
+    for plane in &v.planes {
+        raw.extend_from_slice(&plane.buffer.data()[plane.offset..]);
+    }
+    raw
+}
+
+/// Adler-32 checksum matching FFmpeg's av_adler32_update(0, ...).
+fn adler32(data: &[u8]) -> u32 {
+    let mut hasher = adler2::Adler32::from_checksum(0);
+    hasher.write_slice(data);
+    hasher.checksum()
+}
+
+/// The keyframe dimension field carries two 2-bit upscale hints (RFC 6386
+/// 9.1). They are advisory - FFmpeg only logs `avpriv_request_sample` and
+/// decodes at the coded size - so the reconstructed frames must be
+/// bit-identical with and without them. Before this was handled, the
+/// decoder rejected the whole frame with
+/// `Error::PatchwelcomeNotImplemented` and `send_packet` silently dropped
+/// it, producing no output at all.
+#[test]
+fn vp8_upscale_hints_do_not_change_decoded_frames() {
+    let payloads = ivf_payloads(include_bytes!("../data/vp8_testsrc_64x48.ivf"));
+    let base = decode_vp8(&payloads);
+    assert_eq!(base.len(), 3, "expected 3 decoded frames");
+
+    // Ground truth: `ffmpeg -bitexact -i vp8_testsrc_64x48.ivf -f framecrc -`.
+    let expected = [
+        (0xd709c963u32, 4608usize),
+        (0x7ae3c9b4, 4608),
+        (0x8455c939, 4608),
+    ];
+    for (frame, (crc, size)) in base.iter().zip(expected) {
+        let raw = packed_yuv(frame);
+        assert_eq!(raw.len(), size);
+        assert_eq!(adler32(&raw), crc, "framecrc mismatch against FFmpeg");
+    }
+
+    for (hs, vs) in [(1u8, 0u8), (0, 1), (1, 1), (2, 2), (3, 3), (3, 1), (1, 3)] {
+        let mut patched = payloads.clone();
+        // Keyframe payload layout: 3-byte frame tag, 3-byte start code,
+        // then 16-bit width and 16-bit height. The scale hint is the top
+        // 2 bits of each 16-bit dimension.
+        patched[0][7] = (patched[0][7] & 0x3f) | (hs << 6);
+        patched[0][9] = (patched[0][9] & 0x3f) | (vs << 6);
+
+        let frames = decode_vp8(&patched);
+        assert_eq!(
+            frames.len(),
+            base.len(),
+            "hscale={hs} vscale={vs}: frame count"
+        );
+        for (a, b) in frames.iter().zip(base.iter()) {
+            let va = a.video().unwrap();
+            let vb = b.video().unwrap();
+            assert_eq!(
+                (va.width, va.height),
+                (vb.width, vb.height),
+                "hscale={hs} vscale={vs}: dimensions must stay at the coded size"
+            );
+            assert_eq!(
+                packed_yuv(a),
+                packed_yuv(b),
+                "hscale={hs} vscale={vs}: pixels differ"
+            );
+        }
+    }
 }

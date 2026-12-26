@@ -29,6 +29,8 @@ pub const SYSTEM_CLOCK_FREQUENCY_DIVISOR: i64 = 300;
 pub const PAT_PID: u16 = 0x0000;
 /// `SDT_PID` in `mpegts.h` (Service Description Table).
 pub const SDT_PID: u16 = 0x0011;
+/// `EIT_PID` in `mpegts.h` (Event Information Table).
+pub const EIT_PID: u16 = 0x0012;
 /// `NULL_PID` in `mpegts.h` (null packet used for fixed bandwidth padding).
 pub const NULL_PID: u16 = 0x1FFF;
 
@@ -38,6 +40,11 @@ pub const PAT_TID: u8 = 0x00;
 pub const PMT_TID: u8 = 0x02;
 /// `SDT_TID` in `mpegts.h`: Service Description section - actual TS.
 pub const SDT_TID: u8 = 0x42;
+/// `EIT_TID` in `mpegts.h`: Event Information section - actual TS.
+pub const EIT_TID: u8 = 0x4e;
+/// `OEITS_END_TID` in `mpegts.h`: last Event Information schedule section
+/// (0x4E..0x6F covers present/following and schedule, actual and other TS).
+pub const OEITS_END_TID: u8 = 0x6f;
 
 /// `MAX_RESYNC_SIZE`: maximum size in which we look for synchronization if
 /// synchronization is lost (FFmpeg `mpegts.c`).
@@ -78,6 +85,10 @@ pub mod stream_type {
     /// ATSC A/52 (`MISC_types` in `mpegts.c`).
     pub const ATSC_AUDIO_AC3: u8 = 0x81;
     pub const ATSC_AUDIO_EAC3: u8 = 0x87;
+    /// HDMV (Blu-ray) subtitle types (`HDMV_types` in `mpegts.c`); only
+    /// interpreted when the program registration descriptor is "HDMV"/"HDPR".
+    pub const BLURAY_SUBTITLE_PGS: u8 = 0x90;
+    pub const BLURAY_SUBTITLE_TEXT: u8 = 0x92;
     /// HLS sample-encryption types (`HLS_SAMPLE_ENC_types` in `mpegts.c`).
     pub const HLS_SE_VIDEO_H264: u8 = 0xdb;
     pub const HLS_SE_AUDIO_AAC: u8 = 0xcf;
@@ -102,12 +113,24 @@ pub mod stream_id {
     pub const PROGRAM_STREAM_DIRECTORY: u8 = 0xff;
 }
 
-/// Descriptor tags from FFmpeg `mpegts.h`.
+/// Descriptor tags from FFmpeg `mpegts.h`, plus the DVB EPG descriptors
+/// parsed from EIT sections (ETSI EN 300 468).
 pub mod descriptor {
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0a;
     pub const SERVICE: u8 = 0x48;
+    /// DVB AC-3 descriptor (ETSI EN 300 468).
     pub const AC3: u8 = 0x6a;
+    /// DVB enhanced AC-3 descriptor (ETSI EN 300 468).
     pub const ENHANCED_AC3: u8 = 0x7a;
     pub const DTS: u8 = 0x7b;
+    /// `short_event_descriptor`: event name and short text.
+    pub const SHORT_EVENT: u8 = 0x4d;
+    /// `extended_event_descriptor`: numbered extended text.
+    pub const EXTENDED_EVENT: u8 = 0x4e;
+    /// `content_descriptor`: genre nibbles.
+    pub const CONTENT: u8 = 0x54;
+    /// ATSC AC-3 audio descriptor (A/65). Shares the value with the ATSC
+    /// AC-3 stream type but lives in the descriptor namespace.
+    pub const ATSC_AC3: u8 = 0x81;
 }

@@ -13,7 +13,7 @@ use oxmpeg_core::timestamp::NOPTS_VALUE;
 use tracing::debug;
 
 use crate::demuxer::{
-    Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
+    Chapter, Demuxer, ProbeData, Program, ProgramEvent, SeekFlags, Stream, compute_chapters_end,
 };
 use crate::io::{BufferedIo, Interrupt};
 use crate::muxer::{Muxer, apply_filters};
@@ -134,6 +134,7 @@ impl InputContext {
     ) -> Result<Self> {
         let source = open_url(path, ProtocolFlags::READ)?;
         let mut io = BufferedIo::new(source);
+        io.set_name(path);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
@@ -181,6 +182,9 @@ impl InputContext {
         let mut demuxer = factory
             .create()
             .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        // Demuxers that follow references to other resources (HLS, concat)
+        // resolve relative paths against the URL the input was opened from.
+        demuxer.set_input_url(path);
         for (key, value) in options {
             demuxer.set_option(key, value)?;
         }
@@ -244,6 +248,16 @@ impl InputContext {
         self.demuxer.read_packet(&mut self.io).map_err(|e| {
             e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
         })
+    }
+
+    /// EPG events announced by the container, in the order they were seen.
+    ///
+    /// The demuxer fills this while reading: MPEG-TS parses EIT sections from
+    /// PID 0x12, so events discovered after the header (for example during
+    /// [`Self::read_packet`]) appear on later calls. Containers without an
+    /// EPG return an empty slice.
+    pub fn program_events(&self) -> &[ProgramEvent] {
+        self.demuxer.program_events()
     }
 
     /// Whether any stream still lacks parameters that a registered codec
@@ -472,11 +486,14 @@ impl OutputContext {
         options: &[(String, String)],
         chapters: &[Chapter],
     ) -> Result<Self> {
-        let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let mut muxer = factory.create()?;
-        muxer.set_output_url(path)?;
-        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
-        Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
+        Self::create_with_options_metadata_and_chapters(
+            path,
+            format_name,
+            streams,
+            options,
+            &[],
+            chapters,
+        )
     }
 
     /// Create an output file with muxer options, container metadata and

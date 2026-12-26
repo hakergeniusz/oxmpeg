@@ -93,3 +93,17 @@ fn stereo_lc_matches_ffmpeg() {
         2,
     );
 }
+
+/// A coupling channel element (CCE) feeding a CPE: the stream carries a PCE
+/// with a coupling channel and one CCE per frame (synthetic stream from the
+/// coupling encoder experiment). Exercises CCE spectral decode, per-band
+/// gains and the dependent-coupling application.
+#[test]
+fn cce_coupling_matches_ffmpeg() {
+    check(
+        "cce",
+        include_bytes!("fixtures/cce_coupled.aac"),
+        include_bytes!("fixtures/cce_coupled.f32"),
+        2,
+    );
+}

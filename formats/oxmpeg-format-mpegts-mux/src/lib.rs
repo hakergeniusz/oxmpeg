@@ -99,6 +99,10 @@ const STREAM_TYPE_VIDEO_HEVC: u8 = 0x24;
 
 const SERVICE_DESCRIPTOR: u8 = 0x48;
 const ISO_639_LANGUAGE_DESCRIPTOR: u8 = 0x0A;
+const REGISTRATION_DESCRIPTOR: u8 = 0x05;
+/// `format_identifier` of the DVB registration descriptor that signals AV1
+/// in a private-data stream (ETSI TS 101 154).
+const AV1_REGISTRATION: [u8; 4] = *b"AV01";
 const MPEGTS_SERVICE_TYPE_DIGITAL_TV: u8 = 0x01;
 const DEFAULT_PROVIDER_NAME: &str = "FFmpeg";
 const DEFAULT_SERVICE_NAME: &str = "Service";
@@ -294,6 +298,9 @@ fn stream_type(codec_id: CodecId, sample_rate: u32) -> u8 {
             }
         }
         CodecId::Aac => STREAM_TYPE_AUDIO_AAC,
+        // AV1 has no dedicated MPEG-TS stream type: DVB signals it as a
+        // private-data stream with an "AV01" registration descriptor.
+        CodecId::Av1 => STREAM_TYPE_PRIVATE_DATA,
         _ => STREAM_TYPE_PRIVATE_DATA,
     }
 }
@@ -366,8 +373,9 @@ struct StreamState {
     time_base: Rational,
     stream_type: u8,
     stream_id: u8,
-    /// ISO-639 language descriptor for the PMT, if the stream declares one.
-    language_descriptor: Option<Vec<u8>>,
+    /// Elementary-stream descriptors for the PMT (ISO-639 language,
+    /// registration for AV1), already serialized.
+    descriptors: Vec<u8>,
     /// Buffered audio payload (FFmpeg accumulates small audio packets).
     payload: Vec<u8>,
     payload_pts: i64,
@@ -652,16 +660,15 @@ impl MpegTsMuxer {
             pmt_body.extend_from_slice(&0xf000u16.to_be_bytes());
             for &si in &service.stream_indices {
                 let st = &self.streams[si];
+                // descriptor_length is 12 bits; reject instead of truncating.
+                if st.descriptors.len() > 0xfff {
+                    return Err(Error::InvalidArgument);
+                }
                 pmt_body.push(st.stream_type);
                 pmt_body.extend_from_slice(&(0xe000 | st.pid).to_be_bytes());
-                let desc_len = st
-                    .language_descriptor
-                    .as_ref()
-                    .map_or(0, |d| d.len() as u16);
+                let desc_len = st.descriptors.len() as u16;
                 pmt_body.extend_from_slice(&(0xf000 | desc_len).to_be_bytes());
-                if let Some(desc) = &st.language_descriptor {
-                    pmt_body.extend_from_slice(desc);
-                }
+                pmt_body.extend_from_slice(&st.descriptors);
             }
             service.pmt_section = build_section(
                 PMT_TID,
@@ -1046,20 +1053,28 @@ impl Muxer for MpegTsMuxer {
         for (i, stream) in streams.iter().enumerate() {
             let par = &stream.codec_params;
             let media_type = par.media_type;
-            let mut language_descriptor = None;
+            let mut descriptors = Vec::new();
             if media_type == MediaType::Audio
                 && let Some(lang) = stream.metadata.get("language")
                 && lang != "und"
             {
                 let codes: Vec<&str> = lang.split(',').filter(|c| c.len() == 3).collect();
                 if !codes.is_empty() {
-                    let mut desc = vec![ISO_639_LANGUAGE_DESCRIPTOR, (codes.len() * 4) as u8];
+                    descriptors.push(ISO_639_LANGUAGE_DESCRIPTOR);
+                    descriptors.push((codes.len() * 4) as u8);
                     for code in codes {
-                        desc.extend_from_slice(code.as_bytes());
-                        desc.push(0); // undefined audio type
+                        descriptors.extend_from_slice(code.as_bytes());
+                        descriptors.push(0); // undefined audio type
                     }
-                    language_descriptor = Some(desc);
                 }
+            }
+            // AV1 in a private-data stream is identified by a registration
+            // descriptor (ETSI TS 101 154), the mirror of the demuxer's
+            // "AV01" check.
+            if par.codec_id == CodecId::Av1 {
+                descriptors.push(REGISTRATION_DESCRIPTOR);
+                descriptors.push(AV1_REGISTRATION.len() as u8);
+                descriptors.extend_from_slice(&AV1_REGISTRATION);
             }
 
             self.streams.push(StreamState {
@@ -1069,7 +1084,7 @@ impl Muxer for MpegTsMuxer {
                 time_base: stream.time_base,
                 stream_type: stream_type(par.codec_id, par.sample_rate),
                 stream_id: pes_stream_id(media_type, par.codec_id),
-                language_descriptor,
+                descriptors,
                 payload: Vec::with_capacity(self.pes_payload_size),
                 payload_pts: NOPTS_VALUE,
                 payload_dts: NOPTS_VALUE,
@@ -1395,6 +1410,29 @@ mod tests {
             let offset = 4 + if afc & 2 != 0 { 1 + pes[4] as usize } else { 0 };
             assert_eq!(pes[offset + 3], expected_id, "stream id for {codec_id:?}");
         }
+    }
+
+    #[test]
+    fn av1_uses_private_data_with_registration_descriptor() {
+        let out = mux(
+            &[stream(CodecId::Av1, MediaType::Video, 0)],
+            &[(0, 0, 0, 3600, 0xaa, PacketFlags::KEY)],
+        );
+        let pmt = &out[2 * TS_PACKET_SIZE..3 * TS_PACKET_SIZE];
+        // Private-data stream type, then the "AV01" registration descriptor
+        // (tag 0x05, length 4) as ES info.
+        assert_eq!(
+            &pmt[17..28],
+            &[
+                0x06, 0xe1, 0x00, 0xf0, 0x06, 0x05, 0x04, b'A', b'V', b'0', b'1'
+            ],
+            "AV1 PMT entry"
+        );
+        // Video PES stream id 0xe0.
+        let pes = &out[3 * TS_PACKET_SIZE..];
+        let afc = (pes[3] >> 4) & 3;
+        let offset = 4 + if afc & 2 != 0 { 1 + pes[4] as usize } else { 0 };
+        assert_eq!(pes[offset + 3], STREAM_ID_VIDEO_STREAM_0);
     }
 
     #[test]

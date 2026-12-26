@@ -1471,6 +1471,85 @@ mod tests {
     }
 
     #[test]
+    fn mid_side_33bps_side_value_exceeds_i32() {
+        // Regression for the 33-bit side channel: the side value itself must
+        // use the extra bit (|side| > i32::MAX), not just the widened
+        // container. 32-bit stereo mid-side frame, blocksize 8, VERBATIM
+        // subframes.
+        const BLOCKSIZE: usize = 8;
+        let mids: [i32; BLOCKSIZE] = [1000, -1000, 0, 1, -1, i32::MAX, i32::MIN, 12345];
+        let sides: [i64; BLOCKSIZE] = [
+            1 << 31,
+            (1 << 31) + 1,
+            -((1 << 31) + 1),
+            -(1 << 32),
+            (1 << 32) - 1,
+            0,
+            -1,
+            1 << 31,
+        ];
+
+        let mut w = BitWriter::new();
+        w.put(0x7FFC, 15); // sync
+        w.put(0, 1);
+        w.put(6, 4); // blocksize code 6: 8-bit blocksize follows
+        w.put(9, 4); // 44100 Hz
+        w.put(10, 4); // 2 channels, mid-side
+        w.put(7, 3); // 32 bps
+        w.put(0, 1); // reserved
+        w.put(0, 8); // frame number
+        w.put((BLOCKSIZE - 1) as u64, 8); // blocksize - 1
+        w.put(0, 8); // header CRC placeholder
+
+        // Channel 0 (mid): VERBATIM, 32 bps.
+        w.put(0, 1);
+        w.put(1, 6);
+        w.put(0, 1);
+        for &mid in &mids {
+            w.put(mid as u32 as u64, 32);
+        }
+        // Channel 1 (side): VERBATIM, 33 bps (32 + 1 for mid-side).
+        w.put(0, 1);
+        w.put(1, 6);
+        w.put(0, 1);
+        for &side in &sides {
+            w.put(side as u64 & ((1u64 << 33) - 1), 33);
+        }
+        w.put(0, 16); // data CRC
+
+        let mut bytes = w.into_bytes();
+        bytes[6] = crc8_atm(&bytes[..6]);
+
+        let params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
+        let mut decoder = FlacDecoder::new(params).unwrap();
+        let mut packet = Packet::from_slice(&bytes);
+        packet.pts = 0;
+        decoder.send_packet(Some(&packet)).unwrap();
+        let frame = decoder.receive_frame().unwrap();
+        let audio = frame.audio().unwrap();
+        assert_eq!(audio.format, SampleFormat::S32);
+        assert_eq!(audio.nb_samples, BLOCKSIZE as u32);
+        let pcm = audio.planes[0].buffer.data();
+        for i in 0..BLOCKSIZE {
+            let mid = mids[i];
+            let side = sides[i];
+            // right = mid - (side >> 1), left = right + side, wrapped to
+            // 32-bit PCM.
+            let right = (mid as i64 - (side >> 1)) as i32;
+            let left = (mid as i64 - (side >> 1) + side) as i32;
+            let got_left =
+                i32::from_ne_bytes([pcm[8 * i], pcm[8 * i + 1], pcm[8 * i + 2], pcm[8 * i + 3]]);
+            let got_right = i32::from_ne_bytes([
+                pcm[8 * i + 4],
+                pcm[8 * i + 5],
+                pcm[8 * i + 6],
+                pcm[8 * i + 7],
+            ]);
+            assert_eq!((got_left, got_right), (left, right), "sample {i}");
+        }
+    }
+
+    #[test]
     fn truncated_frame_is_dropped() {
         // FFmpeg rejects a frame that reads past the end of the packet
         // (overread) without emitting it; the decoder must do the same.
