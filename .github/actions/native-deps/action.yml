@@ -10,7 +10,13 @@ inputs:
   packages:
     description: Space separated apt package names.
     required: false
+<<<<<<< HEAD
     default: nasm libasound2-dev
+=======
+    # Includes GPUI (oxmpeg-gui) Linux system deps because workspace checks
+    # may build the GUI crate.
+    default: nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev
+>>>>>>> origin/main
 
 runs:
   using: composite
@@ -19,6 +25,26 @@ runs:
       shell: bash
       run: |
         packages="${{ inputs.packages }}"
+<<<<<<< HEAD
+=======
+        # Short-circuit: if every package is already installed there is
+        # nothing to download. github's ubuntu-latest image ships nasm
+        # preinstalled on most builds, so this turns an 8-22s apt step
+        # into a sub-second no-op on warm runners. dpkg -s checks
+        # presence, not version - when a package is missing the existing
+        # retry loop below still handles versions and dependencies. The
+        # ffmpeg apt package (fate-regression's input, distinct from the
+        # static 9.1 build installed separately in ci.yml) is checked the
+        # same way.
+        missing=0
+        for pkg in $packages; do
+          dpkg -s "$pkg" >/dev/null 2>&1 || missing=1
+        done
+        if [ "$missing" -eq 0 ]; then
+          echo "native-deps: all packages already installed; skipping apt" >&2
+          exit 0
+        fi
+>>>>>>> origin/main
         sudo apt-get update || true
         missing=0
         for pkg in $packages; do
