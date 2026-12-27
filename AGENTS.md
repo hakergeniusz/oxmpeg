@@ -12,17 +12,19 @@ This repo is `hakergeniusz/oxmpeg` (`origin`), a fork of `sharifhsn/wedeo`
 rejected because of 52 conflicts. Integration happens only via pull requests
 to `main` - see Version control below.
 
-Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
+Measured state at HEAD `e2a95517` (2026-12-23), from `STATUS.md`:
 
 | Area | Result |
 |---|---|
-| H.264, four suites combined | 201/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 80/135, JVT-FR-EXT 44/69) |
-| HEVC, native port | 83/227 |
+| H.264, four suites combined | 281/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135, JVT-FR-EXT 69/69) |
+| HEVC, native port | 221/227 |
 | VP9 | 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
 
-Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, 1236 workspace tests.
+Workspace gates: `cargo fmt --all -- --check` passes at `e2a95517`; the last
+full run (2026-11-28, `bfa97e3`) recorded
+`cargo clippy --workspace --all-targets -- -D warnings` clean with 1236
+workspace tests.
 
 ## Philosophy
 

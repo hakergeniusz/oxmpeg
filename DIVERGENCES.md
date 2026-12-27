@@ -429,11 +429,14 @@ are unavailable) is implemented inline in the spatial direct code path.
 (`AV_NOPTS_VALUE`, e.g. one read from an MP4 `chpl` box) the result is an
 implementation-defined huge unsigned value in the `CHAP` frame.
 
-**Oxmpeg**: `Id3v2Writer::write_chapters()` writes the chapter start as the
-end time when `Chapter::end` is `NOPTS_VALUE`.
+**Oxmpeg**: `Id3v2Writer::write_chapter()` now rescales `Chapter::end`
+unconditionally like FFmpeg. When `Chapter::end` is `NOPTS_VALUE` the result is
+the same implementation-defined large unsigned value, written as u32 into the
+`CHAP` frame. Previously Oxmpeg fell back to the chapter start; that deviation
+is removed (`fix/id3v2-chapter-end`).
 
-**Impact**: Only affects remuxing chapter carriers that store no end time;
-chapters with a real end time are written identically.
+**Impact**: Chapters are now written identically to FFmpeg whether or not they
+carry an end time.
 
 ## MJPEG/JPEG decoder (M1 scope, progressive added)
 
@@ -531,8 +534,10 @@ are unaffected.
 **FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
 `ff_convert_lang_to()` (e.g. `en` -> `eng`).
 
-**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
-metadata.
+**Oxmpeg**: Fixed (`fix/asf-language-iso639`): converts the RFC 1766 primary
+tag to ISO 639-2/B via `rfc1766_to_iso639_2` (e.g. `en` -> `eng`), and leaves
+`language` unset when no equivalent exists, matching FFmpeg's `if (iso6392)`
+guard.
 
 ### Attached pictures and ID3 tags in metadata
 
