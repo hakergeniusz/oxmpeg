@@ -38,8 +38,10 @@ fn video_stream() -> Stream {
         0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42, 0x00, 0x00, 0x03,
     ];
     let mut stream = Stream::new(0, par);
-    stream.time_base = Rational::new(1, 5); // 5 fps -> framerate 5.0
-    stream.duration = 2;
+    // FLV muxer timestamps are milliseconds (1/1000 time base): 200 ms per
+    // frame is 5 fps.
+    stream.time_base = Rational::new(1, 1000);
+    stream.duration = 400;
     stream
 }
 
