@@ -166,7 +166,7 @@ use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 #[cfg(feature = "png")]
 use oxmpeg_codec_png as _;
-#[cfg(feature = "full")]
+#[cfg(feature = "theora")]
 use oxmpeg_codec_theora as _;
 #[cfg(feature = "tta")]
 use oxmpeg_codec_tta as _;
@@ -220,6 +220,8 @@ use oxmpeg_symphonia as _;
 // Bitstream filters.
 #[cfg(feature = "bsf-aac-adtstoasc")]
 use oxmpeg_bsf_aac_adtstoasc as _;
+#[cfg(feature = "bsf-av1-metadata")]
+use oxmpeg_bsf_av1_metadata as _;
 #[cfg(feature = "bsf-extract-extradata")]
 use oxmpeg_bsf_extract_extradata as _;
 #[cfg(feature = "bsf-h264-mp4toannexb")]
