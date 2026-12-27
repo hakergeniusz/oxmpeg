@@ -609,3 +609,14 @@ which use the old flipped frame layout, are rejected.
 (one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
 block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
 127; an invalid Huffman code returns `InvalidData` instead of reading garbage.
+
+## MP4 `pasp` writing
+
+**FFmpeg**: `mov_write_pasp_tag()` writes a `pasp` box whenever both
+`sample_aspect_ratio` components are non-zero, including an explicit 1:1.
+
+**Oxmpeg**: the MP4 muxer writes `pasp` only for a set, non-square SAR
+(after `av_reduce`). An unset ratio carries no pixel-aspect information and
+1:1 is the display default, so skipping both keeps the output
+byte-identical to a stream without SAR. The demuxer side matches FFmpeg:
+`pasp` sets the stream SAR and overrides the display/coded-size guess.

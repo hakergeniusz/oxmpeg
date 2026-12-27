@@ -29,6 +29,9 @@ pub struct TrackState {
     // Video
     pub width: u32,
     pub height: u32,
+    /// Sample aspect ratio (`Stream::sample_aspect_ratio`) carried into the
+    /// `pasp` box of the sample entry. `0/1` means unset.
+    pub sample_aspect_ratio: Rational,
     /// Color description carried into the `colr` box of the sample entry.
     pub color_range: ColorRange,
     pub color_space: ColorSpace,
@@ -177,6 +180,7 @@ impl TrackState {
             timescale,
             width: 0,
             height: 0,
+            sample_aspect_ratio: Rational::new(0, 1),
             color_range: ColorRange::Unspecified,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
@@ -528,6 +532,7 @@ impl Muxer for Mp4Muxer {
                 timescale,
                 width: params.width,
                 height: params.height,
+                sample_aspect_ratio: stream.sample_aspect_ratio,
                 color_range: params.color_range,
                 color_space: params.color_space,
                 color_primaries: params.color_primaries,
@@ -2271,7 +2276,18 @@ mod tests {
 
     /// Mux three H.264 packets with `params` to `path` and return the bytes.
     fn mux_h264_mp4(path: &std::path::Path, params: CodecParameters) -> Vec<u8> {
-        let stream = Stream::new(0, params);
+        mux_h264_mp4_with_sar(path, params, Rational::new(0, 1))
+    }
+
+    /// Mux three H.264 packets with `params` and stream SAR `sar` to `path`
+    /// and return the bytes.
+    fn mux_h264_mp4_with_sar(
+        path: &std::path::Path,
+        params: CodecParameters,
+        sar: Rational,
+    ) -> Vec<u8> {
+        let mut stream = Stream::new(0, params);
+        stream.sample_aspect_ratio = sar;
         let mut muxer = Mp4Muxer::new();
         let file_io = FileIo::create(path.to_str().unwrap()).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
@@ -2283,6 +2299,15 @@ mod tests {
         muxer.write_trailer(&mut io).unwrap();
         drop(io);
         std::fs::read(path).expect("read muxed file")
+    }
+
+    /// First stream of the MP4 at `path`.
+    fn demux_first_stream(path: &std::path::Path) -> Stream {
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        header.streams[0].clone()
     }
 
     /// Stream parameters of the first stream of the MP4 at `path`.
@@ -2372,6 +2397,116 @@ mod tests {
         let mut primaries_only = test_h264_params();
         primaries_only.color_primaries = ColorPrimaries::Bt709;
         assert_eq!(baseline, mux_h264_mp4(&path, primaries_only));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// `pasp` box: the stream SAR is written as hSpacing/vSpacing into the
+    /// avc1 sample entry, read back by our demuxer and reported by ffprobe as
+    /// the display aspect ratio.
+    #[test]
+    fn test_pasp_sar_roundtrip() {
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_pasp_roundtrip_{}.mp4", std::process::id()));
+
+        let data = mux_h264_mp4_with_sar(&path, test_h264_params(), Rational::new(4, 3));
+
+        // Raw box: pasp -> hSpacing 4, vSpacing 3.
+        let pasp = data
+            .windows(4)
+            .position(|w| w == b"pasp")
+            .expect("pasp box written");
+        assert_eq!(&data[pasp + 4..pasp + 12], &[0, 0, 0, 4, 0, 0, 0, 3]);
+
+        // Demuxed stream carries the same SAR.
+        let stream = demux_first_stream(&path);
+        assert_eq!(stream.sample_aspect_ratio, Rational::new(4, 3));
+
+        // ffprobe: DAR = 320/240 * 4/3 = 16:9.
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=display_aspect_ratio",
+                "-of",
+                "default=noprint_wrappers=1",
+                path.to_str().unwrap(),
+            ])
+            .output();
+        std::fs::remove_file(&path).ok();
+        if let Ok(result) = output {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                stdout.contains("display_aspect_ratio=16:9"),
+                "got: {stdout}"
+            );
+        }
+    }
+
+    /// Without a set, non-square SAR no pasp box is written, and the output
+    /// stays byte-identical to the pre-existing no-SAR output.
+    #[test]
+    fn test_pasp_absent_without_sar() {
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_pasp_absent_{}.mp4", std::process::id()));
+
+        let baseline = mux_h264_mp4(&path, test_h264_params());
+        assert!(!baseline.windows(4).any(|w| w == b"pasp"));
+
+        // Unset and square ratios carry no pixel-aspect information.
+        for sar in [
+            Rational::new(0, 1),
+            Rational::new(1, 1),
+            Rational::new(2, 2),
+        ] {
+            assert_eq!(
+                baseline,
+                mux_h264_mp4_with_sar(&path, test_h264_params(), sar)
+            );
+        }
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A `pasp` box overrides the SAR implied by a display (tkhd) size that
+    /// differs from the coded (sample entry) size, like mov_read_trak().
+    #[test]
+    fn test_pasp_overrides_display_size_guess() {
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_pasp_override_{}.mp4", std::process::id()));
+
+        // Patch tkhd's display size to 640x240 (the coded size stays 320x240,
+        // so the derived guess alone would be 2:1).
+        let patch_tkhd = |data: &mut [u8]| {
+            let tkhd = data.windows(4).position(|w| w == b"tkhd").expect("tkhd");
+            let payload = tkhd + 4;
+            data[payload + 76..payload + 80].copy_from_slice(&(640u32 << 16).to_be_bytes());
+            data[payload + 80..payload + 84].copy_from_slice(&(240u32 << 16).to_be_bytes());
+        };
+
+        // Control: no pasp, the display/coded mismatch derives 2:1.
+        let mut data = mux_h264_mp4(&path, test_h264_params());
+        patch_tkhd(&mut data);
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(
+            demux_first_stream(&path).sample_aspect_ratio,
+            Rational::new(2, 1)
+        );
+
+        // With pasp 4:3 the box wins over the derived guess.
+        let mut data = mux_h264_mp4_with_sar(&path, test_h264_params(), Rational::new(4, 3));
+        patch_tkhd(&mut data);
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(
+            demux_first_stream(&path).sample_aspect_ratio,
+            Rational::new(4, 3)
+        );
 
         std::fs::remove_file(&path).ok();
     }
@@ -4254,6 +4389,7 @@ mod tests {
             timescale: 1000, // match movie_timescale so rescale is 1:1
             width: 0,
             height: 0,
+            sample_aspect_ratio: Rational::new(0, 1),
             color_range: ColorRange::Unspecified,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
