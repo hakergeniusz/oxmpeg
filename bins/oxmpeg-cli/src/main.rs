@@ -5952,9 +5952,11 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubMovText
         | CodecId::SubPgs
         | CodecId::SubSrt
+        | CodecId::SubEia608
         | CodecId::SubWebvtt
         | CodecId::SubHdmvText
-        | CodecId::SubTtml => MediaType::Subtitle,
+        | CodecId::SubTtml
+        | CodecId::SubCea708 => MediaType::Subtitle,
         CodecId::Ffmetadata => MediaType::Data,
         CodecId::DvdNav => MediaType::Data,
     }
@@ -6060,9 +6062,11 @@ mod media_type_tests {
             (CodecId::SubMovText, MediaType::Subtitle),
             (CodecId::SubPgs, MediaType::Subtitle),
             (CodecId::SubSrt, MediaType::Subtitle),
+            (CodecId::SubEia608, MediaType::Subtitle),
             (CodecId::SubWebvtt, MediaType::Subtitle),
             (CodecId::SubHdmvText, MediaType::Subtitle),
             (CodecId::SubTtml, MediaType::Subtitle),
+            (CodecId::SubCea708, MediaType::Subtitle),
             (CodecId::DvdNav, MediaType::Data),
         ];
         for (id, expected) in cases {
@@ -6088,9 +6092,11 @@ mod media_type_tests {
             CodecId::SubMovText,
             CodecId::SubPgs,
             CodecId::SubSrt,
+            CodecId::SubEia608,
             CodecId::SubWebvtt,
             CodecId::SubHdmvText,
             CodecId::SubTtml,
+            CodecId::SubCea708,
         ];
         for id in subtitle {
             assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");

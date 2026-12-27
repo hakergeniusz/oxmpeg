@@ -92,9 +92,15 @@ pub enum CodecId {
     SubMovText = 0x17005,
     SubPgs = 0x17006, // AV_CODEC_ID_HDMV_PGS_SUBTITLE
     SubSrt = 0x17008,
+    SubEia608 = 0x1700A, // AV_CODEC_ID_EIA_608
     SubWebvtt = 0x17012,
     SubHdmvText = 0x17017, // AV_CODEC_ID_HDMV_TEXT_SUBTITLE
     SubTtml = 0x17018,     // AV_CODEC_ID_TTML
+    // oxmpeg extension: FFmpeg routes CEA-708 through its EIA-608 caption
+    // decoder, so it has no id of its own. FFmpeg's last subtitle id is
+    // IVTV_VBI (0x1701A) and DvdNav already takes 0x1701B here, so CEA-708
+    // takes the next free value 0x1701C.
+    SubCea708 = 0x1701C,
 
     // Dummy codec for streams carrying only metadata (ffmetadata demuxer).
     Ffmetadata = 0x21000, // AV_CODEC_ID_FFMETADATA
@@ -184,9 +190,11 @@ impl CodecId {
             CodecId::SubMovText => "mov_text",
             CodecId::SubPgs => "hdmv_pgs_subtitle",
             CodecId::SubSrt => "srt",
+            CodecId::SubEia608 => "eia_608",
             CodecId::SubWebvtt => "webvtt",
             CodecId::SubHdmvText => "hdmv_text_subtitle",
             CodecId::SubTtml => "ttml",
+            CodecId::SubCea708 => "cea708",
             CodecId::Ffmetadata => "ffmetadata",
             CodecId::DvdNav => "dvd_nav",
         }
@@ -277,9 +285,11 @@ impl CodecId {
             "mov_text" => Self::SubMovText,
             "hdmv_pgs_subtitle" | "pgs" => Self::SubPgs,
             "srt" | "subrip" => Self::SubSrt,
+            "eia_608" | "cea608" | "cc608" => Self::SubEia608,
             "webvtt" => Self::SubWebvtt,
             "hdmv_text_subtitle" | "hdmv_text" => Self::SubHdmvText,
             "ttml" => Self::SubTtml,
+            "cea708" | "dtvcc" => Self::SubCea708,
             "ffmetadata" => Self::Ffmetadata,
             "dvd_nav" => Self::DvdNav,
             _ => return None,
@@ -375,9 +385,11 @@ mod tests {
             CodecId::SubMovText,
             CodecId::SubPgs,
             CodecId::SubSrt,
+            CodecId::SubEia608,
             CodecId::SubWebvtt,
             CodecId::SubHdmvText,
             CodecId::SubTtml,
+            CodecId::SubCea708,
             CodecId::Ffmetadata,
             CodecId::DvdNav,
         ];
@@ -456,6 +468,20 @@ mod tests {
         assert_eq!(CodecId::SubTtml as u32, 0x17018);
         assert_eq!(CodecId::SubTtml.name(), "ttml");
         assert_eq!(CodecId::from_name("ttml"), Some(CodecId::SubTtml));
+    }
+
+    #[test]
+    fn closed_caption_codec_ids() {
+        // AV_CODEC_ID_EIA_608 is the 11th entry of the subtitle block that
+        // starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
+        assert_eq!(CodecId::SubEia608 as u32, 0x1700A);
+        assert_eq!(CodecId::SubEia608.name(), "eia_608");
+        assert_eq!(CodecId::from_name("eia_608"), Some(CodecId::SubEia608));
+        assert_eq!(CodecId::from_name("cea608"), Some(CodecId::SubEia608));
+        // CEA-708 has no FFmpeg id; 0x1701B is DvdNav in this enum.
+        assert_eq!(CodecId::SubCea708 as u32, 0x1701C);
+        assert_eq!(CodecId::SubCea708.name(), "cea708");
+        assert_eq!(CodecId::from_name("dtvcc"), Some(CodecId::SubCea708));
     }
 
     #[test]
