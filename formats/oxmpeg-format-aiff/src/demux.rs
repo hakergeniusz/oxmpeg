@@ -13,7 +13,7 @@
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
@@ -25,6 +25,7 @@ use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
     SeekFlags, Stream,
 };
+use oxmpeg_format::id3v2;
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
@@ -144,6 +145,196 @@ fn read_meta(io: &mut BufferedIo, metadata: &mut Metadata, key: &str, size: u64)
     let read = buf.len() as u64;
     if read < size {
         io.skip(size - read)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CHAN channel-layout chunk (ff_mov_read_chan in libavformat/mov_chan.c)
+// ---------------------------------------------------------------------------
+
+/// Parse an AIFF `CHAN` channel-layout chunk, mirroring FFmpeg's
+/// `ff_mov_read_chan()` (libavformat/mov_chan.c).
+///
+/// Chunk body (big-endian unless noted):
+///   layout_tag (u32), bitmap (u32), num_descriptions (u32),
+///   then num_descriptions x 20-byte descriptions:
+///     mChannelLabel (u32 BE), mChannelFlags (u32 BE),
+///     mCoordinates[3] (3 x f32 LE — skipped).
+///
+/// `layout_tag == 0` means per-channel descriptions; `1 << 16` means a WAVE
+/// channel bitmap; any other tag with a nonzero low 16 bits is a standard
+/// layout tag whose low 16 bits are the channel count.
+///
+/// Like FFmpeg, a parsed layout only replaces the current one when the
+/// channel count is unset or matches, so CHAN refines (never contradicts)
+/// the layout already established by COMM.
+fn parse_chan(io: &mut BufferedIo, layout: &mut ChannelLayout, size: u64) -> Result<()> {
+    const USE_DESCRIPTIONS: u32 = 0;
+    const USE_BITMAP: u32 = 0x0001_0000;
+
+    if size < 12 {
+        return Err(Error::InvalidData);
+    }
+    let layout_tag = io.read_u32be()?;
+    let bitmap = io.read_u32be()?;
+    let num_descr = io.read_u32be()?;
+    let mut consumed = 12u64;
+
+    if layout_tag == USE_DESCRIPTIONS {
+        let needed = u64::from(num_descr)
+            .checked_mul(20)
+            .ok_or(Error::InvalidData)?;
+        if size < consumed + needed {
+            return io.skip(size - consumed).map(|_| ());
+        }
+        let mut channels = Vec::with_capacity(num_descr as usize);
+        let mut all_mapped = true;
+        for _ in 0..num_descr {
+            let label = io.read_u32be()?;
+            io.skip(4)?; // mChannelFlags
+            io.skip(12)?; // mCoordinates[3]
+            consumed += 20;
+            match chan_label_to_channel(label) {
+                Some(channel) => channels.push(channel),
+                None => all_mapped = false,
+            }
+        }
+        // Only apply when every label maps to a channel we can represent.
+        // Dropping unknown/unused labels would produce a wrong layout.
+        if all_mapped {
+            apply_chan_channels(layout, channels);
+        }
+    } else if layout_tag == USE_BITMAP {
+        if (layout.nb_channels <= 0 || bitmap.count_ones() as i32 == layout.nb_channels)
+            && bitmap < 0x40000
+        {
+            *layout = ChannelLayout::from_wav_channel_mask(bitmap);
+        }
+    } else if layout_tag & 0xFFFF != 0 {
+        let nb_channels = (layout_tag & 0xFFFF) as usize;
+        if (layout.nb_channels <= 0 || nb_channels == layout.nb_channels as usize)
+            && let Some(channels) = chan_layout_tag_channels(layout_tag)
+        {
+            apply_chan_channels(layout, channels.to_vec());
+        }
+    }
+
+    io.skip(size - consumed)?;
+    Ok(())
+}
+
+/// Replace `layout` with the parsed channels when the channel count is unset
+/// or matches, mirroring FFmpeg's conservative CHAN handling.
+fn apply_chan_channels(layout: &mut ChannelLayout, channels: Vec<Channel>) {
+    if channels.is_empty() {
+        return;
+    }
+    let nb = channels.len() as i32;
+    if layout.nb_channels > 0 && layout.nb_channels != nb {
+        return;
+    }
+    layout.nb_channels = nb;
+    layout.channels = channels;
+    layout.order = ChannelOrder::Custom;
+}
+
+/// Map an Apple channel label (`mChannelLabel`) to an oxmpeg `Channel`,
+/// mirroring FFmpeg's `mov_get_channel_id()` (libavformat/mov_chan.c).
+/// Returns `None` for labels with no oxmpeg counterpart.
+fn chan_label_to_channel(label: u32) -> Option<Channel> {
+    match label {
+        0 => None, // AV_CHAN_UNUSED
+        1 => Some(Channel::FrontLeft),
+        2 => Some(Channel::FrontRight),
+        3 => Some(Channel::FrontCenter),
+        4 => Some(Channel::LowFrequency),
+        5 => Some(Channel::BackLeft),
+        6 => Some(Channel::BackRight),
+        7 => Some(Channel::FrontLeftOfCenter),
+        8 => Some(Channel::FrontRightOfCenter),
+        9 => Some(Channel::BackCenter),
+        10 => Some(Channel::SideLeft),
+        11 => Some(Channel::SideRight),
+        12 => Some(Channel::TopCenter),
+        13 => Some(Channel::TopFrontLeft),
+        14 => Some(Channel::TopFrontCenter),
+        15 => Some(Channel::TopFrontRight),
+        16 => Some(Channel::TopBackLeft),
+        17 => Some(Channel::TopBackCenter),
+        18 => Some(Channel::TopBackRight),
+        35 => Some(Channel::WideLeft),
+        36 => Some(Channel::WideRight),
+        37 => Some(Channel::LowFrequency2),
+        38 => Some(Channel::StereoLeft),
+        39 => Some(Channel::StereoRight),
+        _ => None, // AV_CHAN_UNKNOWN or unsupported
+    }
+}
+
+/// Standard CHAN layout tags and their channel lists, from FFmpeg's
+/// `mov_ch_layout_map` (libavformat/mov_chan.c). The tag packs the layout id
+/// in the high 16 bits and the channel count in the low 16 bits.
+fn chan_layout_tag_channels(tag: u32) -> Option<&'static [Channel]> {
+    match tag {
+        0x0064_0001 => Some(&[Channel::FrontCenter]), // MONO
+        0x0065_0002 => Some(&[Channel::FrontLeft, Channel::FrontRight]), // STEREO
+        0x0071_0003 => {
+            Some(&[
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+            ]) // MPEG_3_0_A
+        }
+        0x0079_0006 => Some(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::LowFrequency,
+            Channel::SideLeft,
+            Channel::SideRight,
+        ]), // MPEG_5_1_A
+        0x00BD_0008 => Some(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::LowFrequency,
+            Channel::BackLeft,
+            Channel::BackRight,
+            Channel::SideLeft,
+            Channel::SideRight,
+        ]), // WAVE_7_1
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3v2 metadata chunk (ff_id3v2_read in libavformat/aiffdec.c)
+// ---------------------------------------------------------------------------
+
+/// Parse an AIFF `ID3 ` chunk as an ID3v2 tag, mirroring FFmpeg's
+/// `ff_id3v2_read()` path in aiffdec.c. Text frames are merged into the
+/// container metadata (first occurrence wins, like FFmpeg's ID3v2 reader)
+/// and any `CHAP` frames are collected for chapter extraction.
+fn read_id3v2(
+    io: &mut BufferedIo,
+    metadata: &mut Metadata,
+    id3_tags: &mut Vec<id3v2::Id3v2Tag>,
+    size: u64,
+) -> Result<()> {
+    let data = io.read_up_to(size as usize)?;
+    let read = data.len() as u64;
+    if read < size {
+        // Tolerate a truncated header like FFmpeg's "header parser hit EOF".
+        let _ = io.skip(size - read);
+    }
+    if let Ok(Some((tag, _))) = id3v2::parse_tag(&data) {
+        for (key, value) in tag.metadata.iter() {
+            if metadata.get(key).is_none() {
+                metadata.set(key, value);
+            }
+        }
+        id3_tags.push(tag);
     }
     Ok(())
 }
@@ -298,6 +489,7 @@ impl Demuxer for AiffDemuxer {
 
         let mut params = CodecParameters::new(CodecId::None, MediaType::Audio);
         let mut metadata = Metadata::new();
+        let mut id3_tags: Vec<id3v2::Id3v2Tag> = Vec::new();
         let mut num_frames = 0u32;
         let mut offset = 0u64;
         let mut got_sound = false;
@@ -348,9 +540,12 @@ impl Demuxer for AiffDemuxer {
                 read_meta(io, &mut metadata, "copyright", size as u64)?;
             } else if chunk_tag == *b"ANNO" {
                 read_meta(io, &mut metadata, "comment", size as u64)?;
+            } else if chunk_tag == *b"ID3 " {
+                read_id3v2(io, &mut metadata, &mut id3_tags, size as u64)?;
+            } else if chunk_tag == *b"CHAN" {
+                parse_chan(io, &mut params.channel_layout, size as u64)?;
             } else {
-                // ID3 tags, CHAN layouts, 'wave' extradata and unknown chunks
-                // are skipped.
+                // 'wave' extradata and unknown chunks are skipped.
                 io.skip(size as u64)?;
             }
 
@@ -396,7 +591,7 @@ impl Demuxer for AiffDemuxer {
             metadata,
             duration,
             start_time: 0,
-            chapters: Vec::new(),
+            chapters: id3v2::chapters(&id3_tags),
             programs: Vec::new(),
         })
     }
