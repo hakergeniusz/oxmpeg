@@ -911,15 +911,6 @@ struct I8Coded {
     ssd: u64,
 }
 
-/// Samples of one coded P_L0_16x16 macroblock, before entropy-coding the syntax.
-struct P16Coded {
-    /// Per raster block, all sixteen levels in scan order.
-    levels: [[i32; 16]; 16],
-    luma_cbp: u32,
-    chroma: ChromaCoding,
-    ssd: u64,
-}
-
 /// Reconstruction, neighbour counts and bit position of one macroblock, saved
 /// so a trial encoding can be rolled back.
 struct SamplesState {
@@ -3900,30 +3891,6 @@ impl MbCoder {
         }
     }
 
-    /// Codes the samples of one P_L0_16x16 macroblock: motion compensation,
-    /// luma and chroma residual coding. Returns the quantized levels and the
-    /// squared reconstruction error; the syntax writers consume the result.
-    // Same natural grouping as the P macroblock coder: pictures, position, MV.
-    #[allow(clippy::too_many_arguments)]
-    fn code_p16x16(
-        &mut self,
-        source: &PaddedPlanes,
-        recon: &mut PaddedPlanes,
-        refs: &[&PaddedPlanes],
-        mb_x: usize,
-        mb_y: usize,
-        mv: [i16; 2],
-        raw_ref: u8,
-    ) -> P16Coded {
-        self.mc_mb_ref(recon, refs, mb_x, mb_y, mv, raw_ref);
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        P16Coded {
-            levels: coded.levels,
-            luma_cbp: coded.luma_cbp,
-            chroma: coded.chroma,
-            ssd: self.mb_ssd(source, recon, mb_x, mb_y),
-        }
-    }
     /// Codes one P_L0_16x16 macroblock: motion compensation, the inter
     /// macroblock header and the residual syntax. Returns the squared
     /// reconstruction error.
@@ -5585,7 +5552,7 @@ impl MbCoder {
         mv: [i16; 2],
         ref_idx: u8,
     ) -> u64 {
-        let coded = self.code_p16x16(source, recon, refs, mb_x, mb_y, mv, ref_idx);
+        self.mc_mb_ref(recon, refs, mb_x, mb_y, mv, ref_idx);
 
         cabac.p_inter_type(MB_TYPE_P_L0_16X16);
         let n = self
@@ -5614,22 +5581,18 @@ impl MbCoder {
         cabac.partition_mvd(0, 0, 0, 4, 4, mvd);
         cabac.end_inter_mb(mb_x, mb_y);
 
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
 
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
-        coded.ssd
+        self.mb_ssd(source, recon, mb_x, mb_y)
     }
 
     /// Writes the CABAC residual syntax of an inter macroblock whose
     /// prediction is already in `recon`, updating the neighbour caches.
     /// Returns the stored CBP (with the chroma DC coded flags).
+    // Same natural grouping as the other residual writers: output, position,
+    // residual, and whether the 8x8 transform flag may be read.
+    #[allow(clippy::too_many_arguments)]
     fn write_inter_residual_cabac(
         &mut self,
         cabac: &mut CabacSlice,
@@ -5638,11 +5601,12 @@ impl MbCoder {
         levels: &[[i32; 16]; 16],
         luma_cbp: u32,
         chroma: &ChromaCoding,
+        allow8: bool,
     ) -> u32 {
         let cbp = luma_cbp | (chroma.cbp << 4);
         cabac.cbp_luma(mb_x, mb_y, luma_cbp, false);
         cabac.cbp_chroma(mb_x, mb_y, chroma.cbp, false);
-        if self.transform_8x8_mode && luma_cbp != 0 {
+        if self.transform_8x8_mode && luma_cbp != 0 && allow8 {
             let ts = self.neighbor_transform_size(mb_x, mb_y);
             cabac.transform_size(ts, false); // inter uses the 4x4 transform here
         }
@@ -5677,6 +5641,130 @@ impl MbCoder {
             }
         }
         stored_cbp
+    }
+
+    /// Writes the CABAC residual syntax of an inter macroblock coded with the
+    /// 8x8 luma transform (`transform_size_8x8_flag = 1`), updating the
+    /// neighbour caches like [`Self::write_inter_residual_cabac`].
+    fn write_inter_residual_cabac_8x8(
+        &mut self,
+        cabac: &mut CabacSlice,
+        mb_x: usize,
+        mb_y: usize,
+        coded: &Inter8Coded,
+    ) -> u32 {
+        let luma_cbp = coded.luma_cbp;
+        let chroma = &coded.chroma;
+        let cbp = luma_cbp | (chroma.cbp << 4);
+        cabac.cbp_luma(mb_x, mb_y, luma_cbp, false);
+        cabac.cbp_chroma(mb_x, mb_y, chroma.cbp, false);
+        if self.transform_8x8_mode && luma_cbp != 0 {
+            let ts = self.neighbor_transform_size(mb_x, mb_y);
+            cabac.transform_size(ts, true);
+        }
+
+        let mut stored_cbp = cbp;
+        if cbp != 0 {
+            cabac.qp_delta(i32::from(self.qp));
+            let order = coeff_scan_8x8(self.is_field(mb_x, mb_y));
+            for i8x8 in 0..4usize {
+                let mut nz = 0u8;
+                if luma_cbp & (1 << i8x8) != 0 {
+                    let mut scan = [0i32; 64];
+                    for (k, slot) in scan.iter_mut().enumerate() {
+                        *slot = coded.levels[i8x8][order[k] as usize];
+                    }
+                    nz = cabac.luma_8x8(&scan).min(16);
+                }
+                // The decoder broadcasts the 8x8 non-zero count to all four
+                // constituent 4x4 blocks for neighbour context.
+                for k in 0..4 {
+                    let raster = SCAN_TO_RASTER[i8x8 * 4 + k];
+                    let bx = raster % 4;
+                    let by = raster / 4;
+                    self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
+                }
+            }
+            stored_cbp |= self.write_chroma_cabac(cabac, mb_x, mb_y, chroma, false);
+        } else {
+            self.clear_nnz(mb_x, mb_y);
+        }
+        stored_cbp
+    }
+
+    /// Rate-distortion choice between the 4x4 and 8x8 luma transform of one
+    /// CABAC-coded inter macroblock (`i8x8_rd`): each variant is coded into a
+    /// trial, the cheaper `bits + ssd / lambda^2` wins, and the winner is kept
+    /// (8x8) or re-coded after rolling the trial back (4x4). The prediction
+    /// must already be in `recon`; the macroblock must allow the 8x8 transform
+    /// (H.264 7.3.5.3.1, every partition 8x8 or larger).
+    fn write_inter_residual_cabac_rd(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u32 {
+        if !(self.i8x8_rd && self.transform_8x8_mode) {
+            let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+            return self.write_inter_residual_cabac(
+                cabac,
+                mb_x,
+                mb_y,
+                &coded.levels,
+                coded.luma_cbp,
+                &coded.chroma,
+                true,
+            );
+        }
+
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let start = cabac.bits_written();
+        let coded4 = self.code_inter_residual(source, recon, mb_x, mb_y);
+        self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded4.levels,
+            coded4.luma_cbp,
+            &coded4.chroma,
+            true,
+        );
+        let bits4 = cabac.bits_written() - start;
+        let ssd4 = self.mb_ssd(source, recon, mb_x, mb_y);
+        cabac.rollback(checkpoint);
+        self.restore_samples(recon, mb_x, mb_y, state);
+
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let start = cabac.bits_written();
+        let coded8 = self.code_inter_residual_8x8(source, recon, mb_x, mb_y);
+        let cbp8 = self.write_inter_residual_cabac_8x8(cabac, mb_x, mb_y, &coded8);
+        let bits8 = cabac.bits_written() - start;
+        let ssd8 = self.mb_ssd(source, recon, mb_x, mb_y);
+
+        if bits8 as f64 + ssd8 as f64 / self.lambda2 < bits4 as f64 + ssd4 as f64 / self.lambda2 {
+            // The 8x8 trial already wrote the chosen syntax and
+            // reconstruction; keeping it avoids coding the macroblock twice.
+            // The flag is only in the stream when the luma CBP is non-zero.
+            self.transform_8x8[mb_y * self.mb_width + mb_x] = coded8.luma_cbp != 0;
+            cbp8
+        } else {
+            cabac.rollback(checkpoint);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+            self.write_inter_residual_cabac(
+                cabac,
+                mb_x,
+                mb_y,
+                &coded.levels,
+                coded.luma_cbp,
+                &coded.chroma,
+                true,
+            )
+        }
     }
 
     /// Codes one P_16x8 (`split_16x8`) or P_8x16 macroblock with CABAC.
@@ -5761,15 +5849,7 @@ impl MbCoder {
         }
         cabac.end_inter_mb(mb_x, mb_y);
 
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -5876,37 +5956,21 @@ impl MbCoder {
         }
         cabac.end_inter_mb(mb_x, mb_y);
 
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        cabac.cbp_luma(mb_x, mb_y, coded.luma_cbp, false);
-        cabac.cbp_chroma(mb_x, mb_y, coded.chroma.cbp, false);
-
         let dct8x8_allowed = plans.iter().all(|plan| plan.sub_mb_type == 0);
-        if self.transform_8x8_mode && coded.luma_cbp != 0 && dct8x8_allowed {
-            let ts = self.neighbor_transform_size(mb_x, mb_y);
-            cabac.transform_size(ts, false); // inter uses the 4x4 transform here
-        }
-
-        let cbp = coded.luma_cbp | (coded.chroma.cbp << 4);
-        let mut stored_cbp = cbp;
-        if cbp != 0 {
-            cabac.qp_delta(i32::from(self.qp));
-            for scan_idx in 0..16 {
-                let raster = SCAN_TO_RASTER[scan_idx];
-                let group = (raster / 4 / 2) * 2 + (raster % 4) / 2;
-                let nz = if coded.luma_cbp & (1 << group) != 0 {
-                    let nnz = self.nnz_view();
-                    cabac.luma_4x4(mb_x, mb_y, &nnz, false, raster, &coded.levels[raster])
-                } else {
-                    0
-                };
-                let bx = raster % 4;
-                let by = raster / 4;
-                self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
-            }
-            stored_cbp |= self.write_chroma_cabac(cabac, mb_x, mb_y, &coded.chroma, false);
+        let stored_cbp = if dct8x8_allowed {
+            self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y)
         } else {
-            self.clear_nnz(mb_x, mb_y);
-        }
+            let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+            self.write_inter_residual_cabac(
+                cabac,
+                mb_x,
+                mb_y,
+                &coded.levels,
+                coded.luma_cbp,
+                &coded.chroma,
+                false,
+            )
+        };
 
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
@@ -7808,15 +7872,7 @@ impl MbCoder {
         self.recon_direct(recon, past, future, blocks, mb_x, mb_y);
         cabac.b_direct_type(mb_x, mb_y);
         self.store_direct_blocks(mb_x, mb_y, blocks);
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, true, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -7850,15 +7906,7 @@ impl MbCoder {
         cabac.end_inter_mb(mb_x, mb_y);
         self.set_mv(mb_x, mb_y, mv, 0);
         self.set_mv_l1(mb_x, mb_y, [0, 0], -1);
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -7910,15 +7958,7 @@ impl MbCoder {
         cabac.end_inter_mb(mb_x, mb_y);
         self.set_mv_l1(mb_x, mb_y, mv1, 0);
 
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -7954,15 +7994,7 @@ impl MbCoder {
         cabac.partition_mvd(1, 0, 0, 4, 4, mvd);
         cabac.end_inter_mb(mb_x, mb_y);
         self.set_mv_l1(mb_x, mb_y, mv, 0);
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -8011,15 +8043,7 @@ impl MbCoder {
         for part in parts {
             self.commit_b_part(mb_x, mb_y, part);
         }
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        let stored_cbp = self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y);
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
@@ -8078,15 +8102,22 @@ impl MbCoder {
                 self.commit_b_part(mb_x, mb_y, part);
             }
         }
-        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
-        let stored_cbp = self.write_inter_residual_cabac(
-            cabac,
-            mb_x,
-            mb_y,
-            &coded.levels,
-            coded.luma_cbp,
-            &coded.chroma,
-        );
+        // 8x8 partitions are sub_mb_type 0..=3 (Direct/L0/L1/Bi 8x8); the
+        // RD transform choice is only legal when all four are 8x8.
+        let stored_cbp = if plans.iter().all(|plan| plan.sub_mb_type <= 3) {
+            self.write_inter_residual_cabac_rd(cabac, source, recon, mb_x, mb_y)
+        } else {
+            let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+            self.write_inter_residual_cabac(
+                cabac,
+                mb_x,
+                mb_y,
+                &coded.levels,
+                coded.luma_cbp,
+                &coded.chroma,
+                false,
+            )
+        };
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }

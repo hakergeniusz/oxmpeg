@@ -1689,6 +1689,57 @@ fn i8x8_p_slices_decode_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// The CABAC inter 8x8 transform RD must actually change decisions and its
+/// streams must decode identically in oxmpeg and FFmpeg.
+#[test]
+fn i8x8_rd_cabac_p_slices_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 6);
+    let encode = |rd: &str| {
+        let mut enc = H264Encoder::new(&builder_with(
+            64,
+            48,
+            &[
+                ("qp", "24"),
+                ("i8x8", "1"),
+                ("i8x8_rd", rd),
+                ("entropy", "cabac"),
+            ],
+        ))
+        .unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let plain = encode("0");
+    let stream = encode("1");
+    assert_ne!(
+        plain, stream,
+        "i8x8_rd did not change any CABAC inter transform decision"
+    );
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "i8x8rd-cabac") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg, "decoders differ on the CABAC 8x8 RD stream");
+}
+
+/// The option defaults to off: leaving `i8x8_rd` unset must produce exactly
+/// the stream of an explicit `i8x8_rd=0`.
+#[test]
+fn i8x8_rd_off_is_byte_identical_to_unset() {
+    let frames = moving_clip(64, 48, 4);
+    let encode = |extra: &[(&str, &str)]| {
+        let mut options = vec![("qp", "26"), ("i8x8", "1"), ("entropy", "cabac")];
+        options.extend_from_slice(extra);
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &options)).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_eq!(encode(&[]), encode(&[("i8x8_rd", "0")]));
+}
+
 /// FFmpeg's framecrc hash: Adler-32 with the non-standard zero init.
 fn framecrc_hash(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
@@ -2337,6 +2388,77 @@ fn b_mixed_partitions_decode_identically_with_ffmpeg() {
             assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
         }
     }
+}
+
+/// A B_8x8 macroblock with mixed sub-partitions carries no
+/// `transform_size_8x8_flag`: H.264 7.3.5 reads the flag only when
+/// `get_dct8x8_allowed()` is true, and for B_8x8 that requires all four
+/// sub types to be 8x8 (plus `direct_8x8_inference_flag` for B_Direct_8x8).
+/// The encoder must therefore not write one even when the PPS signals
+/// `transform_8x8_mode` and the inter 8x8 transform RD is on; writing it
+/// desynchronises CABAC.
+#[test]
+fn b_mixed_8x8_cabac_i8x8_rd_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 10);
+    let base = [
+        ("qp", "10"),
+        ("bframes", "2"),
+        ("entropy", "cabac"),
+        ("i8x8", "1"),
+        ("i8x8_rd", "1"),
+        ("b16x8", "0"),
+        ("b_l1", "0"),
+        ("b16mix", "0"),
+    ];
+    let stream = encode_b_stream(&frames, 64, 48, &base);
+    assert!(count_b_pictures(&stream) > 0);
+    println!(
+        "b-mixed-i8x8rd: {} bytes, hash {:08x}",
+        stream.len(),
+        framecrc_hash(&stream)
+    );
+
+    // Both features must actually be exercised, or the roundtrip proves
+    // nothing about the mixed-partition transform flag path.
+    let mut no_b8x8 = base.to_vec();
+    no_b8x8.push(("b8x8", "0"));
+    assert_ne!(
+        stream,
+        encode_b_stream(&frames, 64, 48, &no_b8x8),
+        "B_8x8 was never selected"
+    );
+    let no_i8x8 = [
+        ("qp", "10"),
+        ("bframes", "2"),
+        ("entropy", "cabac"),
+        ("b16x8", "0"),
+        ("b_l1", "0"),
+        ("b16mix", "0"),
+    ];
+    assert_ne!(
+        stream,
+        encode_b_stream(&frames, 64, 48, &no_i8x8),
+        "transform_size_8x8_flag was never written"
+    );
+
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    // A spurious transform_size_8x8_flag desynchronises the CABAC residual
+    // and turns the affected B pictures into noise. Both decoders interpret
+    // the malformed stream the same way, so cross-decoder agreement alone
+    // does not catch it; the reconstruction quality does.
+    for (i, frame) in decoded.iter().enumerate() {
+        let psnr = psnr(&frames[i], frame);
+        assert!(psnr > 30.0, "frame {i}: B_8x8 CABAC PSNR {psnr:.2} dB");
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-mixed-i8x8rd") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg, "decoders disagree for {base:?}");
 }
 
 // ---------------------------------------------------------------------------
