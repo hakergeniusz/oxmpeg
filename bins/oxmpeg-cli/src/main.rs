@@ -161,6 +161,121 @@ use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 use tracing::{debug, warn};
 
+// ---------------------------------------------------------------------------
+// Codec-private option validation (issue #365)
+// ---------------------------------------------------------------------------
+
+/// FFmpeg options that oxmpeg does not implement. Rejected with a clear,
+/// option-naming error instead of being silently swallowed as codec-private
+/// options (issue #365).
+const KNOWN_UNIMPLEMENTED_OPTIONS: &[&str] =
+    &["ac", "re", "progress", "itsoffset", "stream_loop", "aspect"];
+
+/// Codec-private option keys that at least one registered encoder or adapter
+/// actually reads via `CodecOptions::get`. Anything else reaching the catch-all
+/// parser arm is rejected instead of being silently ignored.
+const KNOWN_CODEC_OPTIONS: &[&str] = &[
+    // Shared / multi-codec.
+    "maxrate",
+    "bufsize",
+    "vbv_maxrate",
+    "vbv_bufsize",
+    "bitrate",
+    "target_bitrate",
+    "framerate",
+    "fps",
+    "qp",
+    "crf",
+    "preset",
+    "threads",
+    "q:v",
+    "q:a",
+    "qscale",
+    "two_pass",
+    "pass",
+    "passlogfile",
+    "application",
+    "frame_size",
+    "bitrate_mode",
+    "cbr",
+    "vbr",
+    "dtx",
+    "fec",
+    "packet_loss",
+    // H.264 encoder / adapters.
+    "interlaced",
+    "intra",
+    "i4x4",
+    "i8x8",
+    "i8x8_rd",
+    "pcm_fallback",
+    "p8x8",
+    "p8x8_sub",
+    "p16x8",
+    "b8x8",
+    "b16x8",
+    "b_l1",
+    "b16mix",
+    "b8dir",
+    "b_weight",
+    "p_weight",
+    "direct",
+    "deblock",
+    "deblock_alpha",
+    "deblock_beta",
+    "deblock_auto",
+    "gop",
+    "keyint",
+    "intra_refresh",
+    "intra_refresh_period",
+    "bframes",
+    "refs_max",
+    "b_qp_offset",
+    "b_pyramid",
+    "entropy",
+    "crf_mode",
+    "rc_alpha",
+    "rc_unit",
+    // HEVC encoder / adapters.
+    "ctu_size",
+    "max_cu_depth",
+    "deblock_tc",
+    "deblock_search",
+    "anchor_qp",
+    "intra_part",
+    "intra_rd",
+    "i_qp_offset",
+    "mode",
+    // MPEG-4.
+    "inverse-transform",
+    // VP8 / VP9.
+    "multi_ref",
+    "loop_filter",
+    "tx_select",
+    "tx_lambda_pct",
+    "rd_lambda",
+    "sb_size",
+    "part_rd",
+    "inter",
+    "adapt",
+    "golden_interval",
+    // FLAC / PNG / MJPEG / RAV1E.
+    "lpc_type",
+    "ch_mode",
+    "lpc_coeff_precision",
+    "exact_rice_parameters",
+    "prediction_order_method",
+    "compression_level",
+    "filter",
+    "quality",
+    "huffman",
+    "intra_dc_precision",
+    "speed",
+    "quantizer",
+    "min-keyint",
+    "tiles",
+];
+
 mod probe;
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1394,21 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             // Codec-private options: -key value (anything starting with -).
             other if other.len() > 1 => {
                 let key = other.trim_start_matches('-').to_string();
+
+                // Known FFmpeg options oxmpeg does not implement: reject with a
+                // clear message naming the option instead of swallowing it.
+                if KNOWN_UNIMPLEMENTED_OPTIONS.contains(&key.as_str()) {
+                    opts.fail(format!("Option '-{key}' is not supported"));
+                    return opts;
+                }
+
+                // Only genuine codec-private options reach the encoder. Anything
+                // else (typos like -vff, unsupported globals) is rejected.
+                if !KNOWN_CODEC_OPTIONS.contains(&key.as_str()) {
+                    opts.fail(format!("Unrecognized option '-{key}'"));
+                    return opts;
+                }
+
                 i += 1;
                 if i >= args.len() || args[i].starts_with('-') {
                     opts.fail(format!("Unrecognized option '{other}': expected a value"));

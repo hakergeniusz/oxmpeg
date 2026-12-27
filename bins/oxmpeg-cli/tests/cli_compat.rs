@@ -4046,3 +4046,86 @@ fn metadata_maps_to_unknown_input_or_chapter_fail() {
     let mut fixture = MappingFixture::new();
     assert!(fixture.resolve(&bad_chapter).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Issue #365: unimplemented FFmpeg options must not be silently swallowed
+// as codec-private options.
+// ---------------------------------------------------------------------------
+
+/// Codec-private options that at least one encoder or adapter reads are
+/// accepted and reach `EncoderBuilder::options` unchanged.
+#[test]
+fn known_codec_private_options_are_kept() {
+    let cases = [
+        (["-i", "in.mp4", "-qp", "23", "out.mp4"], "qp", "23"),
+        (["-i", "in.mp4", "-crf", "23", "out.mp4"], "crf", "23"),
+        (
+            ["-i", "in.mp4", "-preset", "slow", "out.mp4"],
+            "preset",
+            "slow",
+        ),
+        (["-i", "in.mp4", "-gop", "10", "out.mp4"], "gop", "10"),
+        (
+            ["-i", "in.mp4", "-entropy", "cabac", "out.mp4"],
+            "entropy",
+            "cabac",
+        ),
+        (
+            ["-i", "in.mp4", "-application", "audio", "out.opus"],
+            "application",
+            "audio",
+        ),
+        (
+            ["-i", "in.mp4", "-frame_size", "480", "out.opus"],
+            "frame_size",
+            "480",
+        ),
+    ];
+    for (tokens, key, value) in cases {
+        let opts = ok(&tokens);
+        assert!(
+            opts.codec_options
+                .iter()
+                .any(|(k, v)| k == key && v == value),
+            "expected codec option {key}={value} in {tokens:?}, got {:?}",
+            opts.codec_options
+        );
+    }
+}
+
+/// Typo / unknown options are rejected instead of being silently swallowed as
+/// codec-private options.
+#[test]
+fn unknown_codec_option_is_rejected() {
+    let msg = err(&["-i", "in.mp4", "-vff", "hflip", "out.mp4"]);
+    assert!(msg.contains("vff"), "{msg}");
+
+    let msg = err(&["-i", "in.mp4", "-bitexact", "out.mp4"]);
+    assert!(msg.contains("bitexact"), "{msg}");
+}
+
+/// Known-but-unimplemented FFmpeg options fail with a message naming the
+/// option instead of being silently ignored.
+#[test]
+fn unimplemented_ffmpeg_options_are_rejected() {
+    for option in ["ac", "re", "progress", "itsoffset", "stream_loop", "aspect"] {
+        let arg = format!("-{option}");
+        let msg = err(&["-i", "in.mp4", &arg, "2", "out.mp4"]);
+        assert!(
+            msg.contains(option),
+            "expected error to name {option}, got: {msg}"
+        );
+    }
+}
+
+/// `-ac 2` fails with a message naming the option rather than recording
+/// `ac=2` as a no-op codec option.
+#[test]
+fn ac_is_rejected_named() {
+    let msg = err(&["-i", "in.mp4", "-ac", "2", "out.wav"]);
+    assert!(msg.contains("ac"), "{msg}");
+    assert!(
+        !msg.contains("ac=2"),
+        "ac=2 must not be silently recorded: {msg}"
+    );
+}
