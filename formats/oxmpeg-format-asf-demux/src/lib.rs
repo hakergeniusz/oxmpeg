@@ -208,6 +208,8 @@ struct AsfDemuxer {
     streams: Vec<AsfStream>,
     /// max number of streams, bitrate for each (for streaming)
     stream_bitrates: [u32; MAX_STREAMS],
+    /// display aspect ratio per ASF stream number (container uses index 0)
+    dar: [(i32, i32); MAX_STREAMS],
     /// max number of streams, language for each (RFC1766, e.g. en-US)
     stream_languages: [String; MAX_STREAMS],
     /// Streams returned by read_header, in creation order.
@@ -268,6 +270,7 @@ impl AsfDemuxer {
             asfid2avid: [-1; MAX_STREAMS],
             streams: (0..MAX_STREAMS).map(|_| AsfStream::default()).collect(),
             stream_bitrates: [0; MAX_STREAMS],
+            dar: [(0, 0); MAX_STREAMS],
             stream_languages: std::array::from_fn(|_| String::new()),
             out_streams: Vec::new(),
             out_stream_ids: Vec::new(),
@@ -772,10 +775,10 @@ impl AsfDemuxer {
             // My sample has that stream set to 0 maybe that mean the container.
             // ASF stream count starts at 1. I am using 0 to the container value
             // since it's unused.
-            if name == "AspectRatioX" || name == "AspectRatioY" {
-                // FFmpeg stores these as the display aspect ratio; `Stream`
-                // has no SAR field, so consume the value (DIVERGENCES.md).
-                let _ = get_value(io, value_type)?;
+            if name == "AspectRatioX" {
+                self.dar[0].0 = get_value(io, value_type)? as i32;
+            } else if name == "AspectRatioY" {
+                self.dar[0].1 = get_value(io, value_type)? as i32;
             } else {
                 get_tag(io, metadata, &name, value_type, value_len, self.export_xmp)?;
             }
@@ -818,10 +821,16 @@ impl AsfDemuxer {
                 name_len_utf16, value_type, value_len, name, "ASF metadata entry"
             );
 
-            if name == "AspectRatioX" || name == "AspectRatioY" {
-                // FFmpeg stores these as the display aspect ratio; `Stream`
-                // has no SAR field, so consume the value (DIVERGENCES.md).
-                let _ = get_value(io, value_type)?;
+            if name == "AspectRatioX" {
+                let aspect_x = get_value(io, value_type)? as i32;
+                if (stream_num as usize) < MAX_STREAMS {
+                    self.dar[stream_num as usize].0 = aspect_x;
+                }
+            } else if name == "AspectRatioY" {
+                let aspect_y = get_value(io, value_type)? as i32;
+                if (stream_num as usize) < MAX_STREAMS {
+                    self.dar[stream_num as usize].1 = aspect_y;
+                }
             } else if stream_num > 0 && usize::from(stream_num) < MAX_STREAMS {
                 let mut stream_meta =
                     std::mem::take(&mut self.streams[usize::from(stream_num)].metadata);
@@ -1242,9 +1251,11 @@ impl AsfDemuxer {
                         let aspect_num = u32::from(io.read_u8()?);
                         let aspect_den = u32::from(io.read_u8()?);
                         if aspect_num > 0 && aspect_den > 0 && self.stream_index >= 0 {
-                            // FFmpeg stores this as the stream's sample aspect
-                            // ratio; oxmpeg's `Stream` has no SAR field, so it
-                            // is parsed and dropped (DIVERGENCES.md).
+                            let si = self.stream_index as usize;
+                            if si < self.out_streams.len() {
+                                self.out_streams[si].sample_aspect_ratio =
+                                    Rational::new(aspect_num as i32, aspect_den as i32);
+                            }
                         }
                     }
                     0x2A => {
@@ -1800,6 +1811,10 @@ impl AsfDemuxer {
 // ---------------------------------------------------------------------------
 
 impl Demuxer for AsfDemuxer {
+    fn updated_streams(&self) -> Option<&[Stream]> {
+        Some(&self.out_streams)
+    }
+
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
         let g = read_guid(io)?;
         if g != ASF_HEADER {
@@ -1893,8 +1908,25 @@ impl Demuxer for AsfDemuxer {
             if st.codec_params.bit_rate == 0 {
                 st.codec_params.bit_rate = i64::from(self.stream_bitrates[i]);
             }
-            // FFmpeg also sets sample_aspect_ratio from asf->dar[i]; Stream
-            // has no SAR field (DIVERGENCES.md).
+            if self.dar[i].0 > 0 && self.dar[i].1 > 0 {
+                let (n, d, _) = oxmpeg_core::rational::reduce(
+                    i64::from(self.dar[i].0),
+                    i64::from(self.dar[i].1),
+                    i64::from(i32::MAX),
+                );
+                st.sample_aspect_ratio = Rational::new(n, d);
+            } else if self.dar[0].0 > 0
+                && self.dar[0].1 > 0
+                && st.codec_params.media_type == MediaType::Video
+            {
+                // Use ASF container value if the stream doesn't set AR.
+                let (n, d, _) = oxmpeg_core::rational::reduce(
+                    i64::from(self.dar[0].0),
+                    i64::from(self.dar[0].1),
+                    i64::from(i32::MAX),
+                );
+                st.sample_aspect_ratio = Rational::new(n, d);
+            }
             // copy and convert language codes to the frontend
             if self.streams[i].stream_language_index < 128 {
                 let rfc1766 =

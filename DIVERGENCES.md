@@ -517,15 +517,6 @@ and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
 ## ASF (WMV/WMA) demuxer
 
-### Stream aspect ratio
-
-**FFmpeg**: Applies `AspectRatioX`/`AspectRatioY` metadata and payload
-extension `0x54` to `AVStream.sample_aspect_ratio`.
-
-**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so the values are
-parsed (to keep the object cursor in sync) and dropped. Pixel dimensions
-are unaffected.
-
 ### Language codes
 
 **FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
