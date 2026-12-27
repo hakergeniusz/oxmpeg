@@ -1376,7 +1376,7 @@ without a measured bin-level divergence.
 
 ## Appendix M: MBAFF first divergence (HCAMFF1_HHI, 2026-11-27)
 
-# H.264 MBAFF measured ground truth: HCAMFF1_HHI (2026-11-27)
+### H.264 MBAFF measured ground truth: HCAMFF1_HHI (2026-11-27)
 
 Agent worktree: `<worktree>/h264-mbaff`
 Base: HEAD `5e47eb4`, tree left clean. No patch committed.
@@ -1565,7 +1565,7 @@ timeouts). Final PAFF pixels still diverged because full field pairing,
 field-view MC and field deblock were out of scope for this entropy fix;
 Appendix Q later added a bounded implementation.
 
-# H.264 PAFF bottom-field first divergent CABAC bin (2026-11-27)
+### H.264 PAFF bottom-field first divergent CABAC bin (2026-11-27)
 
 Worktree: `<worktree>/paff-bins`
 Base: HEAD `5e47eb4`. Temporary `tracing::trace!` probes were added and then

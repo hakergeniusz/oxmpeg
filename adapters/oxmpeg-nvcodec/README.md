@@ -11,7 +11,8 @@ selected unless a caller asks for it by name. Per the project hardware policy it
 feature-gated and never replaces the software decoders.
 * With default features the crate only provides the hand-written FFI layout definitions
 in [`ffi`] (checked against the C headers by unit tests) and registers nothing.
-* The `nvdec` feature enables the runtime loader, [`probe`], the H.264 decode session
+* The `nvdec` feature enables the runtime loader, [`probe`], the H.264
+decode session (parser, decoder, frame download) and the decoder factory.
 
 ## API
 

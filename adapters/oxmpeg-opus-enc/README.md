@@ -12,6 +12,8 @@ to describe an Opus stream. One or two channels are a single Opus stream (channe
 mapping family 0); 3-8 channels use the multistream wrapper with mapping family 1, i.e.
 Vorbis channel order (RFC 7845 §5.1.1), reordering the native-order input first. The
 encoder delay it declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
+CELT-only coding (restricted low delay, or 2.5/5 ms frames, which SILK
+cannot code), 312 for SILK/hybrid modes.
 
 ## API
 

@@ -12,6 +12,8 @@ Extension delays for the stream `nb_frames`/`duration`, then seeks back. Packets
 split per image descriptor: the first packet carries the file header (signature, logical
 screen descriptor, global color table) followed by any extensions and the first image,
 mirroring the packets FFmpeg's GIF parser hands to `gifdec`. Packet timestamps are in
+the stream time base 1/100 (centiseconds); a GCE delay of 0 becomes the FFmpeg
+default delay of 10, and frames without a preceding GCE also use 10.
 
 ## API
 

@@ -30,10 +30,10 @@ bins/oxmpeg-cli, bins/oxmpeg-play
 crates/oxmpeg                   facade crate (feature-gated re-exports)
 ```
 
-Each layer depends only on the layers above it. `oxmpeg-core` has no
-dependency on any other workspace crate; the framework crates depend on
-`oxmpeg-core`; implementation crates depend on the framework crate for their
-kind; binaries depend on whichever implementation crates they link.
+Each layer depends only on the layers above it: `oxmpeg-core` depends on no
+other workspace crate, the framework crates depend on `oxmpeg-core`,
+implementation crates depend on the framework crate for their kind, and
+binaries depend on whichever implementation crates they link.
 
 ### Crates
 
@@ -194,10 +194,10 @@ Every implementation crate links itself into the framework with
 | format | `&'static dyn MuxerFactory` | `formats/...` |
 | filter | `&'static dyn FilterFactory` | `filters/...` |
 
-Because registration happens at link time, a binary only gets a codec or
-format if the corresponding crate is actually linked. That is why the facade
-and the binaries carry `use oxmpeg_codec_<name> as _;` lines: they force the
-crate into the link so its `inventory::submit!` entries are present.
+Registration happens at link time, so a binary only gets a codec or format
+if the corresponding crate is linked. The facade and the binaries therefore
+carry `use oxmpeg_codec_<name> as _;` lines, which force the crate into the
+link so its `inventory::submit!` entries are present.
 
 ## Data flow
 
@@ -265,7 +265,7 @@ git-only crate; depend on `oxmpeg-rav1d` directly instead.
 ## Wiring a new codec or format
 
 The facade and workspace are the part people forget; the full checklists live
-in `CONTRIBUTING.md` ("Adding a new codec", "Adding a new format"). In short:
+in `CONTRIBUTING.md` ("Adding a new codec", "Adding a new format").
 
 For a codec:
 

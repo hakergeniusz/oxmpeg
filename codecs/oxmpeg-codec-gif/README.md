@@ -12,6 +12,12 @@ extensions and image descriptors only and composite onto the existing canvas, ho
 Graphic Control Extension disposal methods (none / leave in place / restore to
 background / restore to previous) exactly as FFmpeg does.
 Output format: FFmpeg's GIF decoder declares `AV_PIX_FMT_RGB32`, which is
+`PixelFormat::Bgra` on little-endian targets. This decoder therefore emits
+[`PixelFormat::Bgra`] frames at logical-screen size (alpha `0xff` for opaque
+palette entries, `0x00` for the transparent placeholder color). It does not
+emit `Pal8`: disposal compositing has to happen in RGB space whenever frames
+carry different local color tables, which a paletted canvas cannot represent,
+and FFmpeg's own decoder expands to RGB32 for the same reason.
 
 ## API
 

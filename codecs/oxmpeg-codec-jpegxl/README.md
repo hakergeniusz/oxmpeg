@@ -12,6 +12,10 @@ indexed jxlp, largesize and size-0 boxes),
 - the image header: size (xsize/ysize), orientation, intrinsic and preview sizes,
 animation header, bit depth, extra channels incl. alpha, colour encoding bundle (colour
 space / white point / primaries / transfer characteristics, with the ICC-profile flag
+recorded),
+- the first frame header prefix: type, encoding (VarDCT vs modular), flags, upsampling,
+group size shift, pass count, crop rectangle, blend modes, duration, last-frame flag
+and frame name.
 
 ## API
 

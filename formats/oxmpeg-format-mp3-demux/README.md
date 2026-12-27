@@ -12,6 +12,9 @@ stream time base `1/14112000` (the lcm of every MPEG audio sample rate,
 `avpriv_set_pts_info(st, 64, 1, 14112000)`).
 ID3v2 tags at the start are read through [`oxmpeg_format::id3v2`] (text metadata and
 `CHAP` chapters) and skipped; an ID3v1 tag at the end is skipped. Xing/Info and VBRI
+headers describe the stream (frame count, byte size, encoder delay/padding)
+and are metadata, not audio: the frame that carries them is not emitted as
+a packet.
 
 ## API
 
