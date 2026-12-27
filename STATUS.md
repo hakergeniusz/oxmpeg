@@ -9,8 +9,8 @@ rows stating an SNR. The HEVC sweep uses the reference flags
 measurement. Research appendices keep their original dates and commits; the
 numbers below are the current ones.
 
-Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
-0.3.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
+Release: **v0.5.0** (tag `v0.5.0` -> `b90f764` peeled, 2026-12-23); workspace version
+0.5.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
 crate inventory, branch ancestry (`git merge-base --is-ancestor` /
 `git cherry`) and `wc -l` counts; the suite counts below are the
 2026-12-12 measurements and were not re-run for this audit. Rechecked
@@ -123,11 +123,8 @@ noted, `git cherry main <branch>` (`+` = no patch-equivalent in main).
 - AV1 decode 30-clip corpus pass: `agent/av1-dec-corpus` (tip `d63e9bd`,
   commits `d24b95f` + `d63e9bd`) - unmerged; the main/v0.3.0 claim is the
   4/4 FATE row above.
-- GIF (`agent/gif-m1` `3c461c3`), PNM/BMP (`agent/pnm-bmp` `c2e48d4`) and
+- PNM (`agent/pnm-bmp` `c2e48d4`, PNM portion only; BMP is in main) and
   TGA/PCX (`agent/tga-pcx` `09b0433`): committed on those branches only.
-- VP8 encoder M1, keyframe-only (`agent/issue37-vp8enc` `9010c40`).
-- FLAC encoder M1 (`agent/flac-enc` `d2c5014`); FLAC demux/mux is in main
-  (above), encoding is not.
 - Fragmented MP4 output (`agent/mp4frag-rebase` `40ee3ac`) and the SVT-AV1
   encoder adapter (`agent/svt-m1` `d5ff229`, behind an `svtav1` feature).
 - Dedicated PGS bitmap-subtitle work (`agent/issue34-pgs` `510a03d`); PGS
