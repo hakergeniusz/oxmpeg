@@ -55,6 +55,7 @@ ffv1-oxideav = ["dep:oxmpeg-ffv1-oxideav"]
 vorbis-enc = ["dep:oxmpeg-vorbis-enc"]
 vorbis = ["dep:oxmpeg-codec-vorbis"]
 speex = ["dep:oxmpeg-codec-speex"]
+theora = ["dep:oxmpeg-codec-theora"]
 opus-enc = ["dep:oxmpeg-opus-enc"]
 subtitle-oxideav = ["dep:oxmpeg-subtitle-oxideav"]
 ass-oxideav = ["dep:oxmpeg-ass-oxideav"]
@@ -151,7 +152,7 @@ full = [
     "vp8-encoder",
     "vp9",
     "vp9-encoder",
-    "dep:oxmpeg-codec-theora",
+    "theora",
     "mjpeg",
     "mjpeg-encoder",
     "webp",
