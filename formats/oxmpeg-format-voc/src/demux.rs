@@ -83,9 +83,13 @@ const MAX_PACKET_SIZE: u32 = 2048;
 pub fn voc_tag_to_codec(tag: u16) -> Option<CodecId> {
     match tag {
         0x00 => Some(CodecId::PcmU8),
+        0x01 => Some(CodecId::AdpcmSbpro4),
+        0x02 => Some(CodecId::AdpcmSbpro3),
+        0x03 => Some(CodecId::AdpcmSbpro2),
         0x04 => Some(CodecId::PcmS16le),
         0x06 => Some(CodecId::PcmAlaw),
         0x07 => Some(CodecId::PcmMulaw),
+        0x0200 => Some(CodecId::AdpcmCt),
         _ => None,
     }
 }
@@ -94,9 +98,13 @@ pub fn voc_tag_to_codec(tag: u16) -> Option<CodecId> {
 pub fn codec_to_voc_tag(codec_id: CodecId) -> Option<u16> {
     match codec_id {
         CodecId::PcmU8 => Some(0x00),
+        CodecId::AdpcmSbpro4 => Some(0x01),
+        CodecId::AdpcmSbpro3 => Some(0x02),
+        CodecId::AdpcmSbpro2 => Some(0x03),
         CodecId::PcmS16le => Some(0x04),
         CodecId::PcmAlaw => Some(0x06),
         CodecId::PcmMulaw => Some(0x07),
+        CodecId::AdpcmCt => Some(0x0200),
         _ => None,
     }
 }
@@ -109,6 +117,9 @@ pub fn bits_per_sample(codec_id: CodecId) -> u32 {
         CodecId::PcmS24le | CodecId::PcmS24be => 24,
         CodecId::PcmS32le | CodecId::PcmS32be | CodecId::PcmF32le | CodecId::PcmF32be => 32,
         CodecId::PcmF64le | CodecId::PcmF64be => 64,
+        CodecId::AdpcmSbpro2 => 2,
+        CodecId::AdpcmSbpro3 => 3,
+        CodecId::AdpcmSbpro4 | CodecId::AdpcmCt => 4,
         _ => 0,
     }
 }

@@ -33,6 +33,12 @@ pub trait Pixel: Copy + Default + PartialEq + Eq + std::fmt::Debug {
     fn add(self, other: i32) -> Self {
         Self::from_i32(self.to_i32() + other)
     }
+
+    /// Borrow a plane as 8-bit samples for 8-bit-only NEON assembly dispatch.
+    ///
+    /// Returns `None` for wider sample types so callers fall back to the
+    /// bit-depth-generic scalar kernel without unsafe casts.
+    fn as_u8_samples(plane: &mut [Self]) -> Option<&mut [u8]>;
 }
 
 impl Pixel for u8 {
@@ -48,6 +54,11 @@ impl Pixel for u8 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v.clamp(0, 255) as u8
+    }
+
+    #[inline(always)]
+    fn as_u8_samples(plane: &mut [Self]) -> Option<&mut [u8]> {
+        Some(plane)
     }
 }
 
@@ -66,6 +77,11 @@ impl Pixel for u16 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v.clamp(0, 1023) as u16
+    }
+
+    #[inline(always)]
+    fn as_u8_samples(_plane: &mut [Self]) -> Option<&mut [u8]> {
+        None
     }
 }
 

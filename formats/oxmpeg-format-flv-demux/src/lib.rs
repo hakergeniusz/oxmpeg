@@ -592,7 +592,9 @@ fn process_tag_data(ctx: &mut ScanContext, hdr: &TagHeader, data: &[u8]) -> Resu
             }
 
             let mut payload = rest;
-            if has_packet_type(codec_id) {
+            // Legacy tags carry the packet type as the first payload byte;
+            // enhanced tags already put it in the tag header (flvdec.c).
+            if !enhanced && has_packet_type(codec_id) {
                 let t = *payload.first().ok_or(Error::InvalidData)?;
                 pkt_type = t;
                 payload = &payload[1..];
@@ -672,7 +674,9 @@ fn process_tag_data(ctx: &mut ScanContext, hdr: &TagHeader, data: &[u8]) -> Resu
             }
 
             let mut payload = rest;
-            if has_packet_type(codec_id) {
+            // Legacy tags carry the packet type as the first payload byte;
+            // enhanced tags already put it in the tag header (flvdec.c).
+            if !enhanced && has_packet_type(codec_id) {
                 let t = *payload.first().ok_or(Error::InvalidData)?;
                 pkt_type = t;
                 payload = &payload[1..];
@@ -1154,6 +1158,42 @@ mod tests {
         assert_eq!(packets[0].pts, 240);
         assert_eq!(packets[0].data.data(), &[0, 0, 0, 3, 0x65, 0x88, 0x84]);
         assert!(packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn enhanced_hevc_sequence_header_and_coded_frames() {
+        let hvcc = [
+            1u8, 0x01, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0,
+            0x0f, 0,
+        ];
+        // ExVideoTagHeader with sequence start, key frame and hvc1 fourcc.
+        let mut seq = vec![FLV_IS_EX_HEADER | FLV_FRAME_KEY, b'h', b'v', b'c', b'1'];
+        seq.extend_from_slice(&hvcc);
+        // CodedFrames (not X) carries a 3-byte composition time after hvc1.
+        let mut frames = vec![
+            FLV_IS_EX_HEADER | PACKET_TYPE_CODED_FRAMES | FLV_FRAME_KEY,
+            b'h',
+            b'v',
+            b'c',
+            b'1',
+        ];
+        frames.extend_from_slice(&[0, 0, 40]); // CTS = 40 ms
+        frames.extend_from_slice(&[0, 0, 0, 3, 0x26, 0x01, 0xaa, 0xbb]);
+
+        let bytes = make_flv(&[
+            tag(FLV_TAG_TYPE_VIDEO, 100, &seq),
+            tag(FLV_TAG_TYPE_VIDEO, 200, &frames),
+        ]);
+        let (header, packets) = demux(&bytes);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Hevc);
+        assert_eq!(header.streams[0].codec_params.extradata, hvcc);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].dts, 200);
+        assert_eq!(packets[0].pts, 240);
+        assert_eq!(
+            packets[0].data.data(),
+            &[0, 0, 0, 3, 0x26, 0x01, 0xaa, 0xbb]
+        );
     }
 
     #[test]
