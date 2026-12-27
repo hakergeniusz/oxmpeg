@@ -12,12 +12,13 @@ This repo is `hakergeniusz/oxmpeg` (`origin`), a fork of `sharifhsn/wedeo`
 rejected because of 52 conflicts. Integration happens only via pull requests
 to `main` - see Version control below.
 
-Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
+Measured state, from STATUS.md (verified 2026-12-12; suite counts rechecked 2026-12-17).
+STATUS.md is the authoritative source for these numbers:
 
 | Area | Result |
 |---|---|
-| H.264, four suites combined | 201/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 80/135, JVT-FR-EXT 44/69) |
-| HEVC, native port | 83/227 |
+| H.264, four suites combined | 281/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135, JVT-FR-EXT 69/69) |
+| HEVC, native port | 222/227 |
 | VP9 | 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
 
