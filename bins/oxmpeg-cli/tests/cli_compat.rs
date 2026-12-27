@@ -4080,6 +4080,32 @@ fn known_codec_private_options_are_kept() {
             "frame_size",
             "480",
         ),
+        (
+            ["-i", "in.mp4", "-me_subpel", "0", "out.mp4"],
+            "me_subpel",
+            "0",
+        ),
+        (["-i", "in.mp4", "-loop", "4", "out.webp"], "loop", "4"),
+        (
+            ["-i", "in.mp4", "-loop_count", "4", "out.webp"],
+            "loop_count",
+            "4",
+        ),
+        (
+            ["-i", "in.mp4", "-background", "000000", "out.webp"],
+            "background",
+            "000000",
+        ),
+        (
+            ["-i", "in.mp4", "-ifo_palette", "0", "out.dvdsub"],
+            "ifo_palette",
+            "0",
+        ),
+        (
+            ["-i", "in.mp4", "-palette", "1,2,3", "out.dvdsub"],
+            "palette",
+            "1,2,3",
+        ),
     ];
     for (tokens, key, value) in cases {
         let opts = ok(&tokens);

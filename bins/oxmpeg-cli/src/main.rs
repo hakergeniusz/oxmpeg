@@ -246,6 +246,14 @@ const KNOWN_CODEC_OPTIONS: &[&str] = &[
     "intra_rd",
     "i_qp_offset",
     "mode",
+    "me_subpel",
+    // WebP animated encoder (oxmpeg-codec-webp anim_encoder).
+    "loop",
+    "loop_count",
+    "background",
+    // DVD subtitle decoder (oxmpeg-codec-dvdsub).
+    "ifo_palette",
+    "palette",
     // MPEG-4.
     "inverse-transform",
     // VP8 / VP9.
