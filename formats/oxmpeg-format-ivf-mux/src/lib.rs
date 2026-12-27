@@ -22,10 +22,12 @@
 //   bytes 0-3 : packet size
 //   bytes 4-11: packet pts (raw 64-bit value, AV_NOPTS_VALUE included)
 //
-// FFmpeg's ivf_init() additionally attaches the `vp9_superframe` and
-// `av1_metadata` bitstream filters. The Oxmpeg `Muxer` trait has no BSF hook,
-// so those transforms remain the responsibility of the pipeline that feeds
-// packets to this muxer.
+// FFmpeg's ivf_init() additionally attaches the `vp9_superframe` bitstream
+// filter for VP9 and the `av1_metadata` bitstream filter with `td=insert` for
+// AV1. The `Muxer` trait exposes them through
+// [`Muxer::bitstream_filter_specs`], and the output context applies the
+// declared chain automatically (see `crates/oxmpeg-format/src/context.rs`),
+// mirroring FFmpeg's `ivf_init`.
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -41,10 +43,15 @@ const IVF_FILE_HEADER_LEN: u16 = 32;
 const IVF_FRAME_COUNT_OFFSET: u64 = 24;
 
 /// IVF muxer state. Mirrors FFmpeg's `IVFEncContext`.
+///
+/// `codec_id` is recorded during `write_header` so that
+/// [`Muxer::bitstream_filter_specs`] can declare the codec-specific bitstream
+/// filters FFmpeg attaches in `ivf_init`.
 struct IvfMuxer {
     frame_cnt: u32,
     last_pts: u64,
     last_pkt_duration: i64,
+    codec_id: Option<CodecId>,
 }
 
 impl IvfMuxer {
@@ -53,6 +60,7 @@ impl IvfMuxer {
             frame_cnt: 0,
             last_pts: 0,
             last_pkt_duration: 0,
+            codec_id: None,
         }
     }
 
@@ -74,6 +82,7 @@ impl Muxer for IvfMuxer {
     fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         let stream = streams.first().ok_or(Error::StreamNotFound)?;
         let par = &stream.codec_params;
+        self.codec_id = Some(par.codec_id);
 
         let fourcc = Self::fourcc(par.codec_id).ok_or_else(|| {
             error!("Currently only VP8, VP9 and AV1 are supported!");
@@ -129,6 +138,33 @@ impl Muxer for IvfMuxer {
         }
 
         Ok(())
+    }
+
+    /// Per-stream bitstream filters FFmpeg attaches in `ivf_init`:
+    /// `vp9_superframe` for VP9 and `av1_metadata` for AV1.
+    ///
+    /// FFmpeg reference: `libavformat/ivfenc.c:ivf_init()`.
+    fn bitstream_filters(&self) -> &'static [&'static str] {
+        match self.codec_id {
+            Some(CodecId::Vp9) => &["vp9_superframe"],
+            Some(CodecId::Av1) => &["av1_metadata"],
+            _ => &[],
+        }
+    }
+
+    /// Per-stream bitstream filters with options, matching FFmpeg's
+    /// `ivf_init()`: `vp9_superframe` for VP9 and `av1_metadata` with
+    /// `td=insert` for AV1.
+    ///
+    /// FFmpeg reference: `libavformat/ivfenc.c:ivf_init()`.
+    fn bitstream_filter_specs(
+        &self,
+    ) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+        match self.codec_id {
+            Some(CodecId::Vp9) => &[("vp9_superframe", &[])],
+            Some(CodecId::Av1) => &[("av1_metadata", &[("td", "insert")])],
+            _ => &[],
+        }
     }
 }
 
@@ -396,5 +432,80 @@ mod tests {
         assert_eq!(desc.video_codec, CodecId::Vp8);
         assert_eq!(desc.audio_codec, CodecId::None);
         assert!(factory.create().is_ok());
+    }
+
+    /// Regression: FFmpeg's ivf_init() attaches codec-specific bitstream filters
+    /// before writing packets (`vp9_superframe` for VP9, `av1_metadata` with
+    /// `td=insert` for AV1). The muxer must declare them so OutputContext can
+    /// attach them automatically.
+    ///
+    /// FFmpeg reference: libavformat/ivfenc.c:ivf_init().
+    #[test]
+    fn bitstream_filters_match_ffmpeg_ivf_init() {
+        // Before the header the codec is unknown, so no filter is declared.
+        let muxer = IvfMuxer::new();
+        assert!(muxer.bitstream_filters().is_empty());
+
+        let cases: &[(CodecId, &[&str])] = &[
+            (CodecId::Vp9, &["vp9_superframe"]),
+            (CodecId::Av1, &["av1_metadata"]),
+            (CodecId::Vp8, &[]),
+        ];
+        for (codec_id, expected) in cases {
+            let (io, _shared) = MemoryIo::new(true);
+            let mut io = BufferedIo::new(Box::new(io));
+            let mut muxer = IvfMuxer::new();
+            muxer
+                .write_header(&mut io, &[stream(*codec_id, 64, 48, Rational::new(1, 25))])
+                .unwrap();
+            assert_eq!(
+                muxer.bitstream_filters(),
+                *expected,
+                "bitstream filters for {codec_id:?}"
+            );
+        }
+    }
+
+    /// The AV1 filter must carry the explicit `td=insert` option, matching
+    /// FFmpeg's `ff_stream_add_bitstream_filter(..., "av1_metadata", "td=insert")`.
+    #[test]
+    fn bitstream_filter_specs_match_ffmpeg_ivf_init() {
+        let muxer = IvfMuxer::new();
+        assert!(muxer.bitstream_filter_specs().is_empty());
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Vp9, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        let expected: &[(&str, &[(&str, &str)])] = &[("vp9_superframe", &[])];
+        assert_eq!(muxer.bitstream_filter_specs(), expected);
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Av1, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        let expected: &[(&str, &[(&str, &str)])] = &[("av1_metadata", &[("td", "insert")])];
+        assert_eq!(muxer.bitstream_filter_specs(), expected);
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Vp8, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        assert!(muxer.bitstream_filter_specs().is_empty());
     }
 }

@@ -2462,6 +2462,7 @@ dependencies = [
  "oxmpeg-ac3-oxideav",
  "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-av1-metadata",
  "oxmpeg-bsf-extract-extradata",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
@@ -2619,6 +2620,15 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-aac-adtstoasc"
+version = "0.5.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-av1-metadata"
 version = "0.5.0"
 dependencies = [
  "inventory",
