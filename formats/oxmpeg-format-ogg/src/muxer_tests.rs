@@ -595,9 +595,11 @@ fn opus_chapters_round_trip() {
 
 #[test]
 fn chapter_second_rounding_matches_ffmpeg() {
-    // FFmpeg's writer rounds the seconds and rescales the milliseconds
-    // separately, so 2.5 s is written as CHAPTER000=00:00:03.500 (verified
-    // against ffmpeg -c:a libopus output) and reads back as 3.5 s.
+    // FFmpeg rescales the start directly to milliseconds once and divides down,
+    // so 2.5 s is written as CHAPTER000=00:00:02.500 (not 00:00:03.500) and
+    // reads back as 2500 ms. Rescaling to whole seconds first would discard the
+    // sub-second fraction and let seconds and milliseconds disagree at a
+    // second boundary (see issue #398).
     let chapters = vec![chapter(0, 2500, 3000, "Half")];
     let bytes = write_ogg_chapters(
         CodecId::Vorbis,
@@ -608,7 +610,31 @@ fn chapter_second_rounding_matches_ffmpeg() {
         &chapters,
     );
     let (header, _) = demux_stream(bytes);
-    assert_eq!(header.chapters[0].start, 3500);
+    assert_eq!(header.chapters[0].start, 2500);
+}
+
+#[test]
+fn chapter_fine_timebase_millisecond_precision() {
+    // A sub-millisecond time base (microseconds) must not lose precision: the
+    // start is rescaled to milliseconds once, so 2500123 us = 2.500123 s is
+    // written as 00:00:02.500 and reads back as 2500 ms. The old
+    // second-first rounding rounded to 3 s and wrote 00:00:03.500 (3500 ms),
+    // disagreeing with FFmpeg (issue #398).
+    let mut chapter = Chapter::new(0, Rational::new(1, 1_000_000), 2_500_123, 3_000_000);
+    chapter.set_title("Fine");
+    let chapters = vec![chapter];
+    let bytes = write_ogg_chapters(
+        CodecId::Vorbis,
+        vorbis_extradata(),
+        44_100,
+        &[vec![0u8]],
+        24,
+        &chapters,
+    );
+    let (header, _) = demux_stream(bytes);
+    assert_eq!(header.chapters[0].time_base, Rational::new(1, 1000));
+    assert_eq!(header.chapters[0].start, 2500);
+    assert_eq!(header.chapters[0].title(), Some("Fine"));
 }
 
 /// Find a program on PATH; tests that need it skip when it is absent.

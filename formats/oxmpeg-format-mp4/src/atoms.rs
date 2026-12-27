@@ -11,11 +11,11 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
+use oxmpeg_format::hvcc;
 
 use crate::boxes::{SDTP_DEPENDENCY_NO, SDTP_DEPENDENCY_UNKNOWN, SDTP_DEPENDENCY_YES};
-use crate::hvcc;
 use crate::metadata as tags;
-use crate::muxer::{FragInfo, TrackState};
+use crate::muxer::{FragInfo, TmcdTrackInfo, TrackState};
 
 // ---------------------------------------------------------------------------
 // Core box primitives
@@ -148,12 +148,15 @@ pub(crate) fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> 
 ///
 /// `compact_sample_sizes` selects the compact `stz2` sample-size box for every
 /// track whose sizes fit a 4/8/16-bit field; `false` always writes `stsz`.
+/// `use_metadata_tags` writes metadata in the QuickTime `mdta` layout
+/// (`-movflags +use_metadata_tags`) instead of the iTunes one.
 pub fn write_moov(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
     metadata: &Metadata,
     compact_sample_sizes: bool,
+    use_metadata_tags: bool,
 ) -> Vec<u8> {
     write_moov_inner(
         tracks,
@@ -162,6 +165,7 @@ pub fn write_moov(
         metadata,
         false,
         compact_sample_sizes,
+        use_metadata_tags,
     )
 }
 
@@ -174,8 +178,17 @@ pub fn write_moov_fragmented(
     movie_timescale: u32,
     chapters: &[Chapter],
     metadata: &Metadata,
+    use_metadata_tags: bool,
 ) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, metadata, true, false)
+    write_moov_inner(
+        tracks,
+        movie_timescale,
+        chapters,
+        metadata,
+        true,
+        false,
+        use_metadata_tags,
+    )
 }
 
 fn write_moov_inner(
@@ -185,6 +198,7 @@ fn write_moov_inner(
     metadata: &Metadata,
     fragmented: bool,
     compact_sample_sizes: bool,
+    use_metadata_tags: bool,
 ) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale).
     // A fragmented moov precedes every sample (FFmpeg's empty moov): its
@@ -228,6 +242,16 @@ fn write_moov_inner(
         } else {
             track_movie_duration(track, movie_timescale)
         };
+        // The video track a tmcd track describes references it through
+        // `tref/tmcd`.
+        let tmcd_track_id = tracks
+            .iter()
+            .position(|t| {
+                t.tmcd
+                    .as_ref()
+                    .is_some_and(|info| info.source_track_index == i)
+            })
+            .map(|j| j as u32 + 1);
         let trak = write_trak(
             track,
             track_id,
@@ -236,6 +260,7 @@ fn write_moov_inner(
             chapter_track_id,
             fragmented,
             compact_sample_sizes,
+            tmcd_track_id,
         );
         moov_content.extend_from_slice(&trak);
     }
@@ -247,7 +272,7 @@ fn write_moov_inner(
 
     // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
     // It holds the iTunes metadata (meta/ilst) and the Nero chapter list.
-    let udta = write_udta(chapters, metadata);
+    let udta = write_udta(chapters, metadata, use_metadata_tags);
     if !udta.is_empty() {
         moov_content.extend_from_slice(&udta);
     }
@@ -255,12 +280,12 @@ fn write_moov_inner(
     mp4_box(b"moov", &moov_content)
 }
 
-/// Build a udta box holding the iTunes metadata (`meta/ilst`) and/or the Nero
+/// Build a udta box holding the metadata (`meta/ilst`) and/or the Nero
 /// chapter list (`chpl`), in movenc.c order. Returns an empty vector when
 /// there is nothing to write, so files without metadata stay byte-identical.
-fn write_udta(chapters: &[Chapter], metadata: &Metadata) -> Vec<u8> {
+fn write_udta(chapters: &[Chapter], metadata: &Metadata, use_metadata_tags: bool) -> Vec<u8> {
     let mut content = Vec::new();
-    content.extend_from_slice(&write_meta(metadata));
+    content.extend_from_slice(&write_meta(metadata, use_metadata_tags));
     if !chapters.is_empty() {
         content.extend_from_slice(&write_chpl(chapters));
     }
@@ -270,10 +295,16 @@ fn write_udta(chapters: &[Chapter], metadata: &Metadata) -> Vec<u8> {
     mp4_box(b"udta", &content)
 }
 
-/// Build the iTunes metadata box `meta` with its `hdlr` and `ilst` children
-/// (`mov_write_meta_tag()` + `mov_write_ilst_tag()` in movenc.c). Returns an
-/// empty vector when no tag maps to an atom.
-fn write_meta(metadata: &Metadata) -> Vec<u8> {
+/// Build the metadata box `meta`. With `use_metadata_tags` this is the
+/// QuickTime layout of `mov_write_meta_tag()`: an `mdta` handler, a `keys`
+/// table and an `ilst` indexed by number. Otherwise it is the iTunes layout
+/// with a `mdir` handler and 4CC `ilst` tags. Returns an empty vector when no
+/// tag maps to an atom.
+fn write_meta(metadata: &Metadata, use_metadata_tags: bool) -> Vec<u8> {
+    if use_metadata_tags {
+        return write_meta_mdta(metadata);
+    }
+
     let mut ilst = Vec::new();
 
     for &(atom, key) in tags::MUX_TEXT_TAGS {
@@ -322,19 +353,69 @@ fn write_itunes_hdlr() -> Vec<u8> {
     mp4_box(b"hdlr", &c)
 }
 
-/// One `ilst` text tag: outer atom, then a `data` box with a UTF-8 payload
-/// (`mov_write_string_data_tag()` with long_style = 1).
-fn write_ilst_text(atom: &[u8; 4], value: &str) -> Vec<u8> {
-    if value.is_empty() {
+/// Build the QuickTime `mdta` metadata box (`mov_write_mdta_hdlr_tag()`,
+/// `mov_write_mdta_keys_tag()` and `mov_write_mdta_ilst_tag()` in movenc.c):
+/// every metadata entry becomes a key string and an `ilst` entry indexed by
+/// its 1-based position, carrying the value as UTF-8. Returns an empty vector
+/// when there is no metadata.
+fn write_meta_mdta(metadata: &Metadata) -> Vec<u8> {
+    if metadata.is_empty() {
         return Vec::new();
     }
+
+    let mut keys = Vec::new();
+    let mut ilst = Vec::new();
+    let mut index = 1u32;
+    for (key, value) in metadata.iter() {
+        keys.extend_from_slice(&((key.len() + 8) as u32).to_be_bytes());
+        keys.extend_from_slice(b"mdta");
+        keys.extend_from_slice(key.as_bytes());
+        ilst.extend_from_slice(&mp4_box(&index.to_be_bytes(), &data_utf8(value)));
+        index += 1;
+    }
+
+    let mut keys_box = Vec::with_capacity(8 + keys.len());
+    keys_box.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    keys_box.extend_from_slice(&(index - 1).to_be_bytes()); // entry count
+    keys_box.extend_from_slice(&keys);
+
+    let mut c = Vec::with_capacity(25);
+    c.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    c.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+    c.extend_from_slice(b"mdta"); // handler_type
+    c.extend_from_slice(&0u32.to_be_bytes());
+    c.extend_from_slice(&0u32.to_be_bytes());
+    c.extend_from_slice(&0u32.to_be_bytes());
+    c.push(0);
+    let hdlr = mp4_box(b"hdlr", &c);
+
+    let mut content = Vec::with_capacity(4 + hdlr.len() + 8 + keys_box.len());
+    content.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    content.extend_from_slice(&hdlr);
+    content.extend_from_slice(&mp4_box(b"keys", &keys_box));
+    content.extend_from_slice(&mp4_box(b"ilst", &ilst));
+    mp4_box(b"meta", &content)
+}
+
+/// One `data` box holding a UTF-8 string (`mov_write_string_data_tag()` with
+/// long_style = 1).
+fn data_utf8(value: &str) -> Vec<u8> {
     let mut data = Vec::with_capacity(16 + value.len());
     data.extend_from_slice(&((16 + value.len()) as u32).to_be_bytes()); // data box size
     data.extend_from_slice(b"data");
     data.extend_from_slice(&1u32.to_be_bytes()); // type = UTF-8
     data.extend_from_slice(&0u32.to_be_bytes()); // locale
     data.extend_from_slice(value.as_bytes());
-    mp4_box(atom, &data)
+    data
+}
+
+/// One `ilst` text tag: outer atom, then a `data` box with a UTF-8 payload
+/// (`mov_write_string_data_tag()` with long_style = 1).
+fn write_ilst_text(atom: &[u8; 4], value: &str) -> Vec<u8> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    mp4_box(atom, &data_utf8(value))
 }
 
 /// One `ilst` integer tag with a 1- or 4-byte big-endian payload
@@ -470,6 +551,10 @@ fn write_mvhd(timescale: u32, duration: u64, next_track_id: u32, creation_time: 
 // Track boxes
 // ---------------------------------------------------------------------------
 
+// Mirrors FFmpeg's mov_write_trak (movenc.c) parameter set: the cross-track
+// ids and format flags are independent inputs from the caller, so bundling
+// them would obscure the correspondence with the C source.
+#[allow(clippy::too_many_arguments)]
 fn write_trak(
     track: &TrackState,
     track_id: u32,
@@ -478,26 +563,28 @@ fn write_trak(
     chapter_track_id: Option<u32>,
     fragmented: bool,
     compact_sample_sizes: bool,
+    tmcd_track_id: Option<u32>,
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
-    // FFmpeg writes edts between tkhd and mdia. The chapter text track gets
-    // a full-span no-op edit list like any other track in movenc. A
-    // fragmented moov is written before the first fragment, so its edit list
-    // is only emitted when it says something (priming or start delay).
+    // FFmpeg writes edts between tkhd and mdia. The chapter text track and
+    // the timecode track get a full-span no-op edit list like any other
+    // track in movenc. A fragmented moov is written before the first
+    // fragment, so its edit list is only emitted when it says something
+    // (priming or start delay).
     let needs_edts = if fragmented {
         track.fragmented_edit_needed()
     } else {
-        track.has_edit_list() || track.chapter_track
+        track.has_edit_list() || track.chapter_track || track.tmcd.is_some()
     };
     if needs_edts {
         content.extend_from_slice(&write_edts(track, movie_timescale, fragmented));
     }
-    // `tref` follows edts: regular tracks point at the chapter track.
-    if let Some(chapter_id) = chapter_track_id
-        && !track.chapter_track
-    {
-        content.extend_from_slice(&write_tref_chap(chapter_id));
+    // `tref` follows edts: regular tracks may point at the chapter and
+    // timecode tracks, which themselves carry no reference.
+    let chapter_ref = chapter_track_id.filter(|_| !track.chapter_track && track.tmcd.is_none());
+    if chapter_ref.is_some() || tmcd_track_id.is_some() {
+        content.extend_from_slice(&write_tref(chapter_ref, tmcd_track_id));
     }
     content.extend_from_slice(&write_mdia(
         track,
@@ -515,11 +602,17 @@ fn write_trak(
     mp4_box(b"trak", &content)
 }
 
-/// Build a `tref` box with a `chap` reference to `track_id` (the chapter
-/// track that provides the chapters for this track).
-fn write_tref_chap(track_id: u32) -> Vec<u8> {
-    let chap = mp4_box(b"chap", &track_id.to_be_bytes());
-    mp4_box(b"tref", &chap)
+/// Build a `tref` box referencing the chapter track (`chap`) and/or the
+/// timecode track (`tmcd`) that provide auxiliary data for this track.
+fn write_tref(chapter_track_id: Option<u32>, tmcd_track_id: Option<u32>) -> Vec<u8> {
+    let mut content = Vec::new();
+    if let Some(id) = chapter_track_id {
+        content.extend_from_slice(&mp4_box(b"chap", &id.to_be_bytes()));
+    }
+    if let Some(id) = tmcd_track_id {
+        content.extend_from_slice(&mp4_box(b"tmcd", &id.to_be_bytes()));
+    }
+    mp4_box(b"tref", &content)
 }
 
 /// One `elst` entry: segment duration (movie timescale), media time (track
@@ -646,8 +739,10 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
     let height_fp = track.height << 16;
     c.extend_from_slice(&width_fp.to_be_bytes());
     c.extend_from_slice(&height_fp.to_be_bytes());
-    // flags = 0x03 (track_enabled | track_in_movie)
-    full_box(b"tkhd", version, 0x03, &c)
+    // flags = track_enabled | track_in_movie. The timecode track is not
+    // enabled, matching movenc's tkhd for tmcd tracks.
+    let flags = if track.tmcd.is_some() { 0x02 } else { 0x03 };
+    full_box(b"tkhd", version, flags, &c)
 }
 
 // ---------------------------------------------------------------------------
@@ -717,9 +812,11 @@ fn mov_language_code(language: &str) -> Option<u16> {
 }
 
 fn write_hdlr(track: &TrackState) -> Vec<u8> {
-    // The QuickTime chapter track is a `text` track, but movenc still labels
-    // it SubtitleHandler.
-    let (handler_type, name) = if track.chapter_track {
+    // `mov_write_hdlr_tag()`: the timecode track has its own handler, while
+    // the QuickTime chapter track is a `text` track labelled SubtitleHandler.
+    let (handler_type, name) = if track.tmcd.is_some() {
+        (b"tmcd", b"TimeCodeHandler\0" as &[u8])
+    } else if track.chapter_track {
         (b"text", b"SubtitleHandler\0" as &[u8])
     } else {
         match track.media_type {
@@ -745,7 +842,11 @@ fn write_hdlr(track: &TrackState) -> Vec<u8> {
 
 fn write_minf(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
     let mut content = Vec::new();
-    if track.chapter_track {
+    if track.tmcd.is_some() {
+        // MP4 mode writes a null media header for timecode tracks; the
+        // gmhd/tcmi form is QuickTime-only (mov_write_minf_tag()).
+        content.extend_from_slice(&write_nmhd());
+    } else if track.chapter_track {
         content.extend_from_slice(&write_chapter_gmhd());
     } else {
         match track.media_type {
@@ -906,7 +1007,9 @@ fn write_stbl(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
 }
 
 fn write_stsd(track: &TrackState) -> Vec<u8> {
-    let entry = if track.chapter_track {
+    let entry = if let Some(info) = &track.tmcd {
+        write_tmcd_entry(track, info)
+    } else if track.chapter_track {
         write_chapter_text_entry(track)
     } else {
         match track.codec_id {
@@ -915,6 +1018,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             CodecId::Av1 => write_av01_entry(track),
             CodecId::Prores => write_prores_entry(track),
             CodecId::Aac => write_mp4a_entry(track),
+            CodecId::Opus => write_opus_entry(track),
             CodecId::SubMovText
             | CodecId::SubSrt
             | CodecId::SubWebvtt
@@ -927,6 +1031,23 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&1u32.to_be_bytes()); // entry_count
     c.extend_from_slice(&entry);
     full_box(b"stsd", 0, 0, &c)
+}
+
+/// `tmcd` sample entry of a timecode track (`mov_write_tmcd_tag()` in
+/// movenc.c): data-reference index, timecode flags, the track timescale, the
+/// frame duration and the frame count.
+fn write_tmcd_entry(track: &TrackState, info: &TmcdTrackInfo) -> Vec<u8> {
+    let mut c = Vec::with_capacity(28);
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    c.extend_from_slice(&0u32.to_be_bytes()); // flags
+    c.extend_from_slice(&info.flags.to_be_bytes()); // flags (timecode)
+    c.extend_from_slice(&track.timescale.to_be_bytes()); // timescale
+    c.extend_from_slice(&info.frame_duration.to_be_bytes()); // frame duration
+    c.push(info.nb_frames); // number of frames
+    c.push(0); // reserved
+    c.extend_from_slice(&0u16.to_be_bytes()); // no source reference name
+    mp4_box(b"tmcd", &c)
 }
 
 /// stts — decoding time-to-sample (run-length encoded durations).
@@ -1365,7 +1486,7 @@ fn write_hvc1_entry(track: &TrackState) -> Vec<u8> {
 
     // hvcC box: extradata may already be hvcC, or Annex B VPS/SPS/PPS.
     if !track.extradata.is_empty()
-        && let Ok(record) = hvcc::build_hvcc(&track.extradata)
+        && let Ok(record) = hvcc::build_hvcc(&track.extradata, true)
     {
         c.extend_from_slice(&mp4_box(b"hvcC", &record));
     }
@@ -1417,6 +1538,71 @@ fn write_av01_entry(track: &TrackState) -> Vec<u8> {
     }
 
     mp4_box(b"av01", &c)
+}
+
+/// Opus sample entry (`Opus`) with a `dOps` OpusSpecificBox, per FFmpeg's
+/// `mov_write_dops_tag()` in movenc.c.
+///
+/// The extradata is an Ogg OpusHead of at least 19 bytes: the `OpusHead`
+/// magic, version, channel count, pre-skip, input sample rate, output gain
+/// and mapping family, plus an optional channel mapping table. dOps stores
+/// the same fields in big-endian order, followed by the channel mapping
+/// table when the family is nonzero. It is written as a plain box whose
+/// first payload byte is the version, so the demuxer's `parse_opus_entry`
+/// reads it back directly.
+fn write_opus_entry(track: &TrackState) -> Vec<u8> {
+    let extradata = &track.extradata;
+    // OpusHead layout:
+    // [0..8]  = "OpusHead" magic
+    // [8]     = version (1)
+    // [9]     = channel count
+    // [10..12]= pre-skip (LE u16, samples)
+    // [12..16]= input sample rate (LE u32, Hz)
+    // [16..18]= output gain (LE i16, dB * 256)
+    // [18]    = mapping family
+    // [19..]  = channel mapping table (2 + channels bytes when family != 0)
+    let channels = extradata[9].max(1);
+    let pre_skip = u16::from_le_bytes([extradata[10], extradata[11]]);
+    let input_rate =
+        u32::from_le_bytes([extradata[12], extradata[13], extradata[14], extradata[15]]);
+    let output_gain = i16::from_le_bytes([extradata[16], extradata[17]]);
+    let mapping_family = extradata[18];
+
+    // Build the dOps payload. The oxmpeg demuxer's parse_opus_entry reads
+    // version + channels as plain bytes, pre-skip/input-rate/gain as
+    // little-endian (matching the Ogg OpusHead layout), then the mapping
+    // family. FFmpeg's mov_write_dops_tag() stores these same fields
+    // little-endian in a big-endian container; follow that so the demuxer
+    // can reconstruct the OpusHead verbatim.
+    let mut dops = Vec::with_capacity(11 + 2 + channels as usize);
+    dops.push(0); // version
+    dops.push(channels);
+    dops.extend_from_slice(&pre_skip.to_le_bytes());
+    dops.extend_from_slice(&input_rate.to_le_bytes());
+    dops.extend_from_slice(&output_gain.to_le_bytes());
+    dops.push(mapping_family);
+    if mapping_family != 0 {
+        let table_start = 19usize;
+        let table_len = 2 + channels as usize;
+        if extradata.len() >= table_start + table_len {
+            dops.extend_from_slice(&extradata[table_start..table_start + table_len]);
+        }
+    }
+
+    let mut c = Vec::with_capacity(28 + dops.len());
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    c.extend_from_slice(&[0u8; 8]); // reserved
+    c.extend_from_slice(&(channels as u16).to_be_bytes()); // channel count
+    c.extend_from_slice(&16u16.to_be_bytes()); // sample_size = 16
+    c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    c.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    // sample_rate in 16.16 fixed point (Opus is decoded at 48 kHz)
+    c.extend_from_slice(&(track.sample_rate.min(65535) << 16).to_be_bytes());
+
+    c.extend_from_slice(&mp4_box(b"dOps", &dops));
+
+    mp4_box(b"Opus", &c)
 }
 
 /// mp4a sample entry for AAC.
@@ -2050,6 +2236,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
+            tmcd: None,
         };
 
         let edts = write_edts(&track, 48_000, false);
@@ -2072,7 +2259,7 @@ mod tests {
     fn itunes_ilst_matches_ffmpeg_layout() {
         let mut metadata = Metadata::new();
         metadata.set("title", "T");
-        let udta = write_udta(&[], &metadata);
+        let udta = write_udta(&[], &metadata, false);
 
         assert_eq!(udta.len(), 86);
         assert_eq!(&udta[0..4], &86u32.to_be_bytes());
@@ -2096,14 +2283,55 @@ mod tests {
         assert_eq!(udta[85], b'T');
     }
 
+    /// Byte layout must match FFmpeg's mov_write_meta_tag() with
+    /// use_metadata_tags: udta > meta (version/flags 0) > hdlr (mdta) >
+    /// keys (one entry per metadata key) > ilst > index > data (UTF-8).
+    #[test]
+    fn mdta_meta_matches_ffmpeg_layout() {
+        let mut metadata = Metadata::new();
+        metadata.set("abc", "X");
+        let udta = write_udta(&[], &metadata, true);
+
+        assert_eq!(udta.len(), 113);
+        assert_eq!(&udta[0..4], &113u32.to_be_bytes());
+        assert_eq!(&udta[4..8], b"udta");
+        assert_eq!(&udta[8..12], &105u32.to_be_bytes());
+        assert_eq!(&udta[12..16], b"meta");
+        assert_eq!(&udta[16..20], &[0u8; 4]); // version + flags
+        // hdlr: 33 bytes, handler_type mdta, three zero fields and a NUL.
+        assert_eq!(&udta[20..24], &33u32.to_be_bytes());
+        assert_eq!(&udta[24..28], b"hdlr");
+        assert_eq!(&udta[36..40], b"mdta");
+        assert_eq!(&udta[40..52], &[0u8; 12]);
+        assert_eq!(udta[52], 0);
+        // keys: version/flags, entry count, then (size, 'mdta', key).
+        assert_eq!(&udta[53..57], &27u32.to_be_bytes());
+        assert_eq!(&udta[57..61], b"keys");
+        assert_eq!(&udta[61..65], &0u32.to_be_bytes()); // version + flags
+        assert_eq!(&udta[65..69], &1u32.to_be_bytes()); // entry count
+        assert_eq!(&udta[69..73], &11u32.to_be_bytes()); // key size
+        assert_eq!(&udta[73..77], b"mdta");
+        assert_eq!(&udta[77..80], b"abc");
+        // ilst: one entry indexed 1, holding a UTF-8 data box.
+        assert_eq!(&udta[80..84], &33u32.to_be_bytes());
+        assert_eq!(&udta[84..88], b"ilst");
+        assert_eq!(&udta[88..92], &25u32.to_be_bytes());
+        assert_eq!(&udta[92..96], &1u32.to_be_bytes()); // key index
+        assert_eq!(&udta[96..100], &17u32.to_be_bytes());
+        assert_eq!(&udta[100..104], b"data");
+        assert_eq!(&udta[104..108], &1u32.to_be_bytes()); // type = UTF-8
+        assert_eq!(&udta[108..112], &0u32.to_be_bytes()); // locale
+        assert_eq!(udta[112], b'X');
+    }
+
     /// No mappable metadata and no chapters must not add a udta box, so the
     /// output stays byte-identical to the pre-metadata muxer.
     #[test]
     fn no_metadata_writes_no_udta() {
-        assert!(write_udta(&[], &Metadata::new()).is_empty());
+        assert!(write_udta(&[], &Metadata::new(), false).is_empty());
         let mut metadata = Metadata::new();
         metadata.set("encoder", "x"); // demux-only key, not written back
-        assert!(write_udta(&[], &metadata).is_empty());
+        assert!(write_udta(&[], &metadata, false).is_empty());
     }
 
     /// The fragmented edit list mirrors FFmpeg's `mov_write_edts_tag()` with
@@ -2154,6 +2382,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: Some(0),
             chapter_track: false,
+            tmcd: None,
         };
 
         // Encoder priming, no start delay: one open-ended edit at media time
@@ -2255,6 +2484,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: true,
+            tmcd: None,
         }
     }
 
@@ -2370,6 +2600,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
+            tmcd: None,
         };
 
         let tkhd = write_tkhd(&track, 1, 5000);

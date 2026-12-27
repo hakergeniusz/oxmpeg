@@ -33,7 +33,7 @@ use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 
 use crate::segments::{
@@ -284,7 +284,9 @@ impl PgsDecoder {
         };
         // There is no explicit end time for PGS subtitles. The end time
         // is defined by the start of the next sub which may contain no
-        // objects (i.e. clears the previous sub).
+        // objects (i.e. clears the previous sub). Match FFmpeg's pgssubdec.c
+        // convention: end_display_time is UINT32_MAX ms, rescaled to the
+        // packet time base (same as dvdsub).
         self.presentation_pts = NOPTS_VALUE;
 
         let (width, height) = (self.width as usize, self.height as usize);
@@ -355,7 +357,11 @@ impl PgsDecoder {
 
         let mut frame = Frame::new_video(self.width, self.height, PixelFormat::Rgba);
         frame.pts = pts;
-        frame.duration = 0;
+        frame.duration = if self.time_base.num > 0 && self.time_base.den > 0 {
+            rescale_q(i64::from(u32::MAX), Rational::new(1, 1000), self.time_base)
+        } else {
+            i64::from(u32::MAX)
+        };
         frame.time_base = self.time_base;
         if let FrameData::Video(video) = &mut frame.data {
             video.planes = vec![FramePlane {

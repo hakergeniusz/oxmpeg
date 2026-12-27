@@ -364,3 +364,137 @@ fn registered_in_decoder_registry() {
     let f = oxmpeg_codec::registry::find_decoder(CodecId::Gif).expect("gif decoder registered");
     assert_eq!(f.descriptor().name, "gif");
 }
+
+fn push_netscape_ext(out: &mut Vec<u8>, identifier: &[u8; 11], loop_count: u16) {
+    out.push(0x21); // extension introducer
+    out.push(0xff); // application extension
+    out.push(11); // identifier block size
+    out.extend_from_slice(identifier);
+    out.push(3); // sub-block size
+    out.push(1); // loop count sub-block id
+    out.extend_from_slice(&loop_count.to_le_bytes());
+    out.push(0); // block terminator
+}
+
+fn decode_with_decoder(data: &[u8]) -> (GifDecoder, Vec<Frame>) {
+    let params = CodecParameters::new(CodecId::Gif, MediaType::Video);
+    let mut dec = GifDecoder::new(&params);
+    let pkt = Packet::from_slice(data);
+    dec.send_packet(Some(&pkt)).expect("send_packet");
+    dec.send_packet(None).expect("flush signal");
+    let mut frames = Vec::new();
+    while let Ok(f) = dec.receive_frame() {
+        frames.push(f);
+    }
+    (dec, frames)
+}
+
+#[test]
+fn netscape_loop_count_is_parsed() {
+    let mut b = GifBuilder::header(2, 2, &[(255, 0, 0), (0, 255, 0)], 0);
+    // Inject NETSCAPE2.0 loop count before the image.
+    push_netscape_ext(&mut b.out, b"NETSCAPE2.0", 0); // 0 = infinite
+    b.image(0, 0, 2, 2, &[], false, &[0, 1, 1, 0], 2);
+    let (dec, frames) = decode_with_decoder(&b.finish());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(dec.loop_count(), Some(0));
+}
+
+#[test]
+fn netscape_loop_count_nonzero_is_parsed() {
+    let mut b = GifBuilder::header(2, 2, &[(255, 0, 0), (0, 255, 0)], 0);
+    push_netscape_ext(&mut b.out, b"NETSCAPE2.0", 7);
+    b.image(0, 0, 2, 2, &[], false, &[0, 1, 1, 0], 2);
+    let (dec, frames) = decode_with_decoder(&b.finish());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(dec.loop_count(), Some(7));
+}
+
+#[test]
+fn animexts_loop_count_is_parsed() {
+    let mut b = GifBuilder::header(2, 2, &[(255, 0, 0), (0, 255, 0)], 0);
+    push_netscape_ext(&mut b.out, b"ANIMEXTS1.0", 3);
+    b.image(0, 0, 2, 2, &[], false, &[0, 1, 1, 0], 2);
+    let (dec, frames) = decode_with_decoder(&b.finish());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(dec.loop_count(), Some(3));
+}
+
+#[test]
+fn unknown_application_extension_is_skipped() {
+    let mut b = GifBuilder::header(2, 2, &[(255, 0, 0), (0, 255, 0)], 0);
+    // Unknown app extension with arbitrary payload must not break decode.
+    b.out.extend_from_slice(&[0x21, 0xff, 11]);
+    b.out.extend_from_slice(b"XMP DataXMP");
+    b.out.extend_from_slice(&[5, 1, 2, 3, 4, 5]); // one sub-block
+    b.out.push(0); // terminator
+    b.image(0, 0, 2, 2, &[], false, &[0, 1, 1, 0], 2);
+    let (dec, frames) = decode_with_decoder(&b.finish());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(dec.loop_count(), None);
+    assert_eq!(px(&frames[0], 0, 0), RED);
+}
+
+#[test]
+fn malformed_app_extension_length_errors() {
+    // Truncated app extension identifier (claims 11 bytes, provides 3).
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.push(0x80 | 0x01); // global palette, 4 colors
+    out.push(0); // bg
+    out.push(0); // aspect
+    for c in [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0)] {
+        out.extend_from_slice(&[c.0, c.1, c.2]);
+    }
+    out.extend_from_slice(&[0x21, 0xff, 11]); // app ext, claims 11
+    out.extend_from_slice(b"NET"); // truncated
+    let params = CodecParameters::new(CodecId::Gif, MediaType::Video);
+    let mut dec = GifDecoder::new(&params);
+    let pkt = Packet::from_slice(&out);
+    let err = dec.send_packet(Some(&pkt)).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidData),
+        "expected InvalidData, got {err:?}"
+    );
+}
+
+#[test]
+fn malformed_app_extension_subblock_length_errors() {
+    // NETSCAPE identifier present but sub-block claims length beyond buffer.
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.push(0x80 | 0x01);
+    out.push(0);
+    out.push(0);
+    for c in [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0)] {
+        out.extend_from_slice(&[c.0, c.1, c.2]);
+    }
+    out.extend_from_slice(&[0x21, 0xff, 11]);
+    out.extend_from_slice(b"NETSCAPE2.0");
+    out.push(9); // claims 9 bytes but none follow
+    let params = CodecParameters::new(CodecId::Gif, MediaType::Video);
+    let mut dec = GifDecoder::new(&params);
+    let pkt = Packet::from_slice(&out);
+    let err = dec.send_packet(Some(&pkt)).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidData),
+        "expected InvalidData, got {err:?}"
+    );
+}
+
+#[test]
+fn netscape_loop_count_after_image_is_ignored_but_safe() {
+    // Extension after image is still parsed safely (no crash / no corruption).
+    let mut b = GifBuilder::header(2, 2, &[(255, 0, 0), (0, 255, 0)], 0);
+    b.image(0, 0, 2, 2, &[], false, &[0, 1, 1, 0], 2);
+    push_netscape_ext(&mut b.out, b"NETSCAPE2.0", 5);
+    b.out.push(0x3b);
+    let (dec, frames) = decode_with_decoder(&b.out);
+    assert_eq!(frames.len(), 1);
+    // Parsed whenever encountered.
+    assert_eq!(dec.loop_count(), Some(5));
+}
