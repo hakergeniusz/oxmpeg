@@ -1488,6 +1488,7 @@ fn run_seek_test(
     let mut seek_pending = false;
     let mut next_seek_now = false;
     let mut done = false;
+    let mut eof_seen = false;
     let mut last_progress = Instant::now();
     let deadline = Instant::now() + SEEK_TEST_TIMEOUT;
     let mut reports: Vec<(String, Option<f64>, seek::EpochStats)> = Vec::new();
@@ -1531,6 +1532,7 @@ fn run_seek_test(
                         Error::Other("seek completed without a pending case".into())
                     })?;
                     current_serial = serial;
+                    eof_seen = false;
                     epoch_label = label;
                     epoch_target = target;
                     epoch_paused = case.paused;
@@ -1554,10 +1556,12 @@ fn run_seek_test(
                     return Err(Error::Other(format!("seek to {target} failed: {error}")));
                 }
                 DecodeEvent::Eof => {
-                    // End the epoch on EOF, but only once the seek it may
-                    // belong to has completed.
-                    if !seek_pending && frames_in_epoch > 0 {
-                        next_seek_now = true;
+                    // The read thread can signal EOF before the decode threads
+                    // have delivered the first frame of the epoch. Latch it so
+                    // the epoch still ends once frames arrive; an EOF while a
+                    // seek is in flight belongs to the previous epoch.
+                    if !seek_pending {
+                        eof_seen = true;
                     }
                 }
             }
@@ -1565,8 +1569,14 @@ fn run_seek_test(
 
         // A pending seek or a live stream always makes progress; give up on
         // an epoch that has stalled instead of waiting for the global timeout.
+        // Never report PASS with scripted cases left unexecuted.
         if !seek_pending && last_progress.elapsed() > Duration::from_secs(10) {
-            done = true;
+            return Err(Error::Other(format!(
+                "seek test stalled after {} of {} cases ({} epochs reported)",
+                next_case,
+                resolved.len(),
+                reports.len()
+            )));
         }
 
         // Consume one video frame (or notice the decode side went away),
@@ -1606,7 +1616,13 @@ fn run_seek_test(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => done = true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Other(format!(
+                        "video decoder disconnected after {} of {} cases",
+                        next_case,
+                        resolved.len()
+                    )));
+                }
             }
         }
 
@@ -1632,7 +1648,9 @@ fn run_seek_test(
 
         // Request the next seek once the current epoch has enough frames,
         // or once EOF cut the epoch short.
-        if !seek_pending && frames_in_epoch >= frames_to_collect {
+        if !seek_pending
+            && (frames_in_epoch >= frames_to_collect || (eof_seen && frames_in_epoch > 0))
+        {
             next_seek_now = true;
         }
         if next_seek_now {
@@ -1646,6 +1664,7 @@ fn run_seek_test(
                     pause.toggle();
                 }
                 seek_pending = true;
+                eof_seen = false;
                 frames_in_epoch = 0;
                 let label = match case.kind {
                     SeekKind::Time(t) if case.paused => format!("paused@{t:.3}"),
@@ -1663,6 +1682,14 @@ fn run_seek_test(
                 done = true;
             }
         }
+    }
+
+    if next_case != resolved.len() || seek_pending {
+        return Err(Error::Other(format!(
+            "seek test ended with {} of {} cases completed",
+            next_case,
+            resolved.len()
+        )));
     }
 
     let stats = verifier.finish();
