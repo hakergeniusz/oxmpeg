@@ -817,3 +817,98 @@ fn wm_picture_malformed_size_returns_invalid_data() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn wm_picture_desc_padding_does_not_corrupt_picture_bytes() {
+    // Regression: desc budget can be larger than the NUL-terminated string.
+    // The padding bytes must be skipped so picture bytes are read at the
+    // correct offset (FFmpeg's avio_get_str16le consumes only the string).
+    let picture_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]; // fake png header
+    let mut wm_pic = Vec::new();
+    wm_pic.push(3); // front cover
+    wm_pic.extend_from_slice(&(picture_bytes.len() as u32).to_le_bytes());
+    wm_pic.extend_from_slice(&utf16le_nul("image/png"));
+    // description "x" + NUL, then 6 bytes of padding still inside desc budget
+    wm_pic.extend_from_slice(&utf16le_nul("x"));
+    wm_pic.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    wm_pic.extend_from_slice(&picture_bytes);
+
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &wm_pic);
+    let (bytes, _payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture_desc_padding.asf", &bytes);
+
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(input.streams.len(), 2, "expected audio + attached picture");
+    let pic_st = &input.streams[1];
+    assert_eq!(pic_st.codec_params.codec_id, CodecId::Png);
+    assert_eq!(pic_st.metadata.get("title"), Some("x"));
+
+    let packets = read_all_packets(&mut input);
+    let pic_pkt = packets
+        .iter()
+        .find(|p| p.stream_index == 1)
+        .expect("picture packet present");
+    assert_eq!(pic_pkt.data.data(), picture_bytes.as_slice());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn wm_picture_picsize_ge_len_returns_invalid_data() {
+    // picsize claims the whole remaining budget (or more), leaving no room for desc.
+    let mut wm_pic = Vec::new();
+    wm_pic.push(3);
+    // picsize larger than remaining len after type+picsize+mime+desc fields
+    wm_pic.extend_from_slice(&100u32.to_le_bytes());
+    wm_pic.extend_from_slice(&utf16le_nul("image/jpeg"));
+    wm_pic.extend_from_slice(&utf16le_nul("d"));
+    wm_pic.extend_from_slice(&[0u8; 4]); // too small for declared picsize
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &wm_pic);
+    let (bytes, _payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture_picsize_bad.asf", &bytes);
+
+    let err = match InputContext::open(path.to_str().unwrap()) {
+        Ok(_) => panic!("picsize >= len should fail to open"),
+        Err(e) => e,
+    };
+    let is_invalid = matches!(err, Error::InvalidData)
+        || matches!(&err, Error::Context { source, .. } if matches!(source.as_ref(), Error::InvalidData));
+    assert!(
+        is_invalid,
+        "picsize >= len should be InvalidData, got {err:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn wm_picture_out_of_range_type_defaults_to_other() {
+    let picture_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9];
+    let wm_pic = make_wm_picture(255, "image/jpeg", "cover", &picture_bytes);
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &wm_pic);
+    let (bytes, _payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture_type_oob.asf", &bytes);
+
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(input.streams.len(), 2);
+    assert_eq!(input.streams[1].metadata.get("comment"), Some("Other"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn id3_byte_array_parse_error_is_non_fatal() {
+    // Garbage bytes that are not a valid ID3 tag should not fail demux open.
+    let bad_id3 = vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05];
+    let entry = ext_desc_entry("ID3", 1 /* ASF_BYTE_ARRAY */, &bad_id3);
+    let (bytes, payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("id3_bad.asf", &bytes);
+
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    // No ID3 metadata merged, but the file still opens and packets read fine.
+    assert_eq!(input.metadata.get("title"), None);
+    let packets = read_all_packets(&mut input);
+    assert_eq!(packets.len(), 3);
+    for (i, p) in packets.iter().enumerate() {
+        assert_eq!(p.stream_index, 0);
+        assert_eq!(p.data.data(), payloads[i].as_slice());
+    }
+    let _ = std::fs::remove_file(&path);
+}

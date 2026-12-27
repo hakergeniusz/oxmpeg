@@ -602,7 +602,11 @@ impl AsfDemuxer {
 
         // picture description
         let desc_bytes = (len - picsize) as usize;
-        let (desc, _consumed) = read_utf16le(io, desc_bytes, desc_bytes * 2 + 1)?;
+        let (desc, consumed) = read_utf16le(io, desc_bytes, desc_bytes * 2 + 1)?;
+        let remaining = desc_bytes.saturating_sub(consumed);
+        if remaining > 0 {
+            io.skip(remaining as u64)?;
+        }
 
         // picture data
         let picture_data = io.read_bytes(picsize as usize)?;
