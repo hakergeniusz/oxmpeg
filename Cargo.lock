@@ -5133,6 +5133,7 @@ dependencies = [
  "oxmpeg-filter-setpts",
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
+ "oxmpeg-filter-volume",
  "oxmpeg-format",
  "oxmpeg-format-ac3",
  "oxmpeg-format-adts",
@@ -5906,6 +5907,15 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-vflip"
+version = "0.5.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-volume"
 version = "0.5.0"
 dependencies = [
  "inventory",

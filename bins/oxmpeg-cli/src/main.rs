@@ -80,6 +80,7 @@ use oxmpeg_filter_pad as _;
 use oxmpeg_filter_setpts as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_filter_volume as _;
 use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
@@ -1728,7 +1729,7 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "copy",
             "null",
         ];
-        let allowed_audio = ["anull", "copy", "aresample", "asetpts"];
+        let allowed_audio = ["anull", "copy", "volume", "aresample", "asetpts"];
         let allowed = if video {
             &allowed_video[..]
         } else {
@@ -1848,6 +1849,9 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
         // (it implies primaries/transfer conversion); space/range and the
         // input overrides are supported.
         "colorspace" => named(&["all", "space", "range", "ispace", "irange"])?,
+        // `volume=<gain>` takes a single positional gain (linear factor or
+        // `<n>dB`), like FFmpeg's af_volume.
+        "volume" => named(&["volume"])?,
         // `aresample=44100:fltp` uses positional osr/osf like FFmpeg's
         // aresample, whose first two options are the output rate and format.
         "aresample" => named(&["osr", "osf"])?,
@@ -2432,7 +2436,7 @@ fn print_usage() {
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,hue,eq,crop,fade,transpose,pad,fps,setpts,format)"
     );
-    println!("  -af <chain>            audio filter chain (anull,copy,aresample,asetpts)");
+    println!("  -af <chain>            audio filter chain (anull,copy,volume,aresample,asetpts)");
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");

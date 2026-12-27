@@ -2019,6 +2019,64 @@ fn cli_af_asetpts_keeps_audio_samples_end_to_end() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn cli_af_volume_halves_samples_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-volume-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+
+    let samples: Vec<i16> = (0..4800)
+        .map(|i| ((i as f64 * 0.1).sin() * 8000.0) as i16)
+        .collect();
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "volume=0.5", "-c:a", "pcm_s16le", "-y"])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    // volume=0.5 halves every PCM sample with round-to-nearest-even, like
+    // FFmpeg's af_volume (lrint).
+    let expected: Vec<u8> = samples
+        .iter()
+        .flat_map(|&s| ((s as f64 * 0.5).round_ties_even() as i16).to_le_bytes())
+        .collect();
+    let bytes = std::fs::read(&output).unwrap();
+    let (channels, rate, data_len) = read_wav_info(&bytes);
+    assert_eq!((channels, rate), (1, 48000));
+    assert_eq!(data_len as usize, expected.len());
+    let data_start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    assert_eq!(
+        &bytes[data_start..data_start + data_len as usize],
+        &expected[..]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_af_volume_rejects_bad_gain_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-volume-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let samples: Vec<i16> = vec![0; 480];
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "volume=bogus", "-c:a", "pcm_s16le", "-y"])
+        .arg(dir.join("out.wav"))
+        .status()
+        .unwrap();
+    assert!(!status.success(), "volume=bogus must fail");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end through the CLI binary: -vf setpts timestamp rewriting
 // ---------------------------------------------------------------------------
