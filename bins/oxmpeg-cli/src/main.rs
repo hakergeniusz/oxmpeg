@@ -5926,6 +5926,10 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::PcmDvda
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
+        | CodecId::AdpcmCt
+        | CodecId::AdpcmSbpro4
+        | CodecId::AdpcmSbpro3
+        | CodecId::AdpcmSbpro2
         | CodecId::Mp1
         | CodecId::Mp2
         | CodecId::Mp3
@@ -6036,6 +6040,10 @@ mod media_type_tests {
             (CodecId::PcmDvda, MediaType::Audio),
             (CodecId::AdpcmImaWav, MediaType::Audio),
             (CodecId::AdpcmMs, MediaType::Audio),
+            (CodecId::AdpcmCt, MediaType::Audio),
+            (CodecId::AdpcmSbpro4, MediaType::Audio),
+            (CodecId::AdpcmSbpro3, MediaType::Audio),
+            (CodecId::AdpcmSbpro2, MediaType::Audio),
             (CodecId::Mp1, MediaType::Audio),
             (CodecId::Mp2, MediaType::Audio),
             (CodecId::Mp3, MediaType::Audio),
