@@ -386,7 +386,8 @@ impl FilterComplexGraph {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `Eq` is omitted because `stats_period` is an `f64` (FFmpeg's float option).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
     pub inputs: Vec<String>,
     pub output: Option<String>,
@@ -409,6 +410,9 @@ pub struct CliOptions {
     pub help: bool,
     pub hide_banner: bool,
     pub stats: bool,
+    /// `-stats_period <seconds>`: minimum interval between two progress
+    /// lines. FFmpeg's default is 0.5 s.
+    pub stats_period: f64,
     /// ffprobe-style probe output: `-show_format` / `-show_streams`.
     pub show_format: bool,
     pub show_streams: bool,
@@ -525,6 +529,7 @@ impl CliOptions {
             help: false,
             hide_banner: false,
             stats: false,
+            stats_period: 0.5,
             show_format: false,
             show_streams: false,
             output_format: None,
@@ -1208,6 +1213,22 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-stats" => {
                 opts.record(OptionScope::Global, arg, "1");
                 opts.stats = true;
+            }
+            // FFmpeg: a float AVOption on the global group, default 0.5 s.
+            "-stats_period" => {
+                let value = take_value!(arg);
+                opts.record(OptionScope::Global, arg, &value);
+                match value.parse::<f64>() {
+                    Ok(period) if period.is_finite() && period >= 0.0 => {
+                        opts.stats_period = period;
+                    }
+                    _ => {
+                        opts.fail(format!(
+                            "Invalid stats period '{value}' for {arg}: expected a non-negative number of seconds"
+                        ));
+                        return opts;
+                    }
+                }
             }
             // ffprobe-style informational output.
             "-show_format" => {
@@ -2234,6 +2255,7 @@ fn print_usage() {
     println!("  -n                     never overwrite output files");
     println!("  -hide_banner           suppress the startup banner");
     println!("  -stats                 print progress statistics");
+    println!("  -stats_period <seconds>  update the -stats line this often (default 0.5)");
     println!("  -benchmark             add timings for benchmarking");
     println!("  -benchmark_all         add timings for each task");
     println!("  -v, -loglevel <level>  set logging level (quiet, error, warn, info, debug, trace)");
@@ -3600,16 +3622,63 @@ pub fn resolve_output_metadata(
     Ok((global, chapters))
 }
 
-fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_us: i64) {
-    if !enabled {
-        return;
-    }
-    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-    eprintln!(
+/// `-stats_period` gate: a progress line is due once `period` seconds have
+/// elapsed since the previous one. A zero period reports at every checkpoint.
+fn stats_due(period: f64, since_last: Duration) -> bool {
+    since_last.as_secs_f64() >= period
+}
+
+/// One `-stats` progress line (FFmpeg's `print_report()` subset).
+fn format_stats(frames: u64, packets: u64, elapsed_secs: f64, time_us: i64) -> String {
+    // Clamp so a report at t=0 still yields a finite fps.
+    let elapsed = elapsed_secs.max(0.001);
+    format!(
         "frame={frames:>6} packets={packets:>6} fps={:>5.1} time={:08.2} bitrate=   N/A",
         frames as f64 / elapsed,
         time_us as f64 / 1_000_000.0
-    );
+    )
+}
+
+/// Throttled `-stats` progress printer, modeled on FFmpeg's `print_report()`
+/// and its `-stats_period` option. `Instant` keeps the clock monotonic.
+struct StatsPrinter {
+    enabled: bool,
+    period: f64,
+    started: Instant,
+    last_print: Instant,
+}
+
+impl StatsPrinter {
+    fn new(enabled: bool, period: f64, started: Instant) -> Self {
+        Self {
+            enabled,
+            period,
+            started,
+            last_print: started,
+        }
+    }
+
+    /// Print a line when the period elapsed. `force` is set for the final
+    /// report, which FFmpeg always prints regardless of `-stats_period`.
+    fn print(&mut self, frames: u64, packets: u64, time_us: i64, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        if !force && !stats_due(self.period, now.saturating_duration_since(self.last_print)) {
+            return;
+        }
+        self.last_print = now;
+        eprintln!(
+            "{}",
+            format_stats(
+                frames,
+                packets,
+                self.started.elapsed().as_secs_f64(),
+                time_us
+            )
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5177,6 +5246,7 @@ fn run_pipeline(
     let mut video_display_size: Option<(u32, u32)> = None;
     const DECODE_BATCH: u32 = 64;
     let started = Instant::now();
+    let mut stats = StatsPrinter::new(opts.stats, opts.stats_period, started);
 
     // Demux -> decode -> (filter) -> encode -> mux
     loop {
@@ -5312,13 +5382,7 @@ fn run_pipeline(
                 }
             }
             if packets_out.is_multiple_of(50) {
-                print_stats(
-                    opts.stats,
-                    video_frames_out,
-                    packets_out,
-                    started,
-                    last_time_us,
-                );
+                stats.print(video_frames_out, packets_out, last_time_us, false);
             }
             continue;
         }
@@ -5372,13 +5436,7 @@ fn run_pipeline(
                 }
             }
             if packets_out.is_multiple_of(50) {
-                print_stats(
-                    opts.stats,
-                    video_frames_out,
-                    packets_out,
-                    started,
-                    last_time_us,
-                );
+                stats.print(video_frames_out, packets_out, last_time_us, false);
             }
             continue;
         }
@@ -5547,13 +5605,8 @@ fn run_pipeline(
     // are known. This tightens the deadline for the pipelines still to run.
     sink.finish_pipeline(&pipeline_out_streams)?;
 
-    print_stats(
-        opts.stats,
-        video_frames_out,
-        packets_out,
-        started,
-        last_time_us,
-    );
+    // FFmpeg prints the final report regardless of -stats_period.
+    stats.print(video_frames_out, packets_out, last_time_us, true);
     Ok(video_frames_out)
 }
 
@@ -6293,5 +6346,33 @@ mod shortest_tests {
         let released = ready(&mut state);
         assert!(!released.is_empty(), "the cap must release old packets");
         assert!(state.streams[0].fifo.len() <= 11);
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    /// `-stats_period` throttles the progress line: nothing before the
+    /// period, a line once it elapsed, and no throttling for a zero period.
+    #[test]
+    fn period_gates_the_progress_line() {
+        assert!(!stats_due(0.5, Duration::ZERO));
+        assert!(!stats_due(0.5, Duration::from_millis(499)));
+        assert!(stats_due(0.5, Duration::from_millis(500)));
+        assert!(stats_due(5.0, Duration::from_secs(5)));
+        assert!(!stats_due(5.0, Duration::from_secs(4)));
+        assert!(stats_due(0.0, Duration::ZERO));
+    }
+
+    /// The line keeps FFmpeg's field layout and widths.
+    #[test]
+    fn progress_line_matches_ffmpeg_layout() {
+        assert_eq!(
+            format_stats(100, 200, 2.0, 2_000_000),
+            "frame=   100 packets=   200 fps= 50.0 time=00002.00 bitrate=   N/A"
+        );
+        // Zero elapsed time is clamped so fps stays finite.
+        assert!(format_stats(1, 1, 0.0, 0).contains("fps=1000.0"));
     }
 }
