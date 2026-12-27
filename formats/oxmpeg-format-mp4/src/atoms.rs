@@ -2304,4 +2304,94 @@ mod tests {
         ];
         assert_eq!(gmhd, expected);
     }
+
+    fn be_u32(bytes: &[u8], off: usize) -> u32 {
+        u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    fn be_u64(bytes: &[u8], off: usize) -> u64 {
+        u64::from_be_bytes(bytes[off..off + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn creation_time_over_u32_forces_version1_mvhd_tkhd_mdhd() {
+        // 2100-01-01T00:00:00Z is well past 2040 and > u32::MAX in 1904-epoch seconds.
+        let creation: u64 = crate::boxes::QUICKTIME_EPOCH_OFFSET + 4_102_444_800;
+        assert!(creation > u32::MAX as u64);
+
+        let mvhd = write_mvhd(1000, 5000, 2, creation);
+        assert_eq!(&mvhd[4..8], b"mvhd");
+        assert_eq!(mvhd[8], 1, "mvhd version must be 1");
+        assert_eq!(be_u64(&mvhd, 12), creation);
+        assert_eq!(be_u64(&mvhd, 20), 0, "modification_time");
+        assert_eq!(be_u32(&mvhd, 28), 1000, "timescale");
+        assert_eq!(be_u64(&mvhd, 32), 5000, "duration");
+
+        let track = TrackState {
+            stream_index: 0,
+            codec_id: CodecId::Aac,
+            media_type: MediaType::Audio,
+            timescale: 48_000,
+            width: 0,
+            height: 0,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            bit_rate: 128_000,
+            extradata: vec![0x11, 0x90],
+            language: None,
+            title: None,
+            creation_time: creation,
+            sample_count: 0,
+            sample_sizes: Vec::new(),
+            sample_durations: Vec::new(),
+            chunk_offsets: Vec::new(),
+            sync_samples: Vec::new(),
+            cts_offsets: Vec::new(),
+            has_cts: false,
+            sample_disposable: Vec::new(),
+            duration_ts: 0,
+            edit_trim_start: 0,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
+            start_dts: None,
+            chapter_track: false,
+        };
+
+        let tkhd = write_tkhd(&track, 1, 5000);
+        assert_eq!(&tkhd[4..8], b"tkhd");
+        assert_eq!(tkhd[8], 1, "tkhd version must be 1");
+        assert_eq!(be_u64(&tkhd, 12), creation);
+        assert_eq!(be_u64(&tkhd, 20), 0, "modification_time");
+        assert_eq!(be_u32(&tkhd, 28), 1, "track_id");
+        assert_eq!(be_u64(&tkhd, 36), 5000, "duration");
+
+        let mdhd = write_mdhd(&track, false);
+        assert_eq!(&mdhd[4..8], b"mdhd");
+        assert_eq!(mdhd[8], 1, "mdhd version must be 1");
+        assert_eq!(be_u64(&mdhd, 12), creation);
+        assert_eq!(be_u64(&mdhd, 20), 0, "modification_time");
+        assert_eq!(be_u32(&mdhd, 28), 48_000, "timescale");
+        assert_eq!(be_u64(&mdhd, 32), 0, "duration");
+
+        // Control: a value that fits in u32 keeps version 0.
+        let small = crate::boxes::QUICKTIME_EPOCH_OFFSET + 1_705_314_600;
+        let mvhd0 = write_mvhd(1000, 5000, 2, small);
+        assert_eq!(mvhd0[8], 0, "mvhd version must stay 0 for u32-sized time");
+        assert_eq!(be_u32(&mvhd0, 12), small as u32);
+    }
 }

@@ -1542,4 +1542,97 @@ mod tests {
         assert_eq!(mdhd.creation_time, creation as u64);
         std::fs::remove_file(&path).ok();
     }
+
+    #[test]
+    fn parse_mvhd_v1_reads_64bit_fields() {
+        // version 1 mvhd payload: fullbox(4) + creation(8) + mod(8) + timescale(4) + duration(8)
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(1u32 << 24).to_be_bytes()); // version=1, flags=0
+        let creation: u64 = QUICKTIME_EPOCH_OFFSET + 4_000_000_000; // > u32::MAX
+        let modification: u64 = QUICKTIME_EPOCH_OFFSET + 4_000_000_100;
+        let duration: u64 = (u32::MAX as u64) + 42;
+        payload.extend_from_slice(&creation.to_be_bytes());
+        payload.extend_from_slice(&modification.to_be_bytes());
+        payload.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        payload.extend_from_slice(&duration.to_be_bytes());
+        let path = std::env::temp_dir().join("oxmpeg_parse_mvhd_v1_creation.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mvhd = parse_mvhd(&mut io).unwrap();
+        assert_eq!(mvhd.timescale, 1000);
+        assert_eq!(mvhd.duration, duration);
+        assert_eq!(mvhd.creation_time, creation);
+        assert_eq!(
+            creation_time_to_unix_seconds(mvhd.creation_time),
+            Some(4_000_000_000)
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_mdhd_v1_reads_64bit_fields() {
+        // version 1 mdhd payload: fullbox(4) + creation(8) + mod(8) + timescale(4) + duration(8) + language(2) + pre_defined(2)
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(1u32 << 24).to_be_bytes()); // version=1, flags=0
+        let creation: u64 = QUICKTIME_EPOCH_OFFSET + 4_000_000_000; // > u32::MAX
+        let modification: u64 = QUICKTIME_EPOCH_OFFSET + 4_000_000_100;
+        let duration: u64 = (u32::MAX as u64) + 77;
+        payload.extend_from_slice(&creation.to_be_bytes());
+        payload.extend_from_slice(&modification.to_be_bytes());
+        payload.extend_from_slice(&48000u32.to_be_bytes()); // timescale
+        payload.extend_from_slice(&duration.to_be_bytes());
+        payload.extend_from_slice(&0x55C4u16.to_be_bytes()); // language "und"
+        payload.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+        let path = std::env::temp_dir().join("oxmpeg_parse_mdhd_v1_creation.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mdhd = parse_mdhd(&mut io).unwrap();
+        assert_eq!(mdhd.timescale, 48000);
+        assert_eq!(mdhd.duration, duration);
+        assert_eq!(mdhd.language, 0x55C4);
+        assert_eq!(mdhd.creation_time, creation);
+        assert_eq!(
+            creation_time_to_unix_seconds(mdhd.creation_time),
+            Some(4_000_000_000)
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn creation_time_timezone_and_pre1970() {
+        let unix: i64 = 1_705_314_600; // 2024-01-15T10:30:00Z
+        // Positive and negative timezone offsets resolve to the same UTC instant.
+        assert_eq!(
+            parse_creation_time_unix("2024-01-15T11:30:00+01:00"),
+            Some(unix)
+        );
+        assert_eq!(
+            parse_creation_time_unix("2024-01-15T05:30:00-0500"),
+            Some(unix)
+        );
+        // Fractional seconds are accepted and ignored (whole-second precision).
+        assert_eq!(
+            parse_creation_time_unix("2024-01-15T10:30:00.123456Z"),
+            Some(unix)
+        );
+
+        // Pre-1970 Unix timestamp (before Unix epoch, after QuickTime epoch).
+        let pre1970: i64 = -315_619_200; // 1960-01-01T00:00:00Z
+        assert_eq!(format_creation_time(pre1970), "1960-01-01T00:00:00.000000Z");
+        let raw = unix_seconds_to_creation_time(pre1970).unwrap();
+        assert_eq!(raw, QUICKTIME_EPOCH_OFFSET - 315_619_200);
+        assert_eq!(creation_time_to_unix_seconds(raw), Some(pre1970));
+        assert_eq!(
+            parse_creation_time_unix("1960-01-01T00:00:00Z"),
+            Some(pre1970)
+        );
+
+        // Before the QuickTime epoch cannot be represented in mvhd/mdhd.
+        assert_eq!(
+            unix_seconds_to_creation_time(-(QUICKTIME_EPOCH_OFFSET as i64) - 1),
+            None
+        );
+    }
 }

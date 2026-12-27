@@ -5699,4 +5699,91 @@ mod tests {
         let digest = Md5::digest(&data);
         assert_eq!(format!("{digest:x}"), "1fce9e67351a5e6ed53dcab2f73bad61");
     }
+
+    fn find_box<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut i = 0usize;
+        while i + 8 <= data.len() {
+            if &data[i + 4..i + 8] == typ {
+                let size = u32::from_be_bytes(data[i..i + 4].try_into().ok()?) as usize;
+                if size >= 8 && i + size <= data.len() {
+                    return Some(&data[i..i + size]);
+                }
+                if size == 1 && i + 16 <= data.len() {
+                    let largesize =
+                        u64::from_be_bytes(data[i + 8..i + 16].try_into().ok()?) as usize;
+                    if largesize >= 16 && i + largesize <= data.len() {
+                        return Some(&data[i..i + largesize]);
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn test_creation_time_roundtrip_and_box_values() {
+        let tmp_path = "/tmp/oxmpeg_test_creation_time_roundtrip.mp4";
+        let creation = "2024-01-15T10:30:00Z";
+        let expected_unix: i64 = 1_705_314_600;
+        let expected_raw = crate::boxes::unix_seconds_to_creation_time(expected_unix).unwrap();
+
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        params.time_base = Rational::new(1, 44100);
+        let mut stream = Stream::new(0, params);
+        stream.metadata.set("creation_time", creation);
+
+        let mut muxer = Mp4Muxer::new();
+        muxer.set_metadata("creation_time", creation).unwrap();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3i64 {
+            let pkt = test_packet(0, i * 1024, i * 1024, 1024, i == 0, &[0xAA; 100]);
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        // Demux roundtrip: file-level and stream-level creation_time preserved.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(
+            header.metadata.get("creation_time"),
+            Some("2024-01-15T10:30:00.000000Z")
+        );
+        assert_eq!(
+            header.streams[0].metadata.get("creation_time"),
+            Some("2024-01-15T10:30:00.000000Z")
+        );
+
+        // Verify muxed bytes: mvhd/tkhd/mdhd carry the expected 1904-epoch value.
+        let data = std::fs::read(tmp_path).unwrap();
+        std::fs::remove_file(tmp_path).ok();
+        let mvhd = find_box(&data, b"mvhd").expect("mvhd");
+        let tkhd = find_box(&data, b"tkhd").expect("tkhd");
+        let mdhd = find_box(&data, b"mdhd").expect("mdhd");
+        // full box: size(4) type(4) ver(1) flags(3) then creation_time
+        assert_eq!(mvhd[8], 0, "mvhd version");
+        assert_eq!(
+            u32::from_be_bytes(mvhd[12..16].try_into().unwrap()) as u64,
+            expected_raw
+        );
+        assert_eq!(tkhd[8], 0, "tkhd version");
+        assert_eq!(
+            u32::from_be_bytes(tkhd[12..16].try_into().unwrap()) as u64,
+            expected_raw
+        );
+        assert_eq!(mdhd[8], 0, "mdhd version");
+        assert_eq!(
+            u32::from_be_bytes(mdhd[12..16].try_into().unwrap()) as u64,
+            expected_raw
+        );
+    }
 }
