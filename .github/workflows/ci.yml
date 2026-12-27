@@ -51,7 +51,6 @@ jobs:
             # Pushes to main and manual runs exercise everything.
             python3 scripts/ci_plan.py --all --github-output >> "$GITHUB_OUTPUT"
           fi
-          fi
       - name: Summarize plan
         run: |
           {
