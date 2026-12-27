@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use symphonia::core::codecs::CodecParameters as SymphoniaCodecParameters;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, Track};
@@ -55,6 +57,10 @@ struct SymphoniaDemuxerWrapper {
     /// Not currently applied (would need to know the last packet).
     #[allow(dead_code)]
     aac_priming_end: u32,
+    /// Maps symphonia track IDs to oxmpeg stream indices.
+    track_id_to_index: HashMap<u32, usize>,
+    /// Maps oxmpeg stream indices back to symphonia track IDs for seeking.
+    stream_index_to_track_id: Vec<u32>,
 }
 
 impl SymphoniaDemuxerWrapper {
@@ -63,6 +69,8 @@ impl SymphoniaDemuxerWrapper {
             reader: None,
             remaining_trim_start: 0,
             aac_priming_end: 0,
+            track_id_to_index: HashMap::new(),
+            stream_index_to_track_id: Vec::new(),
         }
     }
 }
@@ -263,11 +271,17 @@ impl Demuxer for SymphoniaDemuxerWrapper {
             .map_err(from_symphonia)?;
 
         // Convert tracks to streams
+        let mut track_id_to_index = HashMap::new();
+        let mut stream_index_to_track_id = Vec::new();
         let streams: Vec<Stream> = reader
             .tracks()
             .iter()
             .enumerate()
-            .map(|(i, t)| track_to_stream(t, i))
+            .map(|(i, t)| {
+                track_id_to_index.insert(t.id, i);
+                stream_index_to_track_id.push(t.id);
+                track_to_stream(t, i)
+            })
             .collect();
 
         // Convert metadata
@@ -283,6 +297,8 @@ impl Demuxer for SymphoniaDemuxerWrapper {
         self.remaining_trim_start = aac_start;
         self.aac_priming_end = aac_end;
 
+        self.track_id_to_index = track_id_to_index;
+        self.stream_index_to_track_id = stream_index_to_track_id;
         self.reader = Some(reader);
 
         Ok(DemuxerHeader {
@@ -302,7 +318,12 @@ impl Demuxer for SymphoniaDemuxerWrapper {
             Ok(Some(sym_pkt)) => {
                 let data = sym_pkt.data.to_vec();
                 let mut pkt = Packet::from_slice(&data);
-                pkt.stream_index = sym_pkt.track_id as usize;
+                let track_id = sym_pkt.track_id;
+                pkt.stream_index = self
+                    .track_id_to_index
+                    .get(&track_id)
+                    .copied()
+                    .unwrap_or(track_id as usize);
                 pkt.pts = sym_pkt.pts.get();
                 pkt.dts = sym_pkt.dts.get();
                 pkt.duration = sym_pkt.dur.get() as i64;
@@ -338,15 +359,21 @@ impl Demuxer for SymphoniaDemuxerWrapper {
     fn seek(
         &mut self,
         _io: &mut BufferedIo,
-        _stream_index: usize,
+        stream_index: usize,
         timestamp: i64,
         _flags: SeekFlags,
     ) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(Error::Bug)?;
 
+        let track_id = self
+            .stream_index_to_track_id
+            .get(stream_index)
+            .copied()
+            .unwrap_or(stream_index as u32);
+
         let seek_to = symphonia::core::formats::SeekTo::Timestamp {
             ts: SymphoniaTimestamp::new(timestamp),
-            track_id: 0,
+            track_id,
         };
 
         reader
@@ -596,3 +623,242 @@ register_symphonia_demuxer_pri!(
     probe_wav,
     100
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::SeekFrom;
+    use std::sync::{Arc, Mutex};
+
+    use oxmpeg_format::io::IoContext;
+    use symphonia::core::errors::Result as SymResult;
+    use symphonia::core::formats::{
+        FORMAT_ID_NULL, FormatInfo, MediaInfo, SeekMode, SeekTo, SeekedTo, Track,
+    };
+    use symphonia::core::meta::MetadataLog;
+    use symphonia::core::packet::Packet as SymPacket;
+    use symphonia::core::units::{Duration, Timestamp};
+
+    struct MemIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl IoContext for MemIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let available = self.data.len().saturating_sub(self.pos);
+            let n = available.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::InvalidArgument)
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let new_pos: i64 = match pos {
+                SeekFrom::Start(n) => n as i64,
+                SeekFrom::Current(n) => self.pos as i64 + n,
+                SeekFrom::End(n) => self.data.len() as i64 + n,
+            };
+            if new_pos < 0 {
+                return Err(Error::InvalidArgument);
+            }
+            self.pos = new_pos as usize;
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    fn test_io() -> BufferedIo {
+        BufferedIo::new(Box::new(MemIo {
+            data: Vec::new(),
+            pos: 0,
+        }))
+    }
+
+    struct MockFormatReader {
+        info: FormatInfo,
+        media: MediaInfo,
+        tracks: Vec<Track>,
+        metadata: MetadataLog,
+        packets: VecDeque<SymPacket>,
+    }
+
+    impl MockFormatReader {
+        fn new(track_ids: &[u32], packets: Vec<SymPacket>) -> Self {
+            let tracks = track_ids.iter().map(|&id| Track::new(id)).collect();
+            Self {
+                info: FormatInfo {
+                    format: FORMAT_ID_NULL,
+                    short_name: "mock",
+                    long_name: "Mock",
+                },
+                media: MediaInfo::default(),
+                tracks,
+                metadata: MetadataLog::default(),
+                packets: VecDeque::from(packets),
+            }
+        }
+    }
+
+    impl symphonia::core::formats::FormatReader for MockFormatReader {
+        fn format_info(&self) -> &FormatInfo {
+            &self.info
+        }
+
+        fn media_info(&self) -> &MediaInfo {
+            &self.media
+        }
+
+        fn metadata(&mut self) -> symphonia::core::meta::Metadata<'_> {
+            self.metadata.metadata()
+        }
+
+        fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> SymResult<SeekedTo> {
+            let (track_id, ts) = match to {
+                SeekTo::Timestamp { ts, track_id } => (track_id, ts.get()),
+                SeekTo::Time { track_id, .. } => (track_id.unwrap_or(0), 0),
+            };
+            Ok(SeekedTo {
+                track_id,
+                required_ts: Timestamp::new(ts),
+                actual_ts: Timestamp::new(ts),
+            })
+        }
+
+        fn tracks(&self) -> &[Track] {
+            &self.tracks
+        }
+
+        fn next_packet(&mut self) -> SymResult<Option<SymPacket>> {
+            Ok(self.packets.pop_front())
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            unreachable!("not used in tests")
+        }
+    }
+
+    fn make_packet(track_id: u32, pts: i64, dur: u64, data: &[u8]) -> SymPacket {
+        SymPacket::new(
+            track_id,
+            Timestamp::new(pts),
+            Duration::new(dur),
+            data.to_vec(),
+        )
+    }
+
+    #[test]
+    fn maps_non_contiguous_track_ids_to_stream_indices() {
+        // Symphonia track IDs can be non-contiguous (e.g. Matroska track numbers).
+        let packets = vec![
+            make_packet(10, 100, 10, &[1, 2, 3]),
+            make_packet(2, 200, 20, &[4, 5]),
+        ];
+        let reader = MockFormatReader::new(&[2, 10], packets);
+        let mut demuxer = SymphoniaDemuxerWrapper::new();
+        demuxer.track_id_to_index.insert(2, 0);
+        demuxer.track_id_to_index.insert(10, 1);
+        demuxer.stream_index_to_track_id = vec![2, 10];
+        demuxer.reader = Some(Box::new(reader));
+
+        let mut io = test_io();
+        let pkt0 = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(
+            pkt0.stream_index, 1,
+            "track_id 10 should map to stream index 1"
+        );
+        assert_eq!(pkt0.pts, 100);
+
+        let pkt1 = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(
+            pkt1.stream_index, 0,
+            "track_id 2 should map to stream index 0"
+        );
+        assert_eq!(pkt1.pts, 200);
+    }
+
+    #[test]
+    fn seek_records_selected_track_id() {
+        struct SeekRecorder {
+            inner: MockFormatReader,
+            seen: Arc<Mutex<Option<(u32, i64)>>>,
+        }
+
+        impl symphonia::core::formats::FormatReader for SeekRecorder {
+            fn format_info(&self) -> &FormatInfo {
+                self.inner.format_info()
+            }
+            fn media_info(&self) -> &MediaInfo {
+                self.inner.media_info()
+            }
+            fn metadata(&mut self) -> symphonia::core::meta::Metadata<'_> {
+                self.inner.metadata()
+            }
+            fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> SymResult<SeekedTo> {
+                let (track_id, ts) = match to {
+                    SeekTo::Timestamp { ts, track_id } => (track_id, ts.get()),
+                    SeekTo::Time { track_id, .. } => (track_id.unwrap_or(0), 0),
+                };
+                *self.seen.lock().unwrap() = Some((track_id, ts));
+                Ok(SeekedTo {
+                    track_id,
+                    required_ts: Timestamp::new(ts),
+                    actual_ts: Timestamp::new(ts),
+                })
+            }
+            fn tracks(&self) -> &[Track] {
+                self.inner.tracks()
+            }
+            fn next_packet(&mut self) -> SymResult<Option<SymPacket>> {
+                self.inner.next_packet()
+            }
+            fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+            where
+                Self: 's,
+            {
+                unreachable!("not used in tests")
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let reader = SeekRecorder {
+            inner: MockFormatReader::new(&[2, 10], vec![]),
+            seen: Arc::clone(&seen),
+        };
+        let mut demuxer = SymphoniaDemuxerWrapper::new();
+        demuxer.track_id_to_index.insert(2, 0);
+        demuxer.track_id_to_index.insert(10, 1);
+        demuxer.stream_index_to_track_id = vec![2, 10];
+        demuxer.reader = Some(Box::new(reader));
+
+        let mut io = test_io();
+        demuxer
+            .seek(&mut io, 1, 48000, SeekFlags::BACKWARD)
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((10, 48000)),
+            "stream index 1 should seek symphonia track_id 10"
+        );
+    }
+}
