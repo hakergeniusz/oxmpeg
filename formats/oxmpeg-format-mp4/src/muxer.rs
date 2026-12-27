@@ -606,7 +606,10 @@ impl Muxer for Mp4Muxer {
         }
 
         // Write ftyp
-        let ftyp = atoms::write_ftyp(has_video, has_audio);
+        let has_h264 = streams
+            .iter()
+            .any(|s| s.codec_params.codec_id == CodecId::H264);
+        let ftyp = atoms::write_ftyp(has_video, has_audio, has_h264);
         io.write_bytes(&ftyp)?;
 
         if self.fragment.is_some() {
@@ -1259,6 +1262,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::Hevc
             | CodecId::Av1
             | CodecId::Prores
+            | CodecId::Mpeg4
             | CodecId::Aac
             | CodecId::PcmS16be
             | CodecId::PcmS16le
@@ -5649,8 +5653,10 @@ mod tests {
         std::fs::remove_file(tmp_path).ok();
     }
 
-    /// Without metadata the muxed bytes must stay exactly what they were
-    /// before metadata support: the golden digest is the pre-change output.
+    /// Without metadata the muxed bytes are stable: the golden digest pins the
+    /// output of a 3-packet AAC mux. It changed once, deliberately, when the
+    /// esds bitrate fields switched to FFmpeg's sample-derived values
+    /// (`compute_avg_bitrate()`), so this digest is the post-parity output.
     #[test]
     fn test_no_metadata_output_is_byte_identical() {
         use md5::{Digest, Md5};
@@ -5685,6 +5691,196 @@ mod tests {
         let data = std::fs::read(tmp_path).expect("read file");
         std::fs::remove_file(tmp_path).ok();
         let digest = Md5::digest(&data);
-        assert_eq!(format!("{digest:x}"), "1fce9e67351a5e6ed53dcab2f73bad61");
+        assert_eq!(format!("{digest:x}"), "504c052556779cee376335b2de01617d");
+    }
+
+    // -----------------------------------------------------------------------
+    // esds / MPEG-4 ObjectDescriptor
+    // -----------------------------------------------------------------------
+
+    /// MPEG-4 video configuration (DecoderSpecificInfo) from the `mp4v` track
+    /// of `fate-suite/mpeg4/demo.m4v` as FFmpeg writes it: a VOS/VOL header
+    /// sequence ending with the "Lavc54.3.100" user data.
+    const MPEG4_VIDEO_DSI_HEX: &str = concat!(
+        "000001b001000001b58913000001000000012000c48d88002d0a",
+        "041e1442000001b24c61766335342e332e313030",
+    );
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2));
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Locate the first `esds` box and return its payload (version/flags
+    /// included), i.e. the MPEG-4 ObjectDescriptor bytes.
+    fn extract_esds(data: &[u8]) -> Vec<u8> {
+        let pos = data
+            .windows(4)
+            .position(|w| w == b"esds")
+            .expect("no esds box in output");
+        let size = u32::from_be_bytes(data[pos - 4..pos].try_into().unwrap()) as usize;
+        assert!(
+            size >= 8 && pos - 4 + size <= data.len(),
+            "esds box size {size} out of bounds"
+        );
+        data[pos + 4..pos - 4 + size].to_vec()
+    }
+
+    /// Mux `packets` samples of `payload_len` zero bytes for one track and
+    /// return the finished file.
+    fn mux_zero_track(
+        file_name: &str,
+        params: CodecParameters,
+        payload_len: usize,
+        packets: usize,
+        duration: i64,
+    ) -> Vec<u8> {
+        let path = std::env::temp_dir().join(file_name);
+        let path = path.to_str().unwrap();
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer
+            .write_header(&mut io, &[Stream::new(0, params)])
+            .unwrap();
+        for _ in 0..packets {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&vec![0u8; payload_len]);
+            pkt.stream_index = 0;
+            pkt.duration = duration;
+            pkt.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+        let data = std::fs::read(path).expect("read file");
+        std::fs::remove_file(path).ok();
+        data
+    }
+
+    /// Demux a finished file and return the header.
+    fn demux_header(data: &[u8], file_name: &str) -> DemuxerHeader {
+        let path = std::env::temp_dir().join(file_name);
+        let path = path.to_str().unwrap();
+        std::fs::write(path, data).expect("write mp4");
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        std::fs::remove_file(path).ok();
+        header
+    }
+
+    /// Byte-for-byte comparison against FFmpeg's `mov_write_esds_tag()`
+    /// output for an AAC track.
+    ///
+    /// Layout: ES_Descriptor (ES_ID 0, flags 0) > DecoderConfigDescriptor
+    /// (objectTypeIndication 0x40, streamType 0x15, bufferSizeDB 0,
+    /// max/avg bitrate) > DecSpecificInfo (AudioSpecificConfig) >
+    /// SLConfigDescriptor (predefined 2). The pinned FFmpeg reference
+    /// (8.0.git movenc.c) writes ES_ID 0; newer FFmpeg writes the track id.
+    #[test]
+    fn esds_bytes_match_ffmpeg_for_aac() {
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        params.bit_rate = 64_000;
+        // 2 samples of 128 bytes / 1024 ticks: avg = 256*8*44100/2048 = 44100,
+        // max = max(64000, 44100).
+        let data = mux_zero_track("oxmpeg_esds_aac.m4a", params, 128, 2, 1024);
+        let expected = unhex(concat!(
+            "00000000", // version/flags
+            "0380808022",
+            "0000",
+            "00", // ES_Descriptor
+            "0480808014",
+            "4015",
+            "000000",
+            "0000fa00",
+            "0000ac44", // DecoderConfig
+            "0580808002",
+            "1210", // DecSpecificInfo
+            "0680808001",
+            "02", // SLConfig
+        ));
+        assert_eq!(extract_esds(&data), expected);
+    }
+
+    /// Byte-for-byte comparison against FFmpeg's `mov_write_esds_tag()`
+    /// output for an MPEG-4 Part 2 video track: objectTypeIndication 0x20
+    /// (MPEG-4 video), streamType 0x11 (visual), the VOL configuration as
+    /// DecoderSpecificInfo.
+    #[test]
+    fn esds_bytes_match_ffmpeg_for_mpeg4_video() {
+        let dsi = unhex(MPEG4_VIDEO_DSI_HEX);
+        let mut params = CodecParameters::new(CodecId::Mpeg4, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = dsi.clone();
+        params.bit_rate = 300_000;
+        // 3 samples of 1000 bytes / 1 tick at 25 Hz: avg = 200000,
+        // max = max(300000, 200000).
+        let data = mux_zero_track("oxmpeg_esds_m4v.mp4", params, 1000, 3, 1);
+
+        let mut expected = unhex(concat!(
+            "00000000", // version/flags
+            "038080804e",
+            "0000",
+            "00", // ES_Descriptor
+            "0480808040",
+            "2011",
+            "000000",
+            "000493e0",
+            "00030d40",   // DecoderConfig
+            "058080802e", // DecSpecificInfo
+        ));
+        expected.extend_from_slice(&dsi);
+        expected.extend_from_slice(&unhex("068080800102")); // SLConfig
+        assert_eq!(extract_esds(&data), expected);
+
+        // The mp4v sample entry is a VisualSampleEntry carrying the esds box.
+        assert!(
+            data.windows(4).any(|w| w == b"mp4v"),
+            "missing mp4v sample entry"
+        );
+        assert!(
+            !data.windows(4).any(|w| w == b"avc1"),
+            "MPEG-4 video must not advertise the avc1 brand"
+        );
+    }
+
+    /// The demuxer hands the DecoderSpecificInfo back as the stream
+    /// extradata: AudioSpecificConfig for AAC, the VOL configuration for
+    /// MPEG-4 video.
+    #[test]
+    fn esds_decoder_specific_info_roundtrip() {
+        let asc = vec![0x12, 0x10];
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.extradata = asc.clone();
+        let data = mux_zero_track("oxmpeg_esds_rt_aac.m4a", params, 64, 1, 1024);
+        let header = demux_header(&data, "oxmpeg_esds_rt_aac_demux.m4a");
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Aac);
+        assert_eq!(header.streams[0].codec_params.extradata, asc);
+
+        let dsi = unhex(MPEG4_VIDEO_DSI_HEX);
+        let mut params = CodecParameters::new(CodecId::Mpeg4, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = dsi.clone();
+        let data = mux_zero_track("oxmpeg_esds_rt_m4v.mp4", params, 64, 1, 1);
+        let header = demux_header(&data, "oxmpeg_esds_rt_m4v_demux.mp4");
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Mpeg4);
+        assert_eq!(header.streams[0].codec_params.width, 320);
+        assert_eq!(header.streams[0].codec_params.height, 240);
+        assert_eq!(header.streams[0].codec_params.extradata, dsi);
     }
 }
