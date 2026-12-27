@@ -247,9 +247,19 @@ impl InputContext {
         if let Some(packet) = self.buffered_packets.pop_front() {
             return Ok(packet);
         }
-        self.demuxer.read_packet(&mut self.io).map_err(|e| {
+        let res = self.demuxer.read_packet(&mut self.io).map_err(|e| {
             e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
-        })
+        });
+        self.sync_updated_streams();
+        res
+    }
+
+    fn sync_updated_streams(&mut self) {
+        if let Some(updated) = self.demuxer.updated_streams() {
+            for (dst, src) in self.streams.iter_mut().zip(updated.iter()) {
+                dst.sample_aspect_ratio = src.sample_aspect_ratio;
+            }
+        }
     }
 
     /// EPG events announced by the container, in the order they were seen.
@@ -323,6 +333,7 @@ impl InputContext {
                     break;
                 }
             }
+            self.sync_updated_streams();
 
             self.estimate_duration(read_size);
         }
