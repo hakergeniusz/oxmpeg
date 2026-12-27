@@ -683,6 +683,146 @@ mod tests {
         assert_eq!(decoded, coeffs);
     }
 
+    /// Decode one 4x4 luma transform-skip block through the decoder's
+    /// `decode_residual` and return the reconstructed 4x4 samples
+    /// (prediction 128, QP 26).
+    fn decode_tskip(levels: &[i32; 16], rotation: bool, is_intra: bool) -> [u16; 16] {
+        use oxmpeg_codec_hevc::picture::Picture;
+        use oxmpeg_codec_hevc::residual::{ResidualCtx, decode_residual};
+        use oxmpeg_codec_hevc_ps::{parse_pps, parse_sps};
+
+        let info = analyse(levels, 2, ScanType::Diag).unwrap();
+        let mut out = BitWriter::default();
+        let mut cabac = CabacEncoder::new();
+        let mut ctx = init_ctx(26);
+        encode_residual(
+            &mut out,
+            &mut cabac,
+            &mut ctx,
+            levels,
+            &ResidualParams {
+                c_idx: 0,
+                log2_trafo_size: 2,
+                scan_idx: ScanType::Diag,
+                transform_skip_enabled: true,
+                log2_max_transform_skip_block_size: 2,
+                transform_skip: true,
+            },
+            &info,
+        );
+        cabac.encode_terminate(&mut out, true);
+        out.byte_align_zero();
+        let bytes = out.into_bytes();
+
+        // Real parameter sets: the SPS carries the rotation flag through its
+        // range extension, the PPS enables transform skip.
+        let mut params = crate::params::EncoderParams::new(64, 48).unwrap();
+        params.transform_skip = true;
+        params.transform_skip_rotation = rotation;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
+        let mut pic = Picture::new(0, 64, 48, 8, 1, 1, 1, 1, 1, 1, 1, 1);
+        for y in 0..4 {
+            for x in 0..4 {
+                pic.set_sample(0, x, y, 128);
+            }
+        }
+        let rctx = ResidualCtx {
+            sps: &sps,
+            pps: &pps,
+            slice_cb_qp_offset: 0,
+            slice_cr_qp_offset: 0,
+            cu_qp_offset_cb: 0,
+            cu_qp_offset_cr: 0,
+            cu_transquant_bypass: false,
+            qp_y: 26,
+            is_intra,
+            intra_pred_mode: 1,
+            intra_pred_mode_c: 1,
+        };
+        let mut dec = Cabac::new(&bytes).unwrap();
+        dec.init_state(0, 26);
+        let mut coeffs = vec![0i32; 16];
+        decode_residual(
+            &mut dec,
+            &rctx,
+            &mut pic,
+            0,
+            0,
+            2,
+            ScanType::Diag,
+            0,
+            &mut coeffs,
+            None,
+            None,
+        )
+        .unwrap();
+        // The buffer holds the first dequantisation stage of the parsed
+        // levels (residual.rs dequantises `coeffs` in place).
+        assert_eq!(coeffs.as_slice(), tskip_dequant_reference(levels));
+        let mut samples = [0u16; 16];
+        for y in 0..4 {
+            for x in 0..4 {
+                samples[y * 4 + x] = pic.sample(0, x, y);
+            }
+        }
+        samples
+    }
+
+    /// First dequantisation stage of a transform-skip block: H.265 8.6.3 with
+    /// a flat scaling list, 8-bit, 4x4, QP 26.
+    fn tskip_dequant_reference(levels: &[i32; 16]) -> [i32; 16] {
+        // levelScale[26 % 6] << (26 / 6) = 51 << 4.
+        const SCALE: i64 = 51 << 4;
+        let mut c = [0i32; 16];
+        for (ci, &level) in c.iter_mut().zip(levels.iter()) {
+            // (level * scale * 16 + 16) >> (bit_depth + log2 - 5).
+            *ci = ((i64::from(level) * SCALE * 16 + 16) >> 5) as i32;
+        }
+        c
+    }
+
+    /// Hand-computed reference for [`decode_tskip`]: the first dequantisation
+    /// stage, the transform-skip rotation and the transform-skip `dequant`
+    /// shift, added to the prediction.
+    fn tskip_reference(levels: &[i32; 16], pred: u16, rotate: bool) -> [u16; 16] {
+        let mut c = tskip_dequant_reference(levels);
+        if rotate {
+            for i in 0..8 {
+                c.swap(i, 15 - i);
+            }
+        }
+        let mut out = [0u16; 16];
+        for (o, &v) in out.iter_mut().zip(c.iter()) {
+            // Transform-skip dequant shift: (c + 16) >> (15 - bit_depth - log2).
+            let r = (v + 16) >> 5;
+            *o = (i32::from(pred) + r).clamp(0, 255) as u16;
+        }
+        out
+    }
+
+    /// The transform-skip rotation (`transform_skip_rotation_enabled_flag`):
+    /// an intra 4x4 block swaps coefficient `i` with `15 - i` for `i < 8`
+    /// before the transform-skip `dequant` shift, exactly like FFmpeg's
+    /// `ff_hevc_hls_residual_coding` (cabac.c). Inter blocks and streams
+    /// without the flag keep the unrotated order.
+    #[test]
+    fn transform_skip_rotation_matches_hand_computed_reference() {
+        // Asymmetric, so the 90-degree swap is observable.
+        let levels: [i32; 16] = [6, -3, 0, 2, 0, 0, 5, 0, -2, 0, 0, 0, 7, 0, 0, -4];
+        let rotated = decode_tskip(&levels, true, true);
+        let unrotated = decode_tskip(&levels, false, true);
+        let inter = decode_tskip(&levels, true, false);
+
+        assert_eq!(rotated, tskip_reference(&levels, 128, true));
+        assert_eq!(unrotated, tskip_reference(&levels, 128, false));
+        assert_eq!(
+            inter, unrotated,
+            "the rotation applies to intra blocks only"
+        );
+        assert_ne!(rotated, unrotated, "the block must exercise the rotation");
+    }
+
     #[test]
     fn single_dc_coefficient_roundtrips() {
         let mut coeffs = vec![0i32; 256];
