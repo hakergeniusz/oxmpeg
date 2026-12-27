@@ -10,7 +10,9 @@ inputs:
   packages:
     description: Space separated apt package names.
     required: false
-    default: nasm libasound2-dev
+    # Includes GPUI (oxmpeg-gui) Linux system deps because workspace checks
+    # may build the GUI crate.
+    default: nasm libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev
 
 runs:
   using: composite
