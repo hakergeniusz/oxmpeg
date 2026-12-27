@@ -377,6 +377,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
             b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
             b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
             b"tx3g" | b"text" => parse_tx3g_entry(io, fourcc, entry_payload)?,
+            b"tmcd" => parse_tmcd_entry(io, fourcc, entry_payload)?,
             _ => {
                 // Unknown codec — skip the entry
                 if entry_payload > 0 {
@@ -416,6 +417,21 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
 /// `btrt` box written by FFmpeg stays part of the extradata, exactly as
 /// FFmpeg's demuxer hands it to the decoder.
 fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    parse_data_entry(io, fourcc, payload_size)
+}
+
+/// Parse a QuickTime timecode (`tmcd`) sample entry.
+///
+/// After the reserved field and data-reference index, the entry holds the
+/// timecode flags, timescale, frame duration and frame count. They are kept
+/// as extradata, like FFmpeg's `mov_parse_stsd_data()`.
+fn parse_tmcd_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    parse_data_entry(io, fourcc, payload_size)
+}
+
+/// Shared body of data sample entries: skip the 6-byte reserved field and
+/// the data-reference index, keep everything after them as extradata.
+fn parse_data_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
     if payload_size < 8 {
         return Err(Error::InvalidData);
     }
