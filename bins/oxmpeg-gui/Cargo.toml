@@ -1,0 +1,31 @@
+[package]
+name = "oxmpeg-gui"
+version.workspace = true
+edition.workspace = true
+description = "Simple GPUI media info window for oxmpeg"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "oxmpeg-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+oxmpeg-core = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-flac = { workspace = true }
+oxmpeg-format-flv-demux = { workspace = true }
+oxmpeg-format-mp3-demux = { workspace = true }
+oxmpeg-format-mp4 = { workspace = true }
+oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-ogg = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-webm = { workspace = true }
+
+[lints]
+workspace = true

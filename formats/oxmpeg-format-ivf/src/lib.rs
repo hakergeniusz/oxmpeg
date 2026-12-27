@@ -109,6 +109,8 @@ impl Demuxer for IvfDemuxer {
         let height = u16::from_le_bytes([hdr[14], hdr[15]]) as u32;
         let fps_num = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
         let fps_den = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        let num_frames = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+        // bytes 28-31: unused, intentionally skipped
 
         debug!(
             version,
@@ -118,6 +120,7 @@ impl Demuxer for IvfDemuxer {
             height,
             fps_num,
             fps_den,
+            num_frames,
             "IVF file header"
         );
 
@@ -150,6 +153,11 @@ impl Demuxer for IvfDemuxer {
 
         let mut stream = Stream::new(0, params);
         stream.time_base = time_base;
+        // FFmpeg's ivf_read_header (libavformat/ivfdec.c):
+        //   st->nb_frames = avio_rl32(s->pb);  // bytes 24-27
+        //   st->duration  = st->nb_frames;
+        stream.nb_frames = num_frames as i64;
+        stream.duration = num_frames as i64;
 
         self.header_read = true;
 
@@ -261,3 +269,101 @@ impl DemuxerFactory for IvfDemuxerFactory {
 }
 
 inventory::submit!(&IvfDemuxerFactory as &dyn DemuxerFactory);
+
+#[cfg(test)]
+mod tests {
+    use std::io::SeekFrom;
+
+    use oxmpeg_format::io::{BufferedIo, IoContext};
+
+    use super::*;
+
+    /// In-memory I/O, mirroring the test helper in `oxmpeg-format-wv`.
+    struct MemIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl IoContext for MemIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::InvalidArgument)
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let p = match pos {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::End(off) => self.data.len() as i64 + off,
+                SeekFrom::Current(off) => self.pos as i64 + off,
+            };
+            self.pos = p.max(0) as usize;
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    /// Build a minimal 32-byte IVF file header ("DKIF", VP90, 640x360,
+    /// 30/1 fps, `num_frames` total frames, unused trailing field = 0).
+    fn ivf_header(num_frames: u32) -> Vec<u8> {
+        let mut h = [0u8; IVF_FILE_HEADER_LEN];
+        h[0..4].copy_from_slice(IVF_MAGIC);
+        h[8..12].copy_from_slice(b"VP90");
+        h[12..14].copy_from_slice(&640u16.to_le_bytes());
+        h[14..16].copy_from_slice(&360u16.to_le_bytes());
+        h[16..20].copy_from_slice(&30u32.to_le_bytes());
+        h[20..24].copy_from_slice(&1u32.to_le_bytes());
+        h[24..28].copy_from_slice(&num_frames.to_le_bytes());
+        h[28..32].copy_from_slice(&0u32.to_le_bytes());
+        h.to_vec()
+    }
+
+    #[test]
+    fn header_sets_stream_nb_frames_and_duration() {
+        // FFmpeg's ivf_read_header assigns st->nb_frames and st->duration
+        // from the total frame count stored at file-header bytes 24-27.
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: ivf_header(100),
+            pos: 0,
+        }));
+        let mut demuxer = IvfDemuxer::new();
+        let header = demuxer.read_header(&mut io).expect("IVF header must parse");
+
+        assert_eq!(header.streams.len(), 1);
+        let stream = &header.streams[0];
+        assert_eq!(
+            stream.nb_frames, 100,
+            "stream nb_frames must come from the IVF header"
+        );
+        assert_eq!(stream.duration, 100, "stream duration must equal nb_frames");
+    }
+
+    #[test]
+    fn header_with_zero_frames_leaves_fields_zero() {
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: ivf_header(0),
+            pos: 0,
+        }));
+        let mut demuxer = IvfDemuxer::new();
+        let header = demuxer.read_header(&mut io).expect("IVF header must parse");
+
+        assert_eq!(header.streams[0].nb_frames, 0);
+        assert_eq!(header.streams[0].duration, 0);
+    }
+}

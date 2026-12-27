@@ -16,7 +16,9 @@ use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, ProgramEvent, SeekFlags, Stream, compute_chapters_end,
 };
 use crate::io::{BufferedIo, Interrupt};
-use crate::muxer::{Muxer, apply_filters};
+use crate::muxer::{
+    Muxer, apply_filters, create_bitstream_filters, create_bitstream_filters_with_specs,
+};
 use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
@@ -245,9 +247,19 @@ impl InputContext {
         if let Some(packet) = self.buffered_packets.pop_front() {
             return Ok(packet);
         }
-        self.demuxer.read_packet(&mut self.io).map_err(|e| {
+        let res = self.demuxer.read_packet(&mut self.io).map_err(|e| {
             e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
-        })
+        });
+        self.sync_updated_streams();
+        res
+    }
+
+    fn sync_updated_streams(&mut self) {
+        if let Some(updated) = self.demuxer.updated_streams() {
+            for (dst, src) in self.streams.iter_mut().zip(updated.iter()) {
+                dst.sample_aspect_ratio = src.sample_aspect_ratio;
+            }
+        }
     }
 
     /// EPG events announced by the container, in the order they were seen.
@@ -321,6 +333,7 @@ impl InputContext {
                     break;
                 }
             }
+            self.sync_updated_streams();
 
             self.estimate_duration(read_size);
         }
@@ -603,11 +616,29 @@ impl OutputContext {
             muxer.set_programs(programs)?;
         }
         muxer.write_header(&mut io, streams)?;
-        Ok(Self {
+        let mut ctx = Self {
             muxer,
             io,
             bitstream_filters: Vec::new(),
-        })
+        };
+        // Attach the bitstream filters the muxer declares for its first stream,
+        // mirroring FFmpeg's per-stream BSF list built in avformat_write_header()
+        // (e.g. ivf_init attaching vp9_superframe for VP9 and av1_metadata with
+        // td=insert for AV1).
+        if let Some(stream) = streams.first() {
+            let specs = ctx.muxer.bitstream_filter_specs();
+            if !specs.is_empty() {
+                let filters = create_bitstream_filters_with_specs(specs, &stream.codec_params)?;
+                ctx.add_bitstream_filters(0, filters);
+            } else {
+                let names = ctx.muxer.bitstream_filters();
+                if !names.is_empty() {
+                    let filters = create_bitstream_filters(names, &stream.codec_params)?;
+                    ctx.add_bitstream_filters(0, filters);
+                }
+            }
+        }
+        Ok(ctx)
     }
 
     /// Forward a single muxer option to the underlying muxer. Only effective
