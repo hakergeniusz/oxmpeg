@@ -2044,8 +2044,7 @@ fn cli_af_volume_halves_samples_end_to_end() {
     // FFmpeg's af_volume (lrint).
     let expected: Vec<u8> = samples
         .iter()
-        .map(|&s| ((s as f64 * 0.5).round_ties_even() as i16).to_le_bytes())
-        .flatten()
+        .flat_map(|&s| ((s as f64 * 0.5).round_ties_even() as i16).to_le_bytes())
         .collect();
     let bytes = std::fs::read(&output).unwrap();
     let (channels, rate, data_len) = read_wav_info(&bytes);
