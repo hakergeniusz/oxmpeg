@@ -508,4 +508,98 @@ mod tests {
             .unwrap();
         assert!(muxer.bitstream_filter_specs().is_empty());
     }
+
+    /// End-to-end: OutputContext attaches the IVF muxer's declared AV1
+    /// bitstream filter and the written IVF frame starts with the Temporal
+    /// Delimiter OBU (`12 00`), matching FFmpeg's ivf_init(td=insert).
+    #[test]
+    fn output_context_ivf_av1_attaches_td_bsf() {
+        use oxmpeg_bsf_av1_metadata as _;
+        use oxmpeg_format::context::OutputContext;
+
+        let dir = std::env::temp_dir().join("oxmpeg-ivfbsf-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("av1-td.ivf");
+        let path_str = path.to_str().unwrap();
+
+        let mut out = OutputContext::create(
+            path_str,
+            "ivf",
+            &[stream(CodecId::Av1, 320, 240, Rational::new(1, 25))],
+        )
+        .unwrap();
+        // A minimal AV1 frame OBU (type 6, has_size_field=1, size=1, payload 0xaa).
+        let frame_obu = [0x32, 0x01, 0xaa];
+        let mut packet = Packet::from_slice(&frame_obu);
+        packet.stream_index = 0;
+        packet.pts = 0;
+        out.write_packet(&packet).unwrap();
+        out.finish().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // IVF file header (32) + frame header (12) + payload.
+        assert!(bytes.len() >= 32 + 12 + 2 + frame_obu.len());
+        let frame_size = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let payload = &bytes[44..44 + frame_size];
+        let mut expected = vec![0x12, 0x00];
+        expected.extend_from_slice(&frame_obu);
+        assert_eq!(payload, expected.as_slice());
+    }
+
+    /// End-to-end: OutputContext attaches the IVF muxer's declared VP9
+    /// superframe bitstream filter and the muxed output reflects the merged
+    /// superframe, matching FFmpeg's ivf_init(vp9_superframe).
+    #[test]
+    fn output_context_ivf_vp9_attaches_superframe_bsf() {
+        use oxmpeg_bsf_vp9_superframe as _;
+        use oxmpeg_format::context::OutputContext;
+
+        let dir = std::env::temp_dir().join("oxmpeg-ivfbsf-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vp9-superframe.ivf");
+        let path_str = path.to_str().unwrap();
+
+        let mut out = OutputContext::create(
+            path_str,
+            "ivf",
+            &[stream(CodecId::Vp9, 320, 240, Rational::new(1, 25))],
+        )
+        .unwrap();
+        // Invisible VP9 frame (show_frame=0), then visible frame (show_frame=1).
+        // The vp9_superframe BSF caches the invisible frame and merges it with
+        // the visible frame into one superframe packet.
+        let invisible = [0x84u8, 0xaa, 0xbb];
+        let visible = [0x82u8, 0xcc];
+        let mut p0 = Packet::from_slice(&invisible);
+        p0.stream_index = 0;
+        p0.pts = 0;
+        out.write_packet(&p0).unwrap();
+        let mut p1 = Packet::from_slice(&visible);
+        p1.stream_index = 0;
+        p1.pts = 1;
+        out.write_packet(&p1).unwrap();
+        out.finish().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Header(32) + one frame header(12) + merged payload.
+        let frame_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_eq!(
+            frame_count, 1,
+            "invisible+visible must merge into one frame"
+        );
+        let frame_size = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let payload = &bytes[44..44 + frame_size];
+        let expected: Vec<u8> = [
+            &invisible[..],
+            &visible[..],
+            &[0xc1], // marker: 110 00 001 (1-byte sizes, 2 frames)
+            &[3],    // size of frame 0
+            &[2],    // size of frame 1
+            &[0xc1], // trailing marker
+        ]
+        .concat();
+        assert_eq!(payload, expected.as_slice());
+    }
 }

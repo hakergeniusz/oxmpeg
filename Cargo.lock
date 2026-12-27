@@ -3806,6 +3806,8 @@ name = "oxmpeg-format-ivf-mux"
 version = "0.5.0"
 dependencies = [
  "inventory",
+ "oxmpeg-bsf-av1-metadata",
+ "oxmpeg-bsf-vp9-superframe",
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",

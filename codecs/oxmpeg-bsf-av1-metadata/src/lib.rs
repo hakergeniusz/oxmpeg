@@ -8,8 +8,8 @@
 //! s->streams[0], "av1_metadata", "td=insert")`.
 //!
 //! This implementation supports the `td` option (`insert` / `remove`) and
-//! defaults to `insert`, since the muxer-driven attachment path carries no
-//! per-filter options.
+//! defaults to `insert`. The IVF muxer declares the filter with `td=insert`
+//! via `Muxer::bitstream_filter_specs`.
 
 use oxmpeg_codec::bitstream_filter::{
     BitstreamFilter, BitstreamFilterDescriptor, BitstreamFilterFactory,
@@ -23,14 +23,16 @@ use inventory as _;
 use oxmpeg_codec as _;
 use oxmpeg_core as _;
 
-/// Temporal Delimiter OBU: header byte `0x12` (OBU type 2, has-size-field)
-/// followed by a LEB128 size of `0x00` (empty payload).
+/// Temporal Delimiter OBU (OBU_TEMPORAL_DELIMITER, empty payload), canonical
+/// two-byte form: obu_type=2, extension_flag=0, has_size_field=1 => 0x12,
+/// leb128 payload size 0 => 0x00.
 const TD_OBU: &[u8] = &[0x12, 0x00];
 const OBU_TYPE_TEMPORAL_DELIMITER: u8 = 2;
 
-/// Returns the type of the first OBU in `data`, or `None` if the header does
-/// not parse. Mirrors the OBU header walk in FFmpeg's cbs_av1.
-fn first_obu_type(data: &[u8]) -> Option<u8> {
+/// Returns the type and total byte length of the first OBU in `data`, or
+/// `None` if the header does not parse. Mirrors the OBU header walk in
+/// FFmpeg's cbs_av1.
+fn first_obu(data: &[u8]) -> Option<(u8, usize)> {
     let b0 = *data.first()?;
     let obu_type = (b0 >> 3) & 0x0F;
     let obu_extension_flag = (b0 >> 2) & 1 == 1;
@@ -45,18 +47,33 @@ fn first_obu_type(data: &[u8]) -> Option<u8> {
     }
     if obu_has_size_field {
         // obu_size is coded as LEB128.
+        let mut leb_len = 0usize;
+        let mut size: u64 = 0;
         loop {
             if idx >= data.len() {
                 return None;
             }
             let b = data[idx];
             idx += 1;
+            size |= u64::from(b & 0x7F) << (leb_len * 7);
+            leb_len += 1;
             if b & 0x80 == 0 {
                 break;
             }
+            if leb_len > 8 {
+                return None;
+            }
         }
+        let payload_len = usize::try_from(size).ok()?;
+        let total = idx.checked_add(payload_len)?;
+        if total > data.len() {
+            return None;
+        }
+        Some((obu_type, total))
+    } else {
+        // No size field means the OBU runs to end of packet.
+        Some((obu_type, data.len()))
     }
-    Some(obu_type)
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -92,7 +109,7 @@ impl BitstreamFilter for Av1Metadata {
             TdMode::Insert => {
                 // If a Temporal Delimiter is already the first OBU, leave the
                 // packet untouched; otherwise prepend one.
-                if first_obu_type(data) == Some(OBU_TYPE_TEMPORAL_DELIMITER) {
+                if matches!(first_obu(data), Some((OBU_TYPE_TEMPORAL_DELIMITER, _))) {
                     return Ok(vec![packet.clone()]);
                 }
                 let mut out = Vec::with_capacity(TD_OBU.len() + data.len());
@@ -103,9 +120,9 @@ impl BitstreamFilter for Av1Metadata {
                 Ok(vec![out_packet])
             }
             TdMode::Remove => {
-                if first_obu_type(data) == Some(OBU_TYPE_TEMPORAL_DELIMITER) && data.len() >= 2 {
+                if let Some((OBU_TYPE_TEMPORAL_DELIMITER, td_len)) = first_obu(data) {
                     let mut out_packet = packet.clone();
-                    out_packet.data = Buffer::from_slice(&data[2..]);
+                    out_packet.data = Buffer::from_slice(&data[td_len..]);
                     Ok(vec![out_packet])
                 } else {
                     Ok(vec![packet.clone()])
