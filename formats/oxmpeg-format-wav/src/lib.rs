@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -59,6 +60,35 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
         })
         .collect()
 }
+// --- RIFF INFO metadata (libavformat/riffenc.c, libavformat/riff.c) ---
+
+/// RIFF INFO tags written by `ff_riff_write_info()`, in `riff_tags` order
+/// (riffenc.c). Both the muxer and the demuxer use the table so a file
+/// written here reads back with the same key mapping.
+const RIFF_TAGS: [&str; 36] = [
+    "IARL", "IART", "IAS1", "IAS2", "IAS3", "IAS4", "IAS5", "IAS6", "IAS7", "IAS8", "IAS9", "ICMS",
+    "ICMT", "ICOP", "ICRD", "ICRP", "IDIM", "IDPI", "IENG", "IGNR", "IKEY", "ILGT", "ILNG", "IMED",
+    "INAM", "IPLT", "IPRD", "IPRT", "ITRK", "ISBJ", "ISFT", "ISHP", "ISMP", "ISRC", "ISRF", "ITCH",
+];
+
+/// `ff_riff_info_conv` (riff.c): native RIFF INFO tag <-> generic metadata
+/// key. The muxer converts generic to native, the demuxer native to generic,
+/// exactly like FFmpeg's `ff_metadata_conv()` calls in wavenc.c/wavdec.c.
+const RIFF_INFO_CONV: [(&str, &str); 13] = [
+    ("IART", "artist"),
+    ("ICMT", "comment"),
+    ("ICOP", "copyright"),
+    ("ICRD", "date"),
+    ("IGNR", "genre"),
+    ("ILNG", "language"),
+    ("INAM", "title"),
+    ("IPRD", "album"),
+    ("IPRT", "track"),
+    ("ITRK", "track"),
+    ("ISFT", "encoder"),
+    ("ISMP", "timecode"),
+    ("ITCH", "encoded_by"),
+];
 
 // --- WAV Muxer ---
 
@@ -187,6 +217,9 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
+    /// Container metadata (`AVFormatContext->metadata`), written as a
+    /// `LIST INFO` chunk by [`WavMuxer::write_riff_info`].
+    metadata: Metadata,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -207,8 +240,70 @@ impl WavMuxer {
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
+            metadata: Metadata::new(),
             options: Vec::new(),
         }
+    }
+
+    /// The `LIST INFO` sub-chunks to write, as `ff_riff_write_info()` sees
+    /// them: first `ff_metadata_conv(&metadata, ff_riff_info_conv, NULL)`
+    /// renames generic keys to native tags, then the `riff_tags` table is
+    /// walked in order and the first matching dictionary entry is written.
+    fn riff_info_entries(&self) -> Vec<(&'static str, &str)> {
+        // av_dict_set(&dst, key, value, AV_DICT_MULTIKEY | AV_DICT_DEDUP):
+        // keep insertion order, drop only exact key/value duplicates.
+        let mut converted: Vec<(&str, &str)> = Vec::new();
+        for (key, value) in self.metadata.iter() {
+            let key = RIFF_INFO_CONV
+                .iter()
+                .find(|(_, generic)| generic.eq_ignore_ascii_case(key))
+                .map_or(key, |(native, _)| *native);
+            if !converted.iter().any(|(k, v)| *k == key && *v == value) {
+                converted.push((key, value));
+            }
+        }
+        // av_dict_get(metadata, tag, NULL, AV_DICT_MATCH_CASE).
+        RIFF_TAGS
+            .iter()
+            .filter_map(|tag| {
+                converted
+                    .iter()
+                    .find(|(key, _)| key == tag)
+                    .map(|(_, value)| (*tag, *value))
+            })
+            .collect()
+    }
+
+    /// `ff_riff_write_info()`: a `LIST INFO` chunk, or nothing when no known
+    /// tag is present ("writing empty LIST is not nice and may cause
+    /// problems"). The payload is built in memory so the chunk size is known
+    /// without seeking back.
+    fn write_riff_info(&self, io: &mut BufferedIo) -> Result<()> {
+        let entries = self.riff_info_entries();
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(b"INFO");
+        for (tag, value) in entries {
+            // ff_riff_write_info_tag(): NUL terminated, padded to even.
+            if value.is_empty() || value.len() >= u32::MAX as usize {
+                continue;
+            }
+            let len = value.len() + 1;
+            payload.extend_from_slice(tag.as_bytes());
+            payload.extend_from_slice(&(len as u32).to_le_bytes());
+            payload.extend_from_slice(value.as_bytes());
+            payload.push(0);
+            if len & 1 != 0 {
+                payload.push(0);
+            }
+        }
+
+        io.write_bytes(b"LIST")?;
+        io.write_u32le(payload.len() as u32)?;
+        io.write_bytes(&payload)
     }
 }
 
@@ -312,6 +407,8 @@ impl Muxer for WavMuxer {
         if let Some(disp) = &self.disp {
             write_chunk(io, b"DISP", disp)?;
         }
+        // wavenc.c: ff_riff_write_info() runs right before the data header.
+        self.write_riff_info(io)?;
 
         // Instrument chunk (MIDI note/velocity mapping), captured from the
         // input and kept verbatim. FFmpeg's WAV muxer has no equivalent, so
@@ -455,6 +552,7 @@ impl Muxer for WavMuxer {
             // is rejected rather than silently muxing garbage.
             self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
+        self.metadata.set(key, value);
         Ok(())
     }
 
