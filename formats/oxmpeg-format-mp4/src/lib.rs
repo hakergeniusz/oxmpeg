@@ -5,6 +5,7 @@ pub mod demuxer;
 mod hvcc;
 mod metadata;
 pub mod muxer;
+mod timecode;
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Result;

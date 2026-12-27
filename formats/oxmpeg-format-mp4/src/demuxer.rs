@@ -250,6 +250,13 @@ struct TrackParseState {
     /// Track IDs referenced by this track's `tref/chap` box. The referenced
     /// track carries the QuickTime chapter titles as text samples.
     tref_chap: Vec<u32>,
+    /// Track IDs referenced by this track's `tref/tmcd` box. The referenced
+    /// track carries the QuickTime timecode.
+    tref_tmcd: Vec<u32>,
+    /// Index of the stream this track became, if it was exposed.
+    stream_index: Option<usize>,
+    /// Timecode fields of a `tmcd` sample entry, if this is a timecode track.
+    tmcd: Option<TmcdInfo>,
     timescale: u32,
     duration: u64,
     width: u32,
@@ -286,6 +293,9 @@ impl TrackParseState {
             handler_type: [0; 4],
             track_id: 0,
             tref_chap: Vec::new(),
+            tref_tmcd: Vec::new(),
+            stream_index: None,
+            tmcd: None,
             timescale: 0,
             duration: 0,
             width: 0,
@@ -352,6 +362,37 @@ impl TrackParseState {
     /// subtitle tracks (`text`).
     fn is_subtitle(&self) -> bool {
         &self.handler_type == b"sbtl" || &self.handler_type == b"text"
+    }
+}
+
+/// Fields of a `tmcd` sample entry needed to decode its timecode sample
+/// (`mov_parse_stsd_data()` in mov.c). They live in the entry extradata,
+/// which starts after the 6-byte reserved field and the data-reference index.
+#[derive(Debug, Clone, Copy)]
+struct TmcdInfo {
+    /// Timecode flags: 1 = drop frame, 2 = 24-hour max, 4 = allow negative.
+    flags: u32,
+    timescale: u32,
+    frame_duration: u32,
+    nb_frames: u8,
+}
+
+impl TmcdInfo {
+    fn from_extradata(data: &[u8]) -> Option<Self> {
+        if data.len() < 17 {
+            return None;
+        }
+        Some(Self {
+            flags: u32::from_be_bytes(data[4..8].try_into().ok()?),
+            timescale: u32::from_be_bytes(data[8..12].try_into().ok()?),
+            frame_duration: u32::from_be_bytes(data[12..16].try_into().ok()?),
+            nb_frames: data[16],
+        })
+    }
+
+    /// Frame rate the sample entry describes: timescale / frame_duration.
+    fn rate(&self) -> Rational {
+        Rational::new(self.timescale as i32, self.frame_duration as i32)
     }
 }
 
@@ -497,7 +538,7 @@ impl Demuxer for Mp4Demuxer {
         // Build streams and sample indices from parsed tracks
         let mut streams = Vec::new();
 
-        for tps in &track_states {
+        for tps in &mut track_states {
             if !tps.is_video() && !tps.is_audio() && !tps.is_subtitle() {
                 continue;
             }
@@ -672,6 +713,7 @@ impl Demuxer for Mp4Demuxer {
                 streams.push(stream);
             }
 
+            tps.stream_index = Some(stream_index);
             self.tracks.push(Mp4TrackState {
                 stream_index,
                 samples,
@@ -690,6 +732,9 @@ impl Demuxer for Mp4Demuxer {
         // QuickTime chapter tracks are parsed after every trak: the `tref`
         // reference may point to a track that appears later in the file.
         read_qt_chapters(io, &track_states, &mut chapters)?;
+        // Timecode tracks follow the chapters, like mov_read_timecode_track()
+        // after mov_read_chapters() in mov.c.
+        read_qt_timecodes(io, &track_states, &mut streams, &mut metadata)?;
 
         // Compute file-level duration in AV_TIME_BASE (1_000_000). The mvhd
         // duration of a fragmented file is zero (FFmpeg says so explicitly in
@@ -1257,6 +1302,12 @@ fn parse_tref(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             while io.tell()? + 4 <= box_end {
                 tps.tref_chap.push(io.read_u32be()?);
             }
+        } else if &header.box_type == b"tmcd" {
+            // Timecode track reference from a video track to its tmcd track
+            // (mov_read_tmcd() in mov.c).
+            while io.tell()? + 4 <= box_end {
+                tps.tref_tmcd.push(io.read_u32be()?);
+            }
         }
 
         let current = io.tell()?;
@@ -1381,6 +1432,11 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
         match &header.box_type {
             b"stsd" => {
                 tps.stsd_entries = boxes::parse_stsd(io, payload_size)?;
+                tps.tmcd = tps
+                    .stsd_entries
+                    .iter()
+                    .find(|e| &e.fourcc == b"tmcd")
+                    .and_then(|e| TmcdInfo::from_extradata(&e.extradata));
             }
             b"stts" => {
                 tps.stts = boxes::parse_stts(io)?;
@@ -2052,6 +2108,85 @@ fn upsert_chapter(
         chapter.set_title(title);
         chapters.push(chapter);
     }
+}
+
+// ---------------------------------------------------------------------------
+// QuickTime timecode tracks
+// ---------------------------------------------------------------------------
+
+/// Decode `tmcd` tracks into `timecode` metadata.
+///
+/// Mirrors `mov_read_timecode_track()` + `mov_parse_tmcd_streams()` in mov.c:
+/// the track's single sample is a frame number; the sample entry supplies the
+/// frame rate, the drop-frame flag and the stored frame count. The resulting
+/// string is copied to every stream whose `tref/tmcd` points at the track, or
+/// exported globally when nothing references it (`export_orphan_timecode()`).
+fn read_qt_timecodes(
+    io: &mut BufferedIo,
+    tracks: &[TrackParseState],
+    streams: &mut [Stream],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    for tps in tracks {
+        let Some(info) = tps.tmcd else {
+            continue;
+        };
+        if info.timescale == 0 || info.frame_duration == 0 || info.nb_frames == 0 {
+            continue;
+        }
+        let mut samples = build_sample_index(&tps.sample_tables());
+        samples.extend_from_slice(&tps.frag_samples);
+        let Some(sample) = samples.first() else {
+            continue;
+        };
+        if sample.size < 4 {
+            continue;
+        }
+        io.seek(sample.offset)?;
+        let value = io.read_u32be()?;
+        let Some(timecode) = tmcd_timecode(value, info) else {
+            continue;
+        };
+
+        let mut referenced = false;
+        for source in tracks {
+            if !source.tref_tmcd.contains(&tps.track_id) {
+                continue;
+            }
+            referenced = true;
+            if let Some(stream) = source.stream_index.and_then(|index| streams.get_mut(index))
+                && stream.metadata.get("timecode").is_none()
+            {
+                stream.metadata.set("timecode", &timecode);
+            }
+        }
+        if !referenced && metadata.get("timecode").is_none() {
+            metadata.set("timecode", &timecode);
+        }
+    }
+    Ok(())
+}
+
+/// Turn a tmcd frame number into an SMPTE string
+/// (`mov_read_timecode_track()` in mov.c).
+fn tmcd_timecode(value: u32, info: TmcdInfo) -> Option<String> {
+    let rate = info.rate();
+    let rounded_rate = crate::timecode::fps_from_rate(rate);
+    if rounded_rate <= 0 {
+        return None;
+    }
+    let mut nb_frames = i64::from(info.nb_frames);
+    // Work around files where nb_frames is rounded down from the frame rate.
+    if nb_frames == i64::from(rate.num) / i64::from(rate.den) {
+        nb_frames = rounded_rate;
+    }
+    // av_rescale(value, rounded_tc_rate, tmcd_nb_frames).
+    let value = (i64::from(value) * rounded_rate + nb_frames / 2) / nb_frames;
+    Some(crate::timecode::make_string(
+        value,
+        rounded_rate,
+        info.flags,
+    ))
 }
 
 /// Rescale `value` from `src` units to `dst` units, rounding to nearest
@@ -2788,6 +2923,23 @@ mod tests {
         let mut le = vec![0, 2, 0xff, 0xfe];
         le.extend(utf16.iter().flat_map(|u| u.to_le_bytes()));
         assert_eq!(parse_qt_chapter_title(&le), Some("Hi".into()));
+    }
+
+    #[test]
+    fn test_tmcd_info_from_extradata() {
+        // Layout of mov_parse_stsd_data(): flags, timecode flags, timescale,
+        // frame duration, frame count.
+        let mut data = vec![0u8; 18];
+        data[4..8].copy_from_slice(&1u32.to_be_bytes());
+        data[8..12].copy_from_slice(&30000u32.to_be_bytes());
+        data[12..16].copy_from_slice(&1001u32.to_be_bytes());
+        data[16] = 30;
+        let info = TmcdInfo::from_extradata(&data).expect("tmcd info");
+        assert_eq!(info.flags, 1);
+        assert_eq!(info.rate(), Rational::new(30000, 1001));
+        assert_eq!(info.nb_frames, 30);
+        // Truncated entries are rejected.
+        assert!(TmcdInfo::from_extradata(&data[..16]).is_none());
     }
 
     #[test]
