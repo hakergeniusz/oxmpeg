@@ -6,13 +6,26 @@ Contributions are welcome from both humans and AI agents.
 
 1. Read [AGENTS.md](AGENTS.md) for architecture, conventions, and technical requirements
 2. Read [DIVERGENCES.md](DIVERGENCES.md) for known behavioral differences vs FFmpeg
-3. Read the FFmpeg C source for whatever you're implementing (`./FFmpeg/` submodule)
-4. Build and run tests to confirm your environment works:
+3. Initialize the FFmpeg submodule and fetch the test vectors (the FFmpeg
+   source is the reference for every port; `fate-suite` and `jvt-vectors` are
+   fetched by scripts, not git submodules):
+   ```bash
+   git submodule update --init --recursive
+   ./scripts/fetch-fate-suite.sh
+   python3 scripts/fetch_jvt.py
+   ```
+4. Confirm the toolchain and system prerequisites:
+   - Rust 1.95+ (edition 2024; see `rust-version` in `Cargo.toml`)
+   - Linux packages for the full workspace build: `nasm` and `libasound2-dev`
+     (ALSA headers for `oxmpeg-cli`/`oxmpeg-play`)
+5. Build and run tests to confirm your environment works:
    ```bash
    cargo build && cargo nextest run && cargo clippy --workspace --all-targets -- -D warnings
    ```
-   If nextest is not installed, `cargo test --workspace` also works.
-5. (Optional) Install pre-commit hooks for automatic fmt + clippy checks:
+   If nextest is not installed, `cargo test --workspace` also works. Format and
+   lint checks used by CI: `cargo fmt --all -- --check` and
+   `cargo clippy --workspace --all-targets -- -D warnings`.
+6. (Optional) Install pre-commit hooks for automatic fmt + clippy checks:
    ```bash
    uv tool install pre-commit && pre-commit install
    ```
@@ -83,6 +96,16 @@ export JVT_VECTORS=<jvt-vectors>
 cargo nextest run --profile fate -p oxmpeg-fate
 ```
 
+The full H.264 conformance gate (the gate for any H.264 change) runs all four
+suites via `suite_runner.py` with explicit temp and target dirs:
+
+```bash
+env TMPDIR=<local-scratch> CARGO_TARGET_DIR=<persistent-target> \
+  JVT_VECTORS=<jvt-vectors> \
+  FATE_SUITE=<fate-suite> \
+  python3 scripts/suite_runner.py --suite all
+```
+
 `scripts/conformance_full.py`, `scripts/regression_check.py` and
 `scripts/framecrc_compare.py` run the same suites outside nextest; see
 `scripts/AGENT_PROTOCOL.md` for the agent workflow.
@@ -106,15 +129,30 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 
 Every PR must include these sections:
 
-1. **What** — one sentence
-2. **Why** — problem solved or capability added
-3. **Verification** — test output, FATE comparison, or benchmark
-4. **FFmpeg reference** (codec/format work) — which C source files were read
+1. **What** - one sentence
+2. **Why** - problem solved or capability added
+3. **Verification** - test output, FATE comparison, or benchmark
+4. **FFmpeg reference** (codec/format work) - which C source files were read
+
+## Pull request workflow
+
+- All changes land by pull request to `main`. Direct pushes to `main` are not
+  allowed.
+- Use Conventional Commits for commit messages (see above).
+- AI-assisted commits must end with these trailers as the very last block:
+
+  ```text
+  Assisted-by: <harness (model)>
+
+  Co-authored-by: hakergeniusz-agent <332055881+hakergeniusz-agent@users.noreply.github.com>
+  ```
+
+- Keep PRs scoped to one concrete change, with the verification above.
 
 ## For AI agents
 
 - Read existing code BEFORE writing anything
-- Match existing code style exactly — look at neighboring files
+- Match existing code style exactly - look at neighboring files
 - No `#[allow(clippy::...)]` without a comment explaining why
 - No `unsafe` without a `// SAFETY:` comment explaining the invariants
 - Use `wrapping_add`/`wrapping_mul`/`wrapping_neg` for arithmetic that must
