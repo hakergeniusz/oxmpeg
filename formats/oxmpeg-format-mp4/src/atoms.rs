@@ -895,6 +895,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             CodecId::Av1 => write_av01_entry(track),
             CodecId::Prores => write_prores_entry(track),
             CodecId::Aac => write_mp4a_entry(track),
+            CodecId::Opus => write_opus_entry(track),
             CodecId::SubMovText
             | CodecId::SubSrt
             | CodecId::SubWebvtt
@@ -1397,6 +1398,71 @@ fn write_av01_entry(track: &TrackState) -> Vec<u8> {
     }
 
     mp4_box(b"av01", &c)
+}
+
+/// Opus sample entry (`Opus`) with a `dOps` OpusSpecificBox, per FFmpeg's
+/// `mov_write_dops_tag()` in movenc.c.
+///
+/// The extradata is an Ogg OpusHead of at least 19 bytes: the `OpusHead`
+/// magic, version, channel count, pre-skip, input sample rate, output gain
+/// and mapping family, plus an optional channel mapping table. dOps stores
+/// the same fields in big-endian order, followed by the channel mapping
+/// table when the family is nonzero. It is written as a plain box whose
+/// first payload byte is the version, so the demuxer's `parse_opus_entry`
+/// reads it back directly.
+fn write_opus_entry(track: &TrackState) -> Vec<u8> {
+    let extradata = &track.extradata;
+    // OpusHead layout:
+    // [0..8]  = "OpusHead" magic
+    // [8]     = version (1)
+    // [9]     = channel count
+    // [10..12]= pre-skip (LE u16, samples)
+    // [12..16]= input sample rate (LE u32, Hz)
+    // [16..18]= output gain (LE i16, dB * 256)
+    // [18]    = mapping family
+    // [19..]  = channel mapping table (2 + channels bytes when family != 0)
+    let channels = extradata[9].max(1);
+    let pre_skip = u16::from_le_bytes([extradata[10], extradata[11]]);
+    let input_rate =
+        u32::from_le_bytes([extradata[12], extradata[13], extradata[14], extradata[15]]);
+    let output_gain = i16::from_le_bytes([extradata[16], extradata[17]]);
+    let mapping_family = extradata[18];
+
+    // Build the dOps payload. The oxmpeg demuxer's parse_opus_entry reads
+    // version + channels as plain bytes, pre-skip/input-rate/gain as
+    // little-endian (matching the Ogg OpusHead layout), then the mapping
+    // family. FFmpeg's mov_write_dops_tag() stores these same fields
+    // little-endian in a big-endian container; follow that so the demuxer
+    // can reconstruct the OpusHead verbatim.
+    let mut dops = Vec::with_capacity(11 + 2 + channels as usize);
+    dops.push(0); // version
+    dops.push(channels);
+    dops.extend_from_slice(&pre_skip.to_le_bytes());
+    dops.extend_from_slice(&input_rate.to_le_bytes());
+    dops.extend_from_slice(&output_gain.to_le_bytes());
+    dops.push(mapping_family);
+    if mapping_family != 0 {
+        let table_start = 19usize;
+        let table_len = 2 + channels as usize;
+        if extradata.len() >= table_start + table_len {
+            dops.extend_from_slice(&extradata[table_start..table_start + table_len]);
+        }
+    }
+
+    let mut c = Vec::with_capacity(28 + dops.len());
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    c.extend_from_slice(&[0u8; 8]); // reserved
+    c.extend_from_slice(&(channels as u16).to_be_bytes()); // channel count
+    c.extend_from_slice(&16u16.to_be_bytes()); // sample_size = 16
+    c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    c.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    // sample_rate in 16.16 fixed point (Opus is decoded at 48 kHz)
+    c.extend_from_slice(&(track.sample_rate.min(65535) << 16).to_be_bytes());
+
+    c.extend_from_slice(&mp4_box(b"dOps", &dops));
+
+    mp4_box(b"Opus", &c)
 }
 
 /// mp4a sample entry for AAC.

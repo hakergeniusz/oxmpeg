@@ -586,6 +586,14 @@ impl Muxer for Mp4Muxer {
                 CodecId::Aac if track.extradata.is_empty() => {
                     return Err(Error::InvalidArgument);
                 }
+                // Opus extradata is an Ogg OpusHead: "OpusHead" magic +
+                // version + channels + pre-skip + input sample rate +
+                // output gain + mapping family (+ optional channel mapping
+                // table), 19 bytes minimum, matching FFmpeg's
+                // mov_write_dops_tag() in movenc.c.
+                CodecId::Opus if track.extradata.len() < 19 => {
+                    return Err(Error::InvalidData);
+                }
                 _ => {}
             }
         }
@@ -1270,6 +1278,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF32le
             | CodecId::PcmF64be
             | CodecId::PcmF64le
+            | CodecId::Opus
             // Text subtitle codecs are converted to mov_text (tx3g) samples
             // at the muxer level; see tx3g_sample_for_packet().
             | CodecId::SubMovText
@@ -2373,6 +2382,168 @@ mod tests {
         primaries_only.color_primaries = ColorPrimaries::Bt709;
         assert_eq!(baseline, mux_h264_mp4(&path, primaries_only));
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// OpusHead extradata (19 bytes, mapping family 0): `OpusHead` magic +
+    /// version 1 + 2 channels + pre-skip 0 + 48000 Hz input rate + 0 output
+    /// gain + family 0.
+    fn test_opus_head() -> Vec<u8> {
+        let mut h = b"OpusHead".to_vec();
+        h.push(1); // version
+        h.push(2); // channels
+        h.extend_from_slice(&0u16.to_le_bytes()); // pre-skip
+        h.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
+        h.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        h.push(0); // mapping family
+        h
+    }
+
+    /// Opus stream parameters for the MP4 roundtrip test.
+    fn test_opus_params() -> CodecParameters {
+        let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+        params.sample_rate = 48_000;
+        params.channel_layout.nb_channels = 2;
+        params.extradata = test_opus_head();
+        params.time_base = Rational::new(1, 48_000);
+        params
+    }
+
+    /// Mux Opus audio, verify the `Opus`/`dOps` stsd bytes, demux with our
+    /// own MP4 demuxer, and cross-check with ffprobe when available.
+    #[test]
+    fn test_mp4_mux_opus_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_mp4_opus_roundtrip_{}.mp4",
+            std::process::id()
+        ));
+
+        let stream = Stream::new(0, test_opus_params());
+
+        let payloads: Vec<Vec<u8>> = vec![vec![0x01; 100], vec![0x02; 150], vec![0x03; 200]];
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, (i * 960) as i64, (i * 960) as i64, 960, true, p))
+            .collect();
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(path.to_str().unwrap()).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for pkt in &packets {
+            muxer.write_packet(&mut io, pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(&path).expect("read muxed file");
+
+        // stsd carries an Opus sample entry with a dOps box. The OpusHead
+        // magic in extradata also contains "Opus"; require the box shape
+        // [size(4)]"Opus" so the sample entry is found, not the extradata.
+        let opus_pos = data
+            .windows(4)
+            .enumerate()
+            .filter(|(i, w)| *w == b"Opus" && *i >= 4 && data[i - 4..*i].len() == 4)
+            .map(|(i, _)| i - 4)
+            .next()
+            .expect("Opus sample entry written");
+        assert_eq!(&data[opus_pos + 4..opus_pos + 8], b"Opus");
+
+        // Expected dOps payload: version + channels as plain bytes,
+        // pre-skip/input-rate/gain little-endian (Ogg OpusHead layout),
+        // then the mapping family, mirroring FFmpeg's mov_write_dops_tag().
+        let head = test_opus_head();
+        let channels = head[9].max(1);
+        let pre_skip = u16::from_le_bytes([head[10], head[11]]);
+        let input_rate = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+        let output_gain = i16::from_le_bytes([head[16], head[17]]);
+        let family = head[18];
+        let mut expected_dops = Vec::new();
+        expected_dops.push(0); // version
+        expected_dops.push(channels);
+        expected_dops.extend_from_slice(&pre_skip.to_le_bytes());
+        expected_dops.extend_from_slice(&input_rate.to_le_bytes());
+        expected_dops.extend_from_slice(&output_gain.to_le_bytes());
+        expected_dops.push(family);
+
+        let dops_pos = data
+            .windows(4)
+            .skip(opus_pos)
+            .position(|w| w == b"dOps")
+            .map(|p| opus_pos + p)
+            .expect("dOps box written");
+        assert_eq!(&data[dops_pos..dops_pos + 4], b"dOps");
+        let dops_size =
+            u32::from_be_bytes(data[dops_pos - 4..dops_pos].try_into().unwrap()) as usize;
+        // dOps is a plain box: [size(4)][type(4)] then payload, so the
+        // payload starts right after the 4-byte type field.
+        let dops_payload = &data[dops_pos + 4..dops_pos + 4 + (dops_size - 8)];
+        assert_eq!(dops_payload, &expected_dops[..]);
+
+        // Demux roundtrip with the oxmpeg MP4 demuxer: codec, timescale,
+        // packet data and timestamps survive.
+        let (header, got) = demux_bytes(&data, "opus");
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Opus);
+        assert_eq!(header.streams[0].codec_params.sample_rate, 48_000);
+        assert_eq!(header.streams[0].codec_params.channel_layout.nb_channels, 2);
+        assert_eq!(got.len(), payloads.len());
+        for (i, pkt) in got.iter().enumerate() {
+            assert_eq!(pkt.data.data(), &payloads[i], "packet {i} payload");
+            assert_eq!(pkt.dts, (i * 960) as i64, "packet {i} dts");
+            assert_eq!(pkt.pts, (i * 960) as i64, "packet {i} pts");
+        }
+
+        // ffprobe cross-check, when available.
+        let probe_path =
+            std::env::temp_dir().join(format!("oxmpeg_mp4_opus_probe_{}.mp4", std::process::id()));
+        std::fs::write(&probe_path, &data).expect("write probe mp4");
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,sample_rate,channels",
+                "-of",
+                "json",
+                probe_path.to_str().unwrap(),
+            ])
+            .output();
+        std::fs::remove_file(&probe_path).ok();
+        if let Ok(result) = output {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(stdout.contains("opus"), "ffprobe codec: {stdout}");
+            assert!(stdout.contains("48000"), "ffprobe sample rate: {stdout}");
+            assert!(
+                stdout.contains("\"channels\": 2"),
+                "ffprobe channels: {stdout}"
+            );
+        }
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Opus extradata shorter than 19 bytes is rejected, like FFmpeg's
+    /// mov_write_dops_tag().
+    #[test]
+    fn test_mp4_mux_opus_rejects_short_extradata() {
+        let mut params = test_opus_params();
+        params.extradata = b"OpusHead\x01\x02\x00\x00".to_vec(); // 13 bytes < 19
+        let stream = Stream::new(0, params);
+        let mut muxer = Mp4Muxer::new();
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_mp4_opus_bad_{}.mp4", std::process::id()));
+        let file_io = FileIo::create(path.to_str().unwrap()).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let err = muxer.write_header(&mut io, &[stream]).unwrap_err();
+        assert!(matches!(err, Error::InvalidData));
         std::fs::remove_file(&path).ok();
     }
 
