@@ -70,6 +70,7 @@ bsf-h264-mp4toannexb = ["dep:oxmpeg-bsf-h264-mp4toannexb"]
 bsf-hevc-mp4toannexb = ["dep:oxmpeg-bsf-hevc-mp4toannexb"]
 bsf-aac-adtstoasc = ["dep:oxmpeg-bsf-aac-adtstoasc"]
 bsf-av1-metadata = ["dep:oxmpeg-bsf-av1-metadata"]
+bsf-extract-extradata = ["dep:oxmpeg-bsf-extract-extradata"]
 bsf-vp9-superframe = ["dep:oxmpeg-bsf-vp9-superframe"]
 bsf-vp9-superframe-split = ["dep:oxmpeg-bsf-vp9-superframe-split"]
 
@@ -181,10 +182,11 @@ full = [
     "bsf-hevc-mp4toannexb",
     "bsf-aac-adtstoasc",
     "bsf-av1-metadata",
-    "dep:oxmpeg-bsf-extract-extradata",
+    "bsf-extract-extradata",
     "bsf-vp9-superframe",
     "bsf-vp9-superframe-split",
     "wav",
+    "tta",
     "wavpack",
     "aiff",
     "flac",
