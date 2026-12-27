@@ -27,7 +27,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Maximum packet size, `CAF_MAX_PKT_SIZE` in cafdec.c.
 const CAF_MAX_PKT_SIZE: usize = 4096;
@@ -117,11 +117,7 @@ impl CafDemuxer {
         let codec_id = if &tag_bytes == b"lpcm" {
             lpcm_codec_id(bits_per_channel, flags)
         } else {
-            match &tag_bytes {
-                b"alaw" => CodecId::PcmAlaw,
-                b"ulaw" => CodecId::PcmMulaw,
-                _ => CodecId::None,
-            }
+            caf_codec_id_from_tag(&tag_bytes)
         };
 
         let mut params = CodecParameters::new(codec_id, MediaType::Audio);
@@ -293,6 +289,306 @@ fn read_chan_chunk(io: &mut BufferedIo, size: u64, channels: i32) -> Result<Opti
     Ok(layout)
 }
 
+/// Map a CAF codec tag to a CodecId, mirroring `ff_codec_caf_tags`.
+fn caf_codec_id_from_tag(tag: &[u8; 4]) -> CodecId {
+    match tag {
+        b"aac " | b"aacl" => CodecId::Aac,
+        b"ac-3" => CodecId::Ac3,
+        b"alac" => CodecId::Alac,
+        b"alaw" => CodecId::PcmAlaw,
+        b"ulaw" => CodecId::PcmMulaw,
+        b"flac" => CodecId::Flac,
+        b"opus" => CodecId::Opus,
+        b".mp1" => CodecId::Mp1,
+        b".mp2" => CodecId::Mp2,
+        b".mp3" => CodecId::Mp3,
+        // ADPCM CAF cookies carry codec-specific `wave`/WAVEFORMATEX data
+        // (FFmpeg parses via ff_mov_read_wfex). Until we parse that format,
+        // leave these tags unmapped to avoid exposing a recognized codec with
+        // raw/wrong extradata.
+        b"lpcm" => CodecId::None, // handled separately
+        _ => CodecId::None,
+    }
+}
+
+struct BufCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BufCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    fn read_u8(&mut self) -> Result<u8> {
+        if self.pos >= self.buf.len() {
+            return Err(Error::InvalidData);
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+    fn read_u16be(&mut self) -> Result<u16> {
+        if self.remaining() < 2 {
+            return Err(Error::InvalidData);
+        }
+        let v = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+    fn read_u32be(&mut self) -> Result<u32> {
+        if self.remaining() < 4 {
+            return Err(Error::InvalidData);
+        }
+        let v = u32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+    fn read_u24be(&mut self) -> Result<u32> {
+        if self.remaining() < 3 {
+            return Err(Error::InvalidData);
+        }
+        let v = ((self.buf[self.pos] as u32) << 16)
+            | ((self.buf[self.pos + 1] as u32) << 8)
+            | (self.buf[self.pos + 2] as u32);
+        self.pos += 3;
+        Ok(v)
+    }
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.remaining() < n {
+            return Err(Error::InvalidData);
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn skip(&mut self, n: usize) -> Result<()> {
+        if self.remaining() < n {
+            return Err(Error::InvalidData);
+        }
+        self.pos += n;
+        Ok(())
+    }
+}
+
+/// MPEG-4 descriptor variable-length encoding, mirroring ff_mp4_read_descr_len().
+fn mp4_read_descr_len(c: &mut BufCursor<'_>) -> Result<u32> {
+    let mut len = 0u32;
+    let mut count = 4;
+    while count > 0 {
+        count -= 1;
+        let b = c.read_u8()?;
+        len = (len << 7) | u32::from(b & 0x7f);
+        if (b & 0x80) == 0 {
+            break;
+        }
+    }
+    Ok(len)
+}
+
+/// Read an MPEG-4 descriptor tag and length, mirroring ff_mp4_read_descr().
+fn mp4_read_descr(c: &mut BufCursor<'_>) -> Result<(u8, u32)> {
+    let tag = c.read_u8()?;
+    let len = mp4_read_descr_len(c)?;
+    Ok((tag, len))
+}
+
+/// Parse an ES descriptor header, mirroring ff_mp4_parse_es_descr().
+fn mp4_parse_es_descr(c: &mut BufCursor<'_>) -> Result<()> {
+    let _es_id = c.read_u16be()?;
+    let flags = c.read_u8()?;
+    if (flags & 0x80) != 0 {
+        // streamDependenceFlag
+        c.read_u16be()?;
+    }
+    if (flags & 0x40) != 0 {
+        // URL_Flag
+        let len = c.read_u8()? as usize;
+        c.skip(len)?;
+    }
+    if (flags & 0x20) != 0 {
+        // OCRstreamFlag
+        c.read_u16be()?;
+    }
+    Ok(())
+}
+
+/// Parse AAC ESDS magic cookie and extract DecoderSpecificInfo (AudioSpecificConfig).
+/// Mirrors ff_mov_read_esds() / ff_mp4_read_dec_config_descr() for the fields we need.
+fn parse_aac_esds(data: &[u8]) -> Result<Vec<u8>> {
+    const MP4_ES_DESCR_TAG: u8 = 0x03;
+    const MP4_DEC_CONFIG_DESCR_TAG: u8 = 0x04;
+
+    let mut c = BufCursor::new(data);
+    if c.remaining() == 0 {
+        return Err(Error::InvalidData);
+    }
+
+    let first = c.read_u8()?;
+    let tag = if first == MP4_ES_DESCR_TAG {
+        let _len = mp4_read_descr_len(&mut c)?;
+        MP4_ES_DESCR_TAG
+    } else {
+        // version/flags prefix: skip remaining 3 bytes, then read descriptor
+        c.skip(3)?;
+        let (t, _len) = mp4_read_descr(&mut c)?;
+        t
+    };
+
+    if tag == MP4_ES_DESCR_TAG {
+        mp4_parse_es_descr(&mut c)?;
+    } else {
+        // ff_mov_read_esds: avio_rb16(pb); /* ID */
+        c.read_u16be()?;
+    }
+
+    let (tag, _len) = mp4_read_descr(&mut c)?;
+    if tag != MP4_DEC_CONFIG_DESCR_TAG {
+        return Err(Error::InvalidData);
+    }
+    read_dec_config_descr(&mut c)
+}
+
+fn read_dec_config_descr(c: &mut BufCursor<'_>) -> Result<Vec<u8>> {
+    const MP4_DEC_SPECIFIC_DESCR_TAG: u8 = 0x05;
+
+    let _object_type_id = c.read_u8()?;
+    let _stream_type = c.read_u8()?;
+    let _buffer_size_db = c.read_u24be()?;
+    let _max_bitrate = c.read_u32be()?;
+    let _avg_bitrate = c.read_u32be()?;
+
+    if c.remaining() == 0 {
+        return Err(Error::InvalidData);
+    }
+    let (tag, len) = mp4_read_descr(c)?;
+    if tag != MP4_DEC_SPECIFIC_DESCR_TAG {
+        return Err(Error::InvalidData);
+    }
+    if len == 0 || len > (1 << 30) {
+        return Err(Error::InvalidData);
+    }
+    let bytes = c.read_bytes(len as usize)?;
+    Ok(bytes.to_vec())
+}
+
+/// Read CAF kuki (magic cookie) chunk, mirroring FFmpeg read_kuki_chunk().
+fn read_kuki_chunk(data: &[u8], size: u64, params: &mut CodecParameters) -> Result<()> {
+    if size > (i32::MAX as u64 - 64) {
+        return Err(Error::InvalidData);
+    }
+
+    match params.codec_id {
+        CodecId::Aac => {
+            let extradata = parse_aac_esds(data)?;
+            if extradata.is_empty() || params.codec_id != CodecId::Aac {
+                return Err(Error::InvalidData);
+            }
+            params.extradata = extradata;
+        }
+        CodecId::Alac => {
+            const ALAC_PREAMBLE: usize = 12;
+            const ALAC_HEADER: usize = 36;
+            const ALAC_NEW_KUKI: usize = 24;
+            if data.len() < ALAC_NEW_KUKI || size < ALAC_NEW_KUKI as u64 {
+                return Err(Error::InvalidData);
+            }
+            let mut extradata = vec![0u8; ALAC_HEADER];
+            if data.len() >= ALAC_PREAMBLE && &data[4..12] == b"frmaalac" {
+                // Old style cookie: skip 12-byte preamble, read 36-byte header.
+                if data.len() < ALAC_PREAMBLE + ALAC_HEADER
+                    || size < (ALAC_PREAMBLE + ALAC_HEADER) as u64
+                {
+                    return Err(Error::InvalidData);
+                }
+                extradata.copy_from_slice(&data[ALAC_PREAMBLE..ALAC_PREAMBLE + ALAC_HEADER]);
+            } else {
+                // New style cookie: fabricate the 12-byte header.
+                extradata[0..4].copy_from_slice(&36u32.to_be_bytes());
+                extradata[4..8].copy_from_slice(b"alac");
+                extradata[8..12].copy_from_slice(&0u32.to_be_bytes());
+                extradata[12..24].copy_from_slice(&data[0..12]);
+                if data.len() < ALAC_NEW_KUKI {
+                    return Err(Error::InvalidData);
+                }
+                extradata[24..36].copy_from_slice(&data[12..24]);
+            }
+            params.extradata = extradata;
+        }
+        CodecId::Flac => {
+            // First 4 bytes: size of embedded dfLa box (top byte must be 0).
+            // Next 4 bytes: 'dfLa' tag.
+            if data.len() < 8 {
+                return Err(Error::InvalidData);
+            }
+            let dfla_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let tag = &data[4..8];
+            if (dfla_size >> 24) != 0 || tag != b"dfLa" {
+                return Err(Error::InvalidData);
+            }
+            // ff_isom_read_dfla reads 8-byte header then STREAMINFO (34 bytes).
+            // data layout here: [dfla_size(4)][dfLa(4)][header(8)][streaminfo(34)...]
+            const FLAC_STREAMINFO_SIZE: usize = 34;
+            let payload = &data[8..];
+            if payload.len() < 8 + FLAC_STREAMINFO_SIZE {
+                return Err(Error::InvalidData);
+            }
+            // header[0] must be 0, and header[4..8] must be a STREAMINFO block header.
+            let header = &payload[0..8];
+            if header[0] != 0 {
+                return Err(Error::InvalidData);
+            }
+            // is_flac_streaminfo: type == 0 (STREAMINFO) and size == 34
+            let block_header = &header[4..8];
+            let block_type = block_header[0] & 0x7f;
+            let block_size = ((block_header[1] as usize) << 16)
+                | ((block_header[2] as usize) << 8)
+                | (block_header[3] as usize);
+            if block_type != 0 || block_size != FLAC_STREAMINFO_SIZE {
+                return Err(Error::InvalidData);
+            }
+            params.extradata = payload[8..8 + FLAC_STREAMINFO_SIZE].to_vec();
+        }
+        CodecId::Opus => {
+            // Synthesize OpusHead, mirroring FFmpeg. Pre-skip is patched at end of header.
+            if params.channel_layout.nb_channels > 2 {
+                return Err(Error::PatchwelcomeNotImplemented);
+            }
+            let mut extradata = vec![0u8; 19];
+            extradata[0..8].copy_from_slice(b"OpusHead");
+            extradata[8] = 1; // version
+            extradata[9] = params.channel_layout.nb_channels as u8;
+            // pre-skip (little-endian u16) at [10..12] - set to 0 here, fixed later
+            extradata[10] = 0;
+            extradata[11] = 0;
+            // input sample rate (little-endian u32) at [12..16]
+            extradata[12..16].copy_from_slice(&(params.sample_rate).to_le_bytes());
+            // output gain (little-endian u16) at [16..18]
+            extradata[16] = 0;
+            extradata[17] = 0;
+            // channel mapping family
+            extradata[18] = 0;
+            params.extradata = extradata;
+        }
+        _ => {
+            // Default: ff_get_extradata() equivalent - store raw cookie bytes.
+            if !data.is_empty() {
+                params.extradata = data.to_vec();
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// `read_info_chunk()`: a count followed by NUL-terminated key/value pairs.
 fn read_info_chunk(io: &mut BufferedIo, size: u64, metadata: &mut Metadata) -> Result<()> {
     let nb_entries = io.read_u32be()?;
@@ -394,7 +690,8 @@ impl Demuxer for CafDemuxer {
                 b"kuki" => {
                     let len = size.min(MAX_CHUNK_PARSE) as usize;
                     if len > 0 {
-                        params.extradata = io.read_bytes(len)?;
+                        let data = io.read_bytes(len)?;
+                        read_kuki_chunk(&data, size, &mut params)?;
                     }
                 }
                 b"pakt" => {
@@ -436,6 +733,17 @@ impl Demuxer for CafDemuxer {
         let mut nb_frames = 0i64;
         if let Some(pakt) = self.pakt {
             nb_frames = pakt.valid_frames + i64::from(pakt.priming) + i64::from(pakt.remainder);
+            // Mirror FFmpeg: set Opus pre-skip from priming once known.
+            if params.codec_id == CodecId::Opus && params.extradata.len() == 19 {
+                if pakt.priming > u16::MAX as u32 {
+                    warn!(
+                        priming = pakt.priming,
+                        "CAF Opus pre-skip exceeds u16 OpusHead field; clamping"
+                    );
+                }
+                let pre_skip = pakt.priming.min(u16::MAX as u32) as u16;
+                params.extradata[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+            }
         }
         let duration = if self.bytes_per_packet > 0 && self.frames_per_packet > 0 {
             if self.data_size > 0 {
@@ -1079,5 +1387,283 @@ mod tests {
             demuxer.read_header(&mut io),
             Err(Error::InvalidData)
         ));
+    }
+
+    fn push_u16be(v: &mut Vec<u8>, n: u16) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    fn push_u32be(v: &mut Vec<u8>, n: u32) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    fn push_u64be(v: &mut Vec<u8>, n: u64) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    fn push_u32le(v: &mut Vec<u8>, n: u32) {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    fn push_tag(v: &mut Vec<u8>, tag: &[u8; 4]) {
+        v.extend_from_slice(tag);
+    }
+    fn push_f64be(v: &mut Vec<u8>, n: f64) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+
+    fn build_caf(
+        codec_tag: [u8; 4],
+        sample_rate: f64,
+        channels: u32,
+        bits: u32,
+        bpp: u32,
+        fpp: u32,
+        kuki: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_tag(&mut out, b"caff");
+        push_u16be(&mut out, 1); // version
+        push_u16be(&mut out, 0); // flags
+        // desc chunk
+        push_tag(&mut out, b"desc");
+        push_u64be(&mut out, 32);
+        push_f64be(&mut out, sample_rate);
+        push_u32le(&mut out, u32::from_le_bytes(codec_tag));
+        push_u32be(&mut out, 0); // flags
+        push_u32be(&mut out, bpp);
+        push_u32be(&mut out, fpp);
+        push_u32be(&mut out, channels);
+        push_u32be(&mut out, bits);
+
+        if let Some(kuki) = kuki {
+            push_tag(&mut out, b"kuki");
+            push_u64be(&mut out, kuki.len() as u64);
+            out.extend_from_slice(kuki);
+        }
+
+        // data chunk (empty payload = 4 bytes edit count only)
+        push_tag(&mut out, b"data");
+        push_u64be(&mut out, 4);
+        push_u32be(&mut out, 0); // edit count
+        out
+    }
+
+    fn demux_bytes(data: &[u8]) -> Result<DemuxerHeader> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_caf_kuki_{}_{}.caf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(data).unwrap();
+        }
+        let mut io = BufferedIo::new(Box::new(
+            oxmpeg_format::io::FileIo::open(path.to_str().unwrap()).unwrap(),
+        ));
+        let mut demuxer = CafDemuxer::new();
+        let res = demuxer.read_header(&mut io);
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    #[test]
+    fn kuki_aac_extracts_decoder_specific_info() {
+        // ESDS with version+flags + ES_Descriptor + DecoderConfigDescriptor + DecoderSpecificInfo(ASC=12 10)
+        let esds: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x00, // version/flags
+            0x03, 0x16, // ES_Descriptor tag, len 22
+            0x00, 0x00, 0x00, // ES_ID + flags
+            0x04, 0x11, // DecoderConfigDescriptor tag, len 17
+            0x40, // objectTypeIndication (AAC)
+            0x15, // streamType
+            0x00, 0x00, 0x00, // bufferSizeDB
+            0x00, 0x01, 0xf4, 0x00, // maxBitrate
+            0x00, 0x01, 0xf4, 0x00, // avgBitrate
+            0x05, 0x02, // DecoderSpecificInfo tag, len 2
+            0x12, 0x10, // AudioSpecificConfig
+        ];
+        let caf = build_caf(*b"aac ", 44100.0, 2, 0, 4, 1024, Some(&esds));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Aac);
+        assert_eq!(p.extradata, vec![0x12, 0x10]);
+    }
+
+    #[test]
+    fn kuki_alac_old_style_builds_extradata() {
+        // Old-style ALAC magic cookie: 'frmaalac' marker at preamble[4..12], then 36-byte header
+        let mut kuki = Vec::new();
+        // preamble (12 bytes): first 4 bytes arbitrary, then "frmaalac"
+        kuki.extend_from_slice(&[0x00, 0x00, 0x00, 0x02]);
+        kuki.extend_from_slice(b"frmaalac");
+        // 36-byte ALACSpecificConfig
+        let mut alac_header = vec![0u8; 36];
+        alac_header[0] = 0x00; // frameLength high
+        alac_header[1] = 0x02; // compatibleVersion-ish / example bytes
+        // fill with recognizable pattern
+        for (i, b) in alac_header.iter_mut().enumerate() {
+            *b = (i as u8) + 1;
+        }
+        kuki.extend_from_slice(&alac_header);
+
+        let caf = build_caf(*b"alac", 44100.0, 2, 16, 4, 4096, Some(&kuki));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Alac);
+        assert_eq!(p.extradata.len(), 36);
+        assert_eq!(&p.extradata[..], &alac_header[..]);
+    }
+
+    #[test]
+    fn kuki_alac_new_style_builds_extradata() {
+        // New-style ALAC magic cookie: 24 bytes (no frmaalac marker). Extradata becomes 36 bytes.
+        let mut kuki = vec![0u8; 24];
+        for (i, b) in kuki.iter_mut().enumerate() {
+            *b = (i as u8) + 0x10;
+        }
+        let caf = build_caf(*b"alac", 44100.0, 2, 16, 4, 4096, Some(&kuki));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Alac);
+        assert_eq!(p.extradata.len(), 36);
+        // First 12 bytes are fabricated: 36 (BE u32), 'alac', 0 (u32)
+        assert_eq!(&p.extradata[0..4], &36u32.to_be_bytes());
+        assert_eq!(&p.extradata[4..8], b"alac");
+        assert_eq!(&p.extradata[8..12], &0u32.to_be_bytes());
+        // remaining 24 bytes copied from kuki (preamble 12 + 12 read)
+        assert_eq!(&p.extradata[12..24], &kuki[0..12]);
+        assert_eq!(&p.extradata[24..36], &kuki[12..24]);
+    }
+
+    #[test]
+    fn kuki_flac_extracts_streaminfo() {
+        // dfLa box: 4-byte size + 'dfLa' + 4-byte version/flags? (header read by ff_isom_read_dfla)
+        // ff_isom_read_dfla reads 8 bytes header, checks header[0]==0 and is_flac_streaminfo(header+4)
+        // then reads FLAC_STREAMINFO_SIZE (34) bytes as extradata.
+        let mut kuki = Vec::new();
+        // first word: size of dfLa box (arbitrary but top byte must be 0)
+        push_u32be(&mut kuki, 0x0000002a); // 42 bytes
+        kuki.extend_from_slice(b"dfLa");
+        // 8-byte header for ff_isom_read_dfla: [0]=0, [1..4] something, [4..8] streaminfo block header
+        // is_flac_streaminfo checks flac_parse_block_header on header+4: type must be 0 (STREAMINFO), size 34
+        // A STREAMINFO block header: 1 byte (last-block flag | type=0) + 3 bytes length=34
+        let mut dfla_header = [0u8; 8];
+        dfla_header[0] = 0; // version/flags byte 0
+        dfla_header[1] = 0;
+        dfla_header[2] = 0;
+        dfla_header[3] = 0;
+        dfla_header[4] = 0x80; // last-metadata-block=1, type=0 (STREAMINFO)
+        dfla_header[5] = 0x00; // length high
+        dfla_header[6] = 0x00;
+        dfla_header[7] = 0x22; // length = 34
+        kuki.extend_from_slice(&dfla_header);
+        // 34 bytes of STREAMINFO
+        let streaminfo: Vec<u8> = (1u8..=34).collect();
+        kuki.extend_from_slice(&streaminfo);
+
+        let caf = build_caf(*b"flac", 44100.0, 2, 16, 4, 4096, Some(&kuki));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Flac);
+        assert_eq!(p.extradata, streaminfo);
+    }
+
+    #[test]
+    fn kuki_opus_builds_opushead() {
+        // Opus kuki payload is opaque/ignored by FFmpeg (it skips it) and it synthesizes OpusHead.
+        let kuki = vec![0u8; 16]; // arbitrary
+        let caf = build_caf(*b"opus", 48000.0, 2, 0, 4, 960, Some(&kuki));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Opus);
+        assert_eq!(p.extradata.len(), 19);
+        assert_eq!(&p.extradata[0..8], b"OpusHead");
+        assert_eq!(p.extradata[8], 1); // version
+        assert_eq!(p.extradata[9], 2); // channels
+        // pre-skip (little-endian u16 at offset 10) - 0 when no pakt/priming
+        assert_eq!(u16::from_le_bytes([p.extradata[10], p.extradata[11]]), 0);
+        // sample rate (little-endian u32 at offset 12)
+        assert_eq!(
+            u32::from_le_bytes([
+                p.extradata[12],
+                p.extradata[13],
+                p.extradata[14],
+                p.extradata[15]
+            ]),
+            48000
+        );
+    }
+
+    fn build_caf_opus_with_pakt(priming: u32, remainder: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_tag(&mut out, b"caff");
+        push_u16be(&mut out, 1); // version
+        push_u16be(&mut out, 0); // flags
+
+        // desc chunk
+        push_tag(&mut out, b"desc");
+        push_u64be(&mut out, 32);
+        push_f64be(&mut out, 48000.0);
+        push_u32le(&mut out, u32::from_le_bytes(*b"opus"));
+        push_u32be(&mut out, 0); // flags
+        push_u32be(&mut out, 4); // bytes_per_packet
+        push_u32be(&mut out, 960); // frames_per_packet
+        push_u32be(&mut out, 2); // channels
+        push_u32be(&mut out, 0); // bits_per_channel
+
+        // kuki (opaque for Opus; FFmpeg synthesizes OpusHead)
+        let kuki = [0u8; 16];
+        push_tag(&mut out, b"kuki");
+        push_u64be(&mut out, kuki.len() as u64);
+        out.extend_from_slice(&kuki);
+
+        // pakt chunk
+        push_tag(&mut out, b"pakt");
+        push_u64be(&mut out, 24);
+        push_u64be(&mut out, 1); // num_packets
+        push_u64be(&mut out, 960); // valid_frames
+        push_u32be(&mut out, priming);
+        push_u32be(&mut out, remainder);
+
+        // data chunk: edit_count + one packet (4 bytes)
+        push_tag(&mut out, b"data");
+        push_u64be(&mut out, 8);
+        push_u32be(&mut out, 0); // edit count
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn kuki_opus_patches_preskip_from_pakt_priming() {
+        let caf = build_caf_opus_with_pakt(312, 0);
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Opus);
+        assert_eq!(&p.extradata[0..8], b"OpusHead");
+        assert_eq!(u16::from_le_bytes([p.extradata[10], p.extradata[11]]), 312);
+    }
+
+    #[test]
+    fn kuki_aac_direct_es_descr_extracts_decoder_specific_info() {
+        // Direct ES_Descriptor form (no version/flags prefix), supported by parse_aac_esds().
+        let esds: Vec<u8> = vec![
+            0x03, 0x16, // ES_Descriptor tag, len 22
+            0x00, 0x00, 0x00, // ES_ID + flags
+            0x04, 0x11, // DecoderConfigDescriptor tag, len 17
+            0x40, // objectTypeIndication (AAC)
+            0x15, // streamType
+            0x00, 0x00, 0x00, // bufferSizeDB
+            0x00, 0x01, 0xf4, 0x00, // maxBitrate
+            0x00, 0x01, 0xf4, 0x00, // avgBitrate
+            0x05, 0x02, // DecoderSpecificInfo tag, len 2
+            0x12, 0x10, // AudioSpecificConfig
+        ];
+        let caf = build_caf(*b"aac ", 44100.0, 2, 0, 4, 1024, Some(&esds));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Aac);
+        assert_eq!(p.extradata, vec![0x12, 0x10]);
     }
 }
