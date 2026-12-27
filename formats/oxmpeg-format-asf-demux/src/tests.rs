@@ -912,3 +912,135 @@ fn id3_byte_array_parse_error_is_non_fatal() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Language (RFC 1766 -> ISO 639-2) conversion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc1766_to_iso639_2_conversions() {
+    use super::tags::rfc1766_to_iso639_2;
+    assert_eq!(rfc1766_to_iso639_2("en"), Some("eng".to_string()));
+    assert_eq!(rfc1766_to_iso639_2("de"), Some("ger".to_string())); // BIBL, not TERM "deu"
+    assert_eq!(rfc1766_to_iso639_2("fr"), Some("fre".to_string())); // BIBL, not TERM "fra"
+    assert_eq!(rfc1766_to_iso639_2("zh"), Some("chi".to_string())); // BIBL, not TERM "zho"
+    assert_eq!(rfc1766_to_iso639_2("bo"), Some("tib".to_string()));
+    assert_eq!(rfc1766_to_iso639_2("xx"), None); // unknown code: no equivalent
+    assert_eq!(rfc1766_to_iso639_2("sh"), None); // deprecated, no equivalent
+}
+
+/// Minimal WMA-in-ASF file with a Language List Object carrying `language` and
+/// an extended stream header mapping stream 1 to language list entry 0, so
+/// `stream_language_index < 128` and the language conversion runs.
+fn make_wma_asf_with_language(language: &str) -> Vec<u8> {
+    let packet_len = 18 + 32;
+
+    // File Properties Object.
+    let mut fp = Vec::new();
+    fp.extend_from_slice(&[0u8; 16]); // file id
+    fp.extend_from_slice(&0u64.to_le_bytes()); // file size (unknown)
+    fp.extend_from_slice(&0u64.to_le_bytes()); // creation time
+    fp.extend_from_slice(&3u64.to_le_bytes()); // number of packets
+    fp.extend_from_slice(&3_000_000u64.to_le_bytes()); // play time: 300 ms in 100ns
+    fp.extend_from_slice(&0u64.to_le_bytes()); // send time
+    fp.extend_from_slice(&0u32.to_le_bytes()); // preroll
+    fp.extend_from_slice(&0u32.to_le_bytes()); // ignore
+    fp.extend_from_slice(&0x02u32.to_le_bytes()); // flags: seekable
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes()); // min packet size
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes()); // max packet size
+    fp.extend_from_slice(&64_000u32.to_le_bytes()); // max bitrate
+
+    // Stream Properties Object for a WMAv2 stream (stream id 1).
+    let wav = wav_header(0x0161, 1, 8000, 16);
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&ASF_AUDIO_STREAM);
+    sp.extend_from_slice(&[0u8; 16]); // error correction type
+    sp.extend_from_slice(&0u64.to_le_bytes()); // time offset
+    sp.extend_from_slice(&(wav.len() as u32).to_le_bytes()); // type-specific size
+    sp.extend_from_slice(&0u32.to_le_bytes()); // error correction data size
+    sp.extend_from_slice(&1u16.to_le_bytes()); // stream id
+    sp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    sp.extend_from_slice(&wav);
+
+    // Language List Object: one entry carrying `language` (RFC 1766, e.g. en-US).
+    let lang_utf16: Vec<u8> = language
+        .encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    let mut ll = Vec::new();
+    ll.extend_from_slice(&1u16.to_le_bytes()); // stream count
+    ll.extend_from_slice(&[lang_utf16.len() as u8]); // language length
+    ll.extend_from_slice(&lang_utf16);
+
+    // Extended Stream Header Object: stream-num=1, stream-language-id-index=0.
+    let mut es = Vec::new();
+    es.extend_from_slice(&0u64.to_le_bytes()); // starttime
+    es.extend_from_slice(&0u64.to_le_bytes()); // endtime
+    es.extend_from_slice(&0u32.to_le_bytes()); // leak-datarate
+    es.extend_from_slice(&0u32.to_le_bytes()); // bucket-datasize
+    es.extend_from_slice(&0u32.to_le_bytes()); // init-bucket-fullness
+    es.extend_from_slice(&0u32.to_le_bytes()); // alt-leak-datarate
+    es.extend_from_slice(&0u32.to_le_bytes()); // alt-bucket-datasize
+    es.extend_from_slice(&0u32.to_le_bytes()); // alt-init-bucket-fullness
+    es.extend_from_slice(&0u32.to_le_bytes()); // max-object-size
+    es.extend_from_slice(&0u32.to_le_bytes()); // flags
+    es.extend_from_slice(&1u16.to_le_bytes()); // stream-num
+    es.extend_from_slice(&0u16.to_le_bytes()); // stream-language-id-index
+    es.extend_from_slice(&0u64.to_le_bytes()); // avg frametime
+    es.extend_from_slice(&0u16.to_le_bytes()); // stream-name-count
+    es.extend_from_slice(&0u16.to_le_bytes()); // payload-extension-system-count
+
+    let header_body = [
+        object(ASF_FILE_HEADER, &fp),
+        object(ASF_STREAM_HEADER, &sp),
+        object(ASF_LANGUAGE_GUID, &ll),
+        object(ASF_EXT_STREAM_HEADER, &es),
+    ]
+    .concat();
+    let mut header_obj_body = Vec::new();
+    header_obj_body.extend_from_slice(&4u32.to_le_bytes());
+    header_obj_body.extend_from_slice(&[0x01, 0x02]);
+    header_obj_body.extend_from_slice(&header_body);
+    let header_obj = object(ASF_HEADER, &header_obj_body);
+
+    // Data Object: terminates header parsing; no packets needed for metadata.
+    let mut data_body = Vec::new();
+    data_body.extend_from_slice(&[0u8; 16]); // file id
+    data_body.extend_from_slice(&0u64.to_le_bytes()); // total data packets
+    data_body.extend_from_slice(&0x0101u16.to_le_bytes()); // reserved
+    let data_obj = object(ASF_DATA_HEADER, &data_body);
+
+    let mut file = header_obj;
+    file.extend_from_slice(&data_obj);
+    file
+}
+
+#[test]
+fn stream_language_converted_to_iso639_2() {
+    // "en-US": country code ignored, primary "en" converted to ISO 639-2/B.
+    let path = write_temp("language_en.wma", &make_wma_asf_with_language("en-US"));
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(input.format_name(), "asf");
+    assert_eq!(input.nb_streams(), 1);
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.metadata.get("language"), Some("eng"));
+    let _ = std::fs::remove_file(path);
+
+    // "de" primary tag -> "ger" (bibliographic code).
+    let path = write_temp("language_de.wma", &make_wma_asf_with_language("de"));
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.metadata.get("language"), Some("ger"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stream_language_unknown_code_not_set() {
+    // An unknown primary tag has no ISO 639-2/B equivalent, so FFmpeg leaves
+    // the `language` metadata unset; Oxmpeg must do the same.
+    let path = write_temp("language_xx.wma", &make_wma_asf_with_language("xx"));
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.metadata.get("language"), None);
+    let _ = std::fs::remove_file(path);
+}
