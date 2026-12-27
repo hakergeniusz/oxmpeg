@@ -302,6 +302,17 @@ fn rejects_truncated_header() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn converts_year_metadata_to_date() {
+    use oxmpeg_core::metadata::Metadata;
+
+    let mut meta = Metadata::new();
+    meta.set("Year", "2005");
+    super::tags::convert_metadata(&mut meta);
+    assert_eq!(meta.get("Year"), Some("2005"));
+    assert_eq!(meta.get("date"), Some("2005"));
+}
+
 // ---------------------------------------------------------------------------
 // Conformance against ffmpeg-generated WMA/WMV files
 // ---------------------------------------------------------------------------

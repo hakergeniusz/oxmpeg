@@ -81,7 +81,7 @@ pub const METADATA_CONV: &[(&str, &str)] = &[
     ("WM/TrackNumber", "track"),
     ("WM/MediaStationCallSign", "service_provider"),
     ("WM/MediaStationName", "service_name"),
-    //  ("Year"               , "date"        ) TODO: conversion year<->date
+    ("Year", "date"),
 ];
 
 /// Apply [`METADATA_CONV`] to a metadata dictionary (`ff_metadata_conv`).
