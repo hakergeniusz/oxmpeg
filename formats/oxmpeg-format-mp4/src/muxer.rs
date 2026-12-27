@@ -18,6 +18,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::Muxer;
 
 use crate::atoms::{self, FragSample};
+use crate::boxes::{parse_creation_time_unix, unix_seconds_to_creation_time};
 
 /// Per-track state accumulated during muxing.
 pub struct TrackState {
@@ -49,6 +50,9 @@ pub struct TrackState {
     /// Track title (`Stream::metadata["title"]`), written as `udta/name`
     /// like FFmpeg's mov_write_track_metadata().
     pub title: Option<String>,
+    /// `creation_time` from stream metadata, in seconds since the QuickTime
+    /// epoch (1904-01-01). 0 when unset.
+    pub creation_time: u64,
 
     // Sample table data (accumulated during write_packet)
     pub sample_count: u32,
@@ -188,6 +192,7 @@ impl TrackState {
             extradata: Vec::new(),
             language: None,
             title: None,
+            creation_time: 0,
             sample_count: 0,
             sample_sizes: Vec::new(),
             sample_durations: Vec::new(),
@@ -539,6 +544,12 @@ impl Muxer for Mp4Muxer {
                 extradata: params.extradata.clone(),
                 language: stream.metadata.get("language").map(str::to_string),
                 title: stream.metadata.get("title").map(str::to_string),
+                creation_time: stream
+                    .metadata
+                    .get("creation_time")
+                    .and_then(parse_creation_time_unix)
+                    .and_then(unix_seconds_to_creation_time)
+                    .unwrap_or(0),
                 sample_count: 0,
                 sample_sizes: Vec::new(),
                 sample_durations: Vec::new(),
@@ -4265,6 +4276,7 @@ mod tests {
             extradata: vec![0x12, 0x10],
             language: None,
             title: None,
+            creation_time: 0,
             sample_count: 1,
             sample_sizes: vec![100],
             sample_durations: vec![1024],

@@ -200,7 +200,17 @@ fn write_moov_inner(
     };
 
     let next_track_id = tracks.len() as u32 + 1;
-    let mvhd = write_mvhd(movie_timescale, movie_duration, next_track_id);
+    let creation_time = metadata
+        .get("creation_time")
+        .and_then(crate::boxes::parse_creation_time_unix)
+        .and_then(crate::boxes::unix_seconds_to_creation_time)
+        .unwrap_or(0);
+    let mvhd = write_mvhd(
+        movie_timescale,
+        movie_duration,
+        next_track_id,
+        creation_time,
+    );
 
     // Every regular track references the chapter track through `tref/chap`
     // (FFmpeg's mov_write_track_aux() -> mov_add_tref_id()).
@@ -429,16 +439,20 @@ fn write_chpl(chapters: &[Chapter]) -> Vec<u8> {
 // Movie-level boxes
 // ---------------------------------------------------------------------------
 
-fn write_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
-    let version = if duration > u32::MAX as u64 { 1 } else { 0 };
+fn write_mvhd(timescale: u32, duration: u64, next_track_id: u32, creation_time: u64) -> Vec<u8> {
+    let version = if duration > u32::MAX as u64 || creation_time > u32::MAX as u64 {
+        1
+    } else {
+        0
+    };
     let mut c = Vec::with_capacity(108);
     if version == 1 {
-        c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
+        c.extend_from_slice(&creation_time.to_be_bytes()); // creation_time
         c.extend_from_slice(&0u64.to_be_bytes()); // modification_time
         c.extend_from_slice(&timescale.to_be_bytes());
         c.extend_from_slice(&duration.to_be_bytes());
     } else {
-        c.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        c.extend_from_slice(&(creation_time as u32).to_be_bytes()); // creation_time
         c.extend_from_slice(&0u32.to_be_bytes()); // modification_time
         c.extend_from_slice(&timescale.to_be_bytes());
         c.extend_from_slice(&(duration as u32).to_be_bytes());
@@ -595,20 +609,21 @@ fn write_fragmented_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
 }
 
 fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8> {
-    let version = if duration_movie > u32::MAX as u64 {
+    let creation_time = track.creation_time;
+    let version = if duration_movie > u32::MAX as u64 || creation_time > u32::MAX as u64 {
         1
     } else {
         0
     };
     let mut c = Vec::with_capacity(92);
     if version == 1 {
-        c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
+        c.extend_from_slice(&creation_time.to_be_bytes()); // creation_time
         c.extend_from_slice(&0u64.to_be_bytes()); // modification_time
         c.extend_from_slice(&track_id.to_be_bytes());
         c.extend_from_slice(&0u32.to_be_bytes()); // reserved
         c.extend_from_slice(&duration_movie.to_be_bytes());
     } else {
-        c.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        c.extend_from_slice(&(creation_time as u32).to_be_bytes()); // creation_time
         c.extend_from_slice(&0u32.to_be_bytes()); // modification_time
         c.extend_from_slice(&track_id.to_be_bytes());
         c.extend_from_slice(&0u32.to_be_bytes()); // reserved
@@ -655,15 +670,20 @@ fn write_mdia(
 fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     // An empty moov carries no sample duration.
     let duration = if fragmented { 0 } else { track.duration_ts };
-    let version = if duration > u32::MAX as u64 { 1 } else { 0 };
+    let creation_time = track.creation_time;
+    let version = if duration > u32::MAX as u64 || creation_time > u32::MAX as u64 {
+        1
+    } else {
+        0
+    };
     let mut c = Vec::with_capacity(32);
     if version == 1 {
-        c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
+        c.extend_from_slice(&creation_time.to_be_bytes()); // creation_time
         c.extend_from_slice(&0u64.to_be_bytes()); // modification_time
         c.extend_from_slice(&track.timescale.to_be_bytes());
         c.extend_from_slice(&duration.to_be_bytes());
     } else {
-        c.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        c.extend_from_slice(&(creation_time as u32).to_be_bytes()); // creation_time
         c.extend_from_slice(&0u32.to_be_bytes()); // modification_time
         c.extend_from_slice(&track.timescale.to_be_bytes());
         c.extend_from_slice(&(duration as u32).to_be_bytes());
@@ -2004,6 +2024,7 @@ mod tests {
             extradata: vec![0x11, 0x90],
             language: None,
             title: None,
+            creation_time: 0,
             sample_count: 48,
             sample_sizes: vec![100; 48],
             sample_durations: vec![1024; 48],
@@ -2104,6 +2125,7 @@ mod tests {
             extradata: vec![0x11, 0x90],
             language: None,
             title: None,
+            creation_time: 0,
             color_range: ColorRange::Unspecified,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
@@ -2208,6 +2230,7 @@ mod tests {
             extradata: Vec::new(),
             language: None,
             title: None,
+            creation_time: 0,
             sample_count: sample_sizes.len() as u32,
             sample_sizes,
             sample_durations: Vec::new(),

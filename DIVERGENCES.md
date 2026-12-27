@@ -590,7 +590,15 @@ pipe the placeholder sizes stay and the broadcast flag is set. The
 
 **FFmpeg**: Uses the `creation_time` metadata tag when present.
 
-**Oxmpeg**: Always writes the Unix epoch as the creation time.
+**Oxmpeg (ASF muxer)**: Always writes the Unix epoch as the creation time.
+
+**Oxmpeg (MP4 demuxer/muxer)**: Reads `creation_time` from `mvhd`/`mdhd` and
+exposes it as ISO-8601 metadata (`TAG:creation_time=...`) like FFmpeg. The muxer
+writes `creation_time` metadata (ISO-8601 or Unix-seconds integer) into
+`mvhd`/`tkhd`/`mdhd` as 1904-epoch seconds (`QUICKTIME_EPOCH_OFFSET`,
+2,082,844,800). A missing or unparseable value falls back to zero. `tkhd`
+creation time is not surfaced as metadata on demux (matches FFmpeg, which reads
+it only from `mvhd`/`mdhd`).
 
 ## Theora decoder (keyframe milestone)
 

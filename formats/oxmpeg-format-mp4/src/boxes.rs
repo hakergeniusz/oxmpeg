@@ -79,29 +79,29 @@ pub fn read_full_box_header(io: &mut BufferedIo) -> Result<(u8, u32)> {
 pub struct Mvhd {
     pub timescale: u32,
     pub duration: u64,
+    /// `creation_time` in seconds since the QuickTime epoch (1904-01-01).
+    pub creation_time: u64,
 }
 
 pub fn parse_mvhd(io: &mut BufferedIo) -> Result<Mvhd> {
     let (version, _flags) = read_full_box_header(io)?;
-    if version == 1 {
-        io.skip(8)?; // creation_time
-        io.skip(8)?; // modification_time
-        let timescale = io.read_u32be()?;
-        let duration = io.read_u64be()?;
-        Ok(Mvhd {
-            timescale,
-            duration,
-        })
+    let creation_time = if version == 1 {
+        io.read_u64be()? // creation_time
     } else {
-        io.skip(4)?; // creation_time
-        io.skip(4)?; // modification_time
-        let timescale = io.read_u32be()?;
-        let duration = io.read_u32be()? as u64;
-        Ok(Mvhd {
-            timescale,
-            duration,
-        })
-    }
+        u64::from(io.read_u32be()?) // creation_time
+    };
+    io.skip(if version == 1 { 8 } else { 4 })?; // modification_time
+    let timescale = io.read_u32be()?;
+    let duration = if version == 1 {
+        io.read_u64be()?
+    } else {
+        u64::from(io.read_u32be()?)
+    };
+    Ok(Mvhd {
+        timescale,
+        duration,
+        creation_time,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -203,35 +203,207 @@ pub struct Mdhd {
     pub duration: u64,
     /// Raw 15-bit ISO 639-2/T language field (0x55C4 is "und").
     pub language: u16,
+    /// `creation_time` in seconds since the QuickTime epoch (1904-01-01).
+    pub creation_time: u64,
 }
 
 pub fn parse_mdhd(io: &mut BufferedIo) -> Result<Mdhd> {
     let (version, _flags) = read_full_box_header(io)?;
-    if version == 1 {
-        io.skip(8)?; // creation_time
-        io.skip(8)?; // modification_time
-        let timescale = io.read_u32be()?;
-        let duration = io.read_u64be()?;
-        let language = io.read_u16be()?;
-        io.skip(2)?; // pre_defined
-        Ok(Mdhd {
-            timescale,
-            duration,
-            language,
-        })
+    let creation_time = if version == 1 {
+        io.read_u64be()? // creation_time
     } else {
-        io.skip(4)?; // creation_time
-        io.skip(4)?; // modification_time
-        let timescale = io.read_u32be()?;
-        let duration = io.read_u32be()? as u64;
-        let language = io.read_u16be()?;
-        io.skip(2)?; // pre_defined
-        Ok(Mdhd {
-            timescale,
-            duration,
-            language,
-        })
+        u64::from(io.read_u32be()?) // creation_time
+    };
+    io.skip(if version == 1 { 8 } else { 4 })?; // modification_time
+    let timescale = io.read_u32be()?;
+    let duration = if version == 1 {
+        io.read_u64be()?
+    } else {
+        u64::from(io.read_u32be()?)
+    };
+    let language = io.read_u16be()?;
+    io.skip(2)?; // pre_defined
+    Ok(Mdhd {
+        timescale,
+        duration,
+        language,
+        creation_time,
+    })
+}
+
+/// Seconds between the QuickTime epoch (1904-01-01) and the Unix epoch
+/// (1970-01-01). mvhd/mdhd `creation_time` values count seconds from 1904.
+pub const QUICKTIME_EPOCH_OFFSET: u64 = 2_082_844_800;
+
+/// Convert a 1904-epoch `creation_time` value to seconds since the Unix
+/// epoch. Returns `None` when the raw value is 0 (unset), matching FFmpeg,
+/// which only emits the tag for a non-zero `creation_time`.
+pub fn creation_time_to_unix_seconds(raw: u64) -> Option<i64> {
+    if raw == 0 {
+        return None;
     }
+    (raw as i64).checked_sub(QUICKTIME_EPOCH_OFFSET as i64)
+}
+
+/// `ff_dict_set_timestamp()`: store a `%Y-%m-%dT%H:%M:%S.%06dZ` timestamp
+/// from whole seconds since the Unix epoch.
+pub fn format_creation_time(secs: i64) -> String {
+    // Howard Hinnant's `civil_from_days`.
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let h = rem / 3600;
+    let mi = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000000Z")
+}
+
+/// Parse `creation_time` metadata into seconds since the Unix epoch.
+/// Accepts ISO-8601 (`YYYY-MM-DDTHH:MM:SS[Z|+HH[:MM]]`) and a plain integer
+/// Unix timestamp. Returns `None` when the value cannot be parsed.
+pub fn parse_creation_time_unix(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    // ISO-8601: starts with a 4-digit year and a '-' date separator.
+    if value.len() >= 19 && value.as_bytes().get(4) == Some(&b'-') {
+        return parse_iso8601_unix(value);
+    }
+    let secs: i64 = value.parse().ok()?;
+    Some(secs)
+}
+
+/// Parse `YYYY-MM-DDTHH:MM:SS[.frac][Z|(+|-)HH[:MM[:SS]]]` to seconds since
+/// the Unix epoch.
+fn parse_iso8601_unix(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    if bytes.get(4) != Some(&b'-') {
+        return None;
+    }
+    let month: i64 = value.get(5..7)?.parse().ok()?;
+    if bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let day: i64 = value.get(8..10)?.parse().ok()?;
+    let sep = *bytes.get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour: i64 = value.get(11..13)?.parse().ok()?;
+    if bytes.get(13) != Some(&b':') {
+        return None;
+    }
+    let minute: i64 = value.get(14..16)?.parse().ok()?;
+    if bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let second: i64 = value.get(17..19)?.parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+    }
+
+    let mut tz_offset_secs: i64 = 0;
+    if let Some(&b) = bytes.get(pos) {
+        match b {
+            b'Z' | b'z' => {
+                pos += 1;
+            }
+            b'+' | b'-' => {
+                let sign: i64 = if b == b'-' { -1 } else { 1 };
+                pos += 1;
+                let (tz_h, tz_m, consumed) = parse_tz_hm(&value[pos..])?;
+                tz_offset_secs = sign * (tz_h * 3600 + tz_m * 60);
+                pos += consumed;
+            }
+            _ if b.is_ascii_whitespace() => {}
+            _ => return None,
+        }
+    }
+    if !value[pos..].trim().is_empty() {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let day_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    let utc_secs = day_secs.checked_sub(tz_offset_secs)?;
+    Some(utc_secs)
+}
+
+fn parse_tz_hm(tz: &str) -> Option<(i64, i64, usize)> {
+    let bytes = tz.as_bytes();
+    let (h, m, consumed) = if bytes.len() >= 5 && bytes[2] == b':' {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        let m: i64 = tz.get(3..5)?.parse().ok()?;
+        let consumed =
+            if bytes.len() >= 8 && bytes[5] == b':' && bytes[6..8].iter().all(u8::is_ascii_digit) {
+                8
+            } else {
+                5
+            };
+        (h, m, consumed)
+    } else if bytes.len() >= 4 && bytes[0..4].iter().all(u8::is_ascii_digit) {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        let m: i64 = tz.get(2..4)?.parse().ok()?;
+        (h, m, 4)
+    } else if bytes.len() >= 2 && bytes[0..2].iter().all(u8::is_ascii_digit) {
+        let h: i64 = tz.get(0..2)?.parse().ok()?;
+        (h, 0, 2)
+    } else {
+        return None;
+    };
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some((h, m, consumed))
+}
+
+/// Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Convert seconds since the Unix epoch to 1904-epoch seconds for the
+/// mvhd/mdhd/tkhd `creation_time` field. Returns `None` for values before the
+/// QuickTime epoch.
+pub fn unix_seconds_to_creation_time(unix: i64) -> Option<u64> {
+    unix.checked_add(QUICKTIME_EPOCH_OFFSET as i64)?
+        .try_into()
+        .ok()
 }
 
 /// Decode the mdhd 15-bit language field into a 3-letter ISO 639-2 code
@@ -1300,6 +1472,74 @@ mod tests {
         let entry = parse_tx3g_entry(&mut io, *b"tx3g", 12).unwrap();
         assert_eq!(entry.extradata, vec![0u8; 4]);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn creation_time_helpers_roundtrip() {
+        // 2024-01-15T10:30:00Z is 1705314600 seconds since Unix epoch.
+        let unix: i64 = 1_705_314_600;
+        let raw = unix_seconds_to_creation_time(unix).unwrap();
+        assert_eq!(raw, QUICKTIME_EPOCH_OFFSET + unix as u64);
+        assert_eq!(creation_time_to_unix_seconds(raw), Some(unix));
+        assert_eq!(format_creation_time(unix), "2024-01-15T10:30:00.000000Z");
+        assert_eq!(parse_creation_time_unix("2024-01-15T10:30:00Z"), Some(unix));
+        assert_eq!(
+            parse_creation_time_unix("2024-01-15T10:30:00.000000Z"),
+            Some(unix)
+        );
+        assert_eq!(parse_creation_time_unix(&unix.to_string()), Some(unix));
+    }
+
+    #[test]
+    fn creation_time_zero_is_unset() {
+        assert_eq!(creation_time_to_unix_seconds(0), None);
+        assert_eq!(parse_creation_time_unix(""), None);
+        assert_eq!(parse_creation_time_unix("not-a-time"), None);
+    }
+
+    #[test]
+    fn parse_mvhd_reads_creation_time() {
+        // version 0 mvhd payload: fullbox header(4) + creation(4) + mod(4) + timescale(4) + duration(4)
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version+flags
+        let creation: u32 = (QUICKTIME_EPOCH_OFFSET + 1_705_314_600) as u32;
+        payload.extend_from_slice(&creation.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+        payload.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        payload.extend_from_slice(&5000u32.to_be_bytes()); // duration
+        let path = std::env::temp_dir().join("oxmpeg_parse_mvhd_creation.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mvhd = parse_mvhd(&mut io).unwrap();
+        assert_eq!(mvhd.timescale, 1000);
+        assert_eq!(mvhd.duration, 5000);
+        assert_eq!(mvhd.creation_time, creation as u64);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_mdhd_reads_creation_time() {
+        // version 0 mdhd payload: fullbox header(4) + creation(4) + mod(4) + timescale(4) + duration(4) + language(2) + pre_defined(2)
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version+flags
+        let creation: u32 = (QUICKTIME_EPOCH_OFFSET + 1_705_314_600) as u32;
+        payload.extend_from_slice(&creation.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+        payload.extend_from_slice(&48000u32.to_be_bytes()); // timescale
+        payload.extend_from_slice(&96000u32.to_be_bytes()); // duration
+        payload.extend_from_slice(&0x55C4u16.to_be_bytes()); // language "und"
+        payload.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+        let path = std::env::temp_dir().join("oxmpeg_parse_mdhd_creation.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mdhd = parse_mdhd(&mut io).unwrap();
+        assert_eq!(mdhd.timescale, 48000);
+        assert_eq!(mdhd.duration, 96000);
+        assert_eq!(mdhd.language, 0x55C4);
+        assert_eq!(mdhd.creation_time, creation as u64);
         std::fs::remove_file(&path).ok();
     }
 }

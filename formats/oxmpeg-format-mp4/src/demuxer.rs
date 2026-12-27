@@ -274,6 +274,9 @@ struct TrackParseState {
     /// Track title from `trak/udta/name` (FFmpeg writes the stream title
     /// there; its demuxer exposes the atom as `name`).
     title: Option<String>,
+    /// `creation_time` from `mdhd`, converted to ISO-8601 (`None` when
+    /// absent or zero).
+    creation_time: Option<String>,
     /// Samples collected from `moof` fragments, appended after the moov ones.
     frag_samples: Vec<SampleEntry>,
     /// Random access index entries from the file-level `mfra`, if present.
@@ -303,6 +306,7 @@ impl TrackParseState {
             elst: Vec::new(),
             language: None,
             title: None,
+            creation_time: None,
             frag_samples: Vec::new(),
             mfra_entries: Vec::new(),
         }
@@ -869,6 +873,9 @@ fn parse_moov(
                 let mvhd = boxes::parse_mvhd(io)?;
                 *movie_timescale = mvhd.timescale;
                 *movie_duration = mvhd.duration;
+                if let Some(secs) = boxes::creation_time_to_unix_seconds(mvhd.creation_time) {
+                    metadata.set("creation_time", boxes::format_creation_time(secs));
+                }
             }
             b"trak" => {
                 let mut tps = TrackParseState::new();
@@ -1319,6 +1326,9 @@ fn apply_track_metadata(stream: &mut Stream, tps: &TrackParseState) {
     if let Some(title) = &tps.title {
         stream.metadata.set("title", title);
     }
+    if let Some(creation_time) = &tps.creation_time {
+        stream.metadata.set("creation_time", creation_time);
+    }
 }
 
 fn parse_mdia(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
@@ -1334,6 +1344,9 @@ fn parse_mdia(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
                 tps.timescale = mdhd.timescale;
                 tps.duration = mdhd.duration;
                 tps.language = boxes::mdhd_language(mdhd.language);
+                if let Some(secs) = boxes::creation_time_to_unix_seconds(mdhd.creation_time) {
+                    tps.creation_time = Some(boxes::format_creation_time(secs));
+                }
             }
             b"hdlr" => {
                 let hdlr = boxes::parse_hdlr(io, payload_size)?;
