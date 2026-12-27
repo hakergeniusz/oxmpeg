@@ -410,4 +410,118 @@ mod tests {
             Err(Error::InvalidData)
         ));
     }
+
+    fn voc_header() -> Vec<u8> {
+        let mut out = VOC_MAGIC.to_vec();
+        out.extend_from_slice(&26u16.to_le_bytes());
+        out.extend_from_slice(&0x0114u16.to_le_bytes());
+        out.extend_from_slice(&((!0x0114u16).wrapping_add(0x1234)).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn voc_codec_tag_mapping_matches_ffmpeg() {
+        // ff_voc_codec_tags in FFmpeg voc.c
+        let cases = [
+            (0x00u16, CodecId::PcmU8),
+            (0x01, CodecId::AdpcmSbpro4),
+            (0x02, CodecId::AdpcmSbpro3),
+            (0x03, CodecId::AdpcmSbpro2),
+            (0x04, CodecId::PcmS16le),
+            (0x06, CodecId::PcmAlaw),
+            (0x07, CodecId::PcmMulaw),
+            (0x0200, CodecId::AdpcmCt),
+        ];
+        for (tag, codec) in cases {
+            assert_eq!(voc_tag_to_codec(tag), Some(codec), "tag 0x{tag:04x}");
+            assert_eq!(codec_to_voc_tag(codec), Some(tag), "codec {codec:?}");
+        }
+        assert_eq!(voc_tag_to_codec(0x05), None);
+        assert_eq!(voc_tag_to_codec(0xFFFF), None);
+    }
+
+    #[test]
+    fn demuxer_reads_type9_adpcm_ct_wide_tag() {
+        // Type 9 carries a 16-bit codec tag, so 0x0200 (ADPCM_CT) must round-trip.
+        let payload = [0x10u8, 0x20, 0x30, 0x40];
+        let mut bytes = voc_header();
+        bytes.push(VocType::NewVoiceData as u8);
+        let size = (payload.len() as u32 + 12).to_le_bytes();
+        bytes.extend_from_slice(&size[..3]);
+        bytes.extend_from_slice(&11025u32.to_le_bytes()); // sample rate
+        bytes.push(4); // bits per coded sample
+        bytes.push(1); // channels
+        bytes.extend_from_slice(&0x0200u16.to_le_bytes()); // ADPCM_CT
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bytes.extend_from_slice(&payload);
+        bytes.push(VocType::Eof as u8);
+
+        let (data, stream) = demux(&bytes);
+        assert_eq!(data, payload);
+        assert_eq!(stream.codec_params.codec_id, CodecId::AdpcmCt);
+        assert_eq!(stream.codec_params.sample_rate, 11025);
+        assert_eq!(stream.codec_params.channel_layout.nb_channels, 1);
+        assert_eq!(stream.codec_params.bits_per_coded_sample, 4);
+    }
+
+    #[test]
+    fn demuxer_reads_type1_sbpro_tags() {
+        // Type 1 stores the codec tag as a single byte.
+        let cases = [
+            (0x01u8, CodecId::AdpcmSbpro4, 4u32),
+            (0x02, CodecId::AdpcmSbpro3, 3),
+            (0x03, CodecId::AdpcmSbpro2, 2),
+        ];
+        for (tag, codec, bits) in cases {
+            let payload = [0xAAu8, 0x55, 0xAA, 0x55];
+            let mut bytes = voc_header();
+            bytes.push(VocType::VoiceData as u8);
+            let size = (payload.len() as u32 + 2).to_le_bytes();
+            bytes.extend_from_slice(&size[..3]);
+            // time constant for 11025 Hz: 256 - 1000000/11025 = 256 - 90 = 166
+            bytes.push(166);
+            bytes.push(tag);
+            bytes.extend_from_slice(&payload);
+            bytes.push(VocType::Eof as u8);
+
+            let (data, stream) = demux(&bytes);
+            assert_eq!(data, payload, "tag 0x{tag:02x}");
+            assert_eq!(stream.codec_params.codec_id, codec, "tag 0x{tag:02x}");
+            assert_eq!(
+                stream.codec_params.bits_per_coded_sample, bits,
+                "tag 0x{tag:02x}"
+            );
+            assert_eq!(
+                stream.codec_params.channel_layout.nb_channels, 1,
+                "tag 0x{tag:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn muxer_round_trips_sbpro_and_ct_tags() {
+        // Container-level round-trip: demuxer reads back the raw payload and codec
+        // params. No ADPCM decoder exists in oxmpeg for these codecs yet; this
+        // verifies tag mapping, bits-per-sample, and block layout only.
+        for (codec_id, channels, payload) in [
+            (CodecId::AdpcmSbpro4, 1, vec![0x11u8; 16]),
+            (CodecId::AdpcmSbpro3, 1, vec![0x22u8; 16]),
+            (CodecId::AdpcmSbpro2, 1, vec![0x33u8; 16]),
+            (CodecId::AdpcmCt, 1, vec![0x44u8; 16]),
+        ] {
+            let bytes = mux(codec_id, channels, &[&payload]);
+            let (data, stream) = demux(&bytes);
+            assert_eq!(data, payload, "{codec_id:?}");
+            assert_eq!(stream.codec_params.codec_id, codec_id, "{codec_id:?}");
+            assert_eq!(
+                stream.codec_params.channel_layout.nb_channels, channels,
+                "{codec_id:?}"
+            );
+            let expected_bits = bits_per_sample(codec_id);
+            assert_eq!(
+                stream.codec_params.bits_per_coded_sample, expected_bits,
+                "{codec_id:?}"
+            );
+        }
+    }
 }
