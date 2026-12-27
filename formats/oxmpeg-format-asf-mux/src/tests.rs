@@ -552,3 +552,94 @@ fn audio_video_roundtrip() {
     drop(input);
     let _ = std::fs::remove_file(&path);
 }
+
+fn read_file_properties_creation_time(bytes: &[u8]) -> u64 {
+    // Header Object: GUID(16) + size(8) + nb_objects(4) + r1(1) + r2(1) = 30
+    // File Properties: GUID(16) + size(8) + file_id(16) + file_size(8) + creation_time(8)
+    let off = 30 + 16 + 8 + 16 + 8;
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+#[test]
+fn creation_time_metadata_absent_uses_epoch() {
+    let path = temp_path("ctime_absent.asf");
+    {
+        let mut out =
+            OutputContext::create(path.to_str().unwrap(), "asf", &[pcm_stream()]).unwrap();
+        let mut pkt = Packet::new();
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 40;
+        pkt.flags = PacketFlags::KEY;
+        pkt.data = Buffer::from_slice(&[0u8; 640]);
+        out.write_packet(&pkt).unwrap();
+        out.finish().unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        read_file_properties_creation_time(&bytes),
+        super::FILETIME_EPOCH
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn creation_time_metadata_present_iso8601() {
+    let path = temp_path("ctime_iso.asf");
+    {
+        let mut out = OutputContext::create_with_metadata_and_chapters(
+            path.to_str().unwrap(),
+            "asf",
+            &[pcm_stream()],
+            &[(
+                "creation_time".to_owned(),
+                "2024-01-02T03:04:05.000000Z".to_owned(),
+            )],
+            &[],
+        )
+        .unwrap();
+        let mut pkt = Packet::new();
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 40;
+        pkt.flags = PacketFlags::KEY;
+        pkt.data = Buffer::from_slice(&[0u8; 640]);
+        out.write_packet(&pkt).unwrap();
+        out.finish().unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    // 2024-01-02T03:04:05Z = 1_704_164_645 seconds since Unix epoch.
+    let expected = 1_704_164_645u64 * 10_000_000 + super::FILETIME_EPOCH;
+    assert_eq!(read_file_properties_creation_time(&bytes), expected);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn creation_time_metadata_present_unix_timestamp() {
+    let path = temp_path("ctime_unix.asf");
+    {
+        let mut out = OutputContext::create_with_metadata_and_chapters(
+            path.to_str().unwrap(),
+            "asf",
+            &[pcm_stream()],
+            &[("creation_time".to_owned(), "1704164645".to_owned())],
+            &[],
+        )
+        .unwrap();
+        let mut pkt = Packet::new();
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 40;
+        pkt.flags = PacketFlags::KEY;
+        pkt.data = Buffer::from_slice(&[0u8; 640]);
+        out.write_packet(&pkt).unwrap();
+        out.finish().unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let expected = 1_704_164_645u64 * 10_000_000 + super::FILETIME_EPOCH;
+    assert_eq!(read_file_properties_creation_time(&bytes), expected);
+    let _ = std::fs::remove_file(&path);
+}
