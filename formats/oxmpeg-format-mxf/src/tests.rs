@@ -209,6 +209,7 @@ struct Cfg {
     h264: bool,
     video_frames: Vec<Vec<u8>>,
     audio_chunks: Vec<Vec<u8>>,
+    no_index: bool,
 }
 
 fn seq_klv(instance: [u8; 16], data_def: &[u8; 16], duration: u64, refs: &[[u8; 16]]) -> Vec<u8> {
@@ -522,56 +523,60 @@ fn build_mxf(cfg: &Cfg) -> Vec<u8> {
 
     // Footer partition with index segment.
     let footer_offset = b.partition(4, 1, 2, op_ul, &BWF_CONTAINER_UL);
-    if cfg.op_atom {
-        b.append(&set_klv(
-            INDEX_SET_KEY,
-            uid(0xf),
-            &[
-                local(0x3f0b, &rat(48000, 1)),
-                local(0x3f0c, &u64b(0)),
-                local(0x3f0d, &u64b(0)),
-                local(0x3f05, &u32b(2)),
-                local(0x3f06, &u32b(2)),
-                local(0x3f07, &u32b(1)),
-            ],
-        ));
-    } else {
-        // FFmpeg's own example pattern: bucket-sorting these temporal
-        // offsets yields pts [0, 3, 1, 2] in decode order, first_dts -1.
-        let temporal_flags: [(i8, u8); 4] = [(0, 0x00), (1, 0x10), (1, 0x20), (-2, 0x20)];
-        let mut entries = u32b(4);
-        entries.extend_from_slice(&u32b(15));
-        for (temporal, flags) in temporal_flags {
-            entries.push(temporal as u8);
-            entries.push(0);
-            entries.push(flags);
-            entries.extend_from_slice(&u64b(0));
-            entries.extend_from_slice(&[0u8; 4]);
+    if !cfg.no_index {
+        if cfg.op_atom {
+            b.append(&set_klv(
+                INDEX_SET_KEY,
+                uid(0xf),
+                &[
+                    local(0x3f0b, &rat(48000, 1)),
+                    local(0x3f0c, &u64b(0)),
+                    local(0x3f0d, &u64b(0)),
+                    local(0x3f05, &u32b(2)),
+                    local(0x3f06, &u32b(2)),
+                    local(0x3f07, &u32b(1)),
+                ],
+            ));
+        } else {
+            // FFmpeg's own example pattern: bucket-sorting these temporal
+            // offsets yields pts [0, 3, 1, 2] in decode order, first_dts -1.
+            let temporal_flags: [(i8, u8); 4] = [(0, 0x00), (1, 0x10), (1, 0x20), (-2, 0x20)];
+            let mut entries = u32b(4);
+            entries.extend_from_slice(&u32b(15));
+            for (temporal, flags) in temporal_flags {
+                entries.push(temporal as u8);
+                entries.push(0);
+                entries.push(flags);
+                entries.extend_from_slice(&u64b(0));
+                entries.extend_from_slice(&[0u8; 4]);
+            }
+            b.append(&set_klv(
+                INDEX_SET_KEY,
+                uid(0xf),
+                &[
+                    local(0x3f0b, &rat(25, 1)),
+                    local(0x3f0c, &u64b(0)),
+                    local(0x3f0d, &u64b(4)),
+                    local(0x3f05, &u32b(0)),
+                    local(0x3f06, &u32b(2)),
+                    local(0x3f07, &u32b(1)),
+                    local(0x3f0a, &entries),
+                ],
+            ));
         }
-        b.append(&set_klv(
-            INDEX_SET_KEY,
-            uid(0xf),
-            &[
-                local(0x3f0b, &rat(25, 1)),
-                local(0x3f0c, &u64b(0)),
-                local(0x3f0d, &u64b(4)),
-                local(0x3f05, &u32b(0)),
-                local(0x3f06, &u32b(2)),
-                local(0x3f07, &u32b(1)),
-                local(0x3f0a, &entries),
-            ],
-        ));
     }
     b.patch_footers(footer_offset);
 
     // Random index pack: two entries + footer offset + total length.
-    let mut rip = u32b(1);
-    rip.extend_from_slice(&u64b(body_offset));
-    rip.extend_from_slice(&u32b(1));
-    rip.extend_from_slice(&u64b(footer_offset));
-    rip.extend_from_slice(&u64b(footer_offset));
-    rip.extend_from_slice(&u32b(53));
-    b.append(&klv(&RIP_KEY, &rip));
+    if !cfg.no_index {
+        let mut rip = u32b(1);
+        rip.extend_from_slice(&u64b(body_offset));
+        rip.extend_from_slice(&u32b(1));
+        rip.extend_from_slice(&u64b(footer_offset));
+        rip.extend_from_slice(&u64b(footer_offset));
+        rip.extend_from_slice(&u32b(53));
+        b.append(&klv(&RIP_KEY, &rip));
+    }
     b.buf
 }
 
@@ -621,6 +626,7 @@ fn op1a_cfg() -> Cfg {
             vec![8u8, 9, 10, 11],
             vec![12u8, 13, 14, 15],
         ],
+        no_index: false,
     }
 }
 
@@ -752,6 +758,7 @@ fn opatom_clip_wrapped_pcm_is_split() {
         h264: false,
         video_frames: Vec::new(),
         audio_chunks: vec![payload.clone()],
+        no_index: false,
     };
     let mut input = open_synthetic("oxmpeg_mxf_unit_opatom.mxf", &cfg);
     assert_eq!(input.nb_streams(), 1);
@@ -1063,4 +1070,114 @@ fn fate_sony_xavc_packets_and_seek_match_ffprobe() {
     input.seek(1, 4800, SeekFlags::BACKWARD).unwrap();
     let first = input.read_packet().unwrap();
     assert_eq!((first.stream_index, first.pts, first.pos), (0, 2, 1049088));
+}
+
+#[test]
+fn seek_indexless_no_bitrate_returns_invalid_data() {
+    let mut demux = MxfDemuxer::new();
+    demux.header_read = true;
+    demux.bit_rate = 0;
+    demux.file_size = 64;
+    demux.tracks.push(TrackState {
+        active: true,
+        track_number: VIDEO_TRACK_NUMBER,
+        body_sid: 1,
+        index_sid: 0,
+        edit_rate: Rational::new(25, 1),
+        wrapping: Wrapping::Frame,
+        intra_only: false,
+        media_type: MediaType::Video,
+        codec_id: CodecId::Mpeg2video,
+        sample_rate: 0,
+        counter: 0,
+        ptses: None,
+        edit_units_per_packet: 1,
+        bytes_per_unit: 0,
+        original_duration: 4,
+        stream_time_base: Rational::new(1, 25),
+    });
+    // No segments, no bit_rate => FFmpeg returns AVERROR_INVALIDDATA.
+    let path = tmp_path("oxmpeg_mxf_noindex_nobitrate.mxf");
+    std::fs::write(&path, vec![0u8; 64]).unwrap();
+    let mut io = BufferedIo::new(Box::new(oxmpeg_format::io::FileIo::open(&path).unwrap()));
+    let err = demux
+        .seek_with_index(&mut io, 0, 0, SeekFlags::BACKWARD)
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidData));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn seek_indexless_uses_bitrate_byte_fallback() {
+    // Build an OP1a-like file but omit the IndexTableSegment.
+    let mut cfg = op1a_cfg();
+    cfg.no_index = true;
+    let mut input = open_synthetic("oxmpeg_mxf_unit_noindex_seek.mxf", &cfg);
+    assert_eq!(input.nb_streams(), 2);
+
+    // Read one packet to prove the file is demuxable.
+    let first = input.read_packet().unwrap();
+    assert_eq!(first.stream_index, 0);
+
+    // No index segments means the old code returned PatchwelcomeNotImplemented.
+    // The bit_rate fallback should seek (approx byte position) and succeed.
+    // timestamp 0 in 1/25 stream timebase => 0 seconds => seekpos 0.
+    input.seek(0, 0, SeekFlags::BACKWARD).unwrap();
+    let after = input.read_packet().unwrap();
+    assert_eq!(after.stream_index, 0);
+    assert_eq!(after.pos, first.pos);
+
+    // A later timestamp maps to a non-negative byte position; seek must still
+    // succeed (clamped within file) rather than failing.
+    input.seek(0, 2, SeekFlags::BACKWARD).unwrap();
+    let pkt = input.read_packet().unwrap();
+    // We landed somewhere valid in the file; packet must belong to a known stream.
+    assert!(pkt.stream_index < 2);
+}
+
+#[test]
+fn seek_indexless_bitrate_byte_seek_position() {
+    // Directly validates FFmpeg's formula:
+    // seconds = av_rescale_q(sample_time, st->time_base, {1,1})
+    // seekpos = (bit_rate * seconds) >> 3
+    let mut demux = MxfDemuxer::new();
+    demux.header_read = true;
+    demux.bit_rate = 8_000_000; // 8 Mb/s
+    demux.file_size = 10_000_000;
+    demux.tracks.push(TrackState {
+        active: true,
+        track_number: VIDEO_TRACK_NUMBER,
+        body_sid: 1,
+        index_sid: 0,
+        edit_rate: Rational::new(25, 1),
+        wrapping: Wrapping::Frame,
+        intra_only: false,
+        media_type: MediaType::Video,
+        codec_id: CodecId::Mpeg2video,
+        sample_rate: 0,
+        counter: 0,
+        ptses: None,
+        edit_units_per_packet: 1,
+        bytes_per_unit: 0,
+        original_duration: 100,
+        stream_time_base: Rational::new(1, 25),
+    });
+
+    let path = tmp_path("oxmpeg_mxf_noindex_bytepos.mxf");
+    std::fs::write(&path, vec![0u8; 128]).unwrap();
+    let mut io = BufferedIo::new(Box::new(oxmpeg_format::io::FileIo::open(&path).unwrap()));
+
+    // timestamp 50 in 1/25 timebase => 2 seconds; seekpos = (8_000_000 * 2) >> 3 = 2_000_000
+    demux
+        .seek_with_index(&mut io, 0, 50, SeekFlags::BACKWARD)
+        .unwrap();
+    assert_eq!(io.tell().unwrap(), 2_000_000);
+
+    // Negative timestamp clamps to 0 seconds => seekpos 0.
+    demux
+        .seek_with_index(&mut io, 0, -10, SeekFlags::BACKWARD)
+        .unwrap();
+    assert_eq!(io.tell().unwrap(), 0);
+
+    let _ = std::fs::remove_file(&path);
 }

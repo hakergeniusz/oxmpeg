@@ -563,6 +563,7 @@ struct BuiltStreams {
 struct MxfDemuxer {
     run_in: u64,
     file_size: u64,
+    bit_rate: i64,
     partitions: Vec<Partition>,
     current_partition: Option<usize>,
     sets: Vec<RawSet>,
@@ -583,6 +584,7 @@ impl MxfDemuxer {
         Self {
             run_in: 0,
             file_size: 0,
+            bit_rate: 0,
             partitions: Vec::new(),
             current_partition: None,
             sets: Vec::new(),
@@ -1311,17 +1313,52 @@ impl MxfDemuxer {
             return Err(Error::InvalidData);
         }
         let mut st = stream_index;
+        if self.segments.is_empty() {
+            // FFmpeg falls back to a rudimentary byte seek based on
+            // AVFormatContext.bit_rate when there are no index tables.
+            // libavformat/mxfdec.c: if (!s->bit_rate) return AVERROR_INVALIDDATA;
+            // seconds = av_rescale_q(sample_time, st->time_base, {1,1});
+            // seekpos = avio_seek(s->pb, (s->bit_rate * seconds) >> 3, SEEK_SET);
+            if self.bit_rate <= 0 {
+                return Err(Error::InvalidData);
+            }
+            let seconds = rescale_q(
+                sample_time.max(0),
+                self.tracks[st].stream_time_base,
+                Rational::new(1, 1),
+            )
+            .max(0);
+            let mut seekpos = ((self.bit_rate as i128 * seconds as i128) >> 3) as i64;
+            if seekpos < 0 {
+                seekpos = 0;
+            }
+            if self.file_size > 0 {
+                let max_pos = self.file_size.saturating_sub(1) as i64;
+                if seekpos > max_pos {
+                    seekpos = max_pos;
+                }
+            }
+            io.seek(seekpos as u64)?;
+            self.current_klv_remaining = 0;
+            self.current_klv_stream = None;
+            self.current_partition = None;
+            for t in &mut self.tracks {
+                t.counter = 0;
+            }
+            trace!(
+                seekpos,
+                seconds,
+                bit_rate = self.bit_rate,
+                "MXF byte-seek fallback"
+            );
+            return Ok(());
+        }
         if self.tracks[st].media_type == MediaType::Audio {
             sample_time = rescale_q(
                 sample_time,
                 self.tracks[st].stream_time_base,
                 self.tracks[st].edit_rate.invert(),
             );
-        }
-        if self.segments.is_empty() {
-            // FFmpeg falls back to a rudimentary byte seek based on
-            // AVFormatContext.bit_rate, which this demuxer does not know.
-            return Err(Error::PatchwelcomeNotImplemented);
         }
         let first_index_sid = self.segments[0].index_sid;
         if self.tracks[st].index_sid != first_index_sid {
@@ -2154,6 +2191,13 @@ impl Demuxer for MxfDemuxer {
         self.tracks = tracks;
         self.compute_index_offsets();
         self.compute_essence_containers();
+        if self.file_size == 0 {
+            self.file_size = io.size().unwrap_or(0);
+        }
+        if self.bit_rate <= 0 && duration > 0 && self.file_size > 0 {
+            // Approximate container bit rate for rudimentary byte seeking.
+            self.bit_rate = ((self.file_size as i128 * 8_000_000i128) / duration as i128) as i64;
+        }
         self.header_read = true;
         io.seek(self.essence_offset)?;
         trace!(
