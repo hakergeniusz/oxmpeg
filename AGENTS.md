@@ -1,2 +1,1 @@
-Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`; workspace test count not re-measured at HEAD; `rg '#\[test\]' --glob '*.rs' --glob '!target/**' --glob '!FFmpeg/**' --glob '!vendor/**' --glob '!agent/**'` reports 3,881 occurrences (upper bound, not a nextest pass count).
+Workspace gates: `cargo fmt --all -- --check` passes at `e2a95517`; the last full run (2026-11-28, `bfa97e3`) recorded `cargo clippy --workspace --all-targets -- -D warnings` clean with 1236 workspace tests. Workspace test count not re-measured at HEAD; `rg '#\[test\]' --glob '*.rs' --glob '!target/**' --glob '!FFmpeg/**' --glob '!vendor/**' --glob '!agent/**'` reports 3,881 occurrences (upper bound, not a nextest pass count).
