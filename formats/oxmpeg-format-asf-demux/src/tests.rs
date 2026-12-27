@@ -605,3 +605,215 @@ fn seeks_generated_wmv_with_simple_index() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+fn utf16le_nul(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .chain([0, 0])
+        .collect()
+}
+
+fn ext_desc_entry(name: &str, value_type: u16, value: &[u8]) -> Vec<u8> {
+    let name_bytes: Vec<u8> = name.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&name_bytes);
+    out.extend_from_slice(&value_type.to_le_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+fn make_wm_picture(picture_type: u8, mime: &str, desc: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(picture_type);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&utf16le_nul(mime));
+    out.extend_from_slice(&utf16le_nul(desc));
+    out.extend_from_slice(data);
+    out
+}
+
+fn make_wma_asf_with_ext_desc(entries: &[Vec<u8>]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let payloads: Vec<Vec<u8>> = (0..3).map(|i| vec![0xA0 + i as u8; 32]).collect();
+    let packet_len = 18 + 32;
+
+    let mut fp = Vec::new();
+    fp.extend_from_slice(&[0u8; 16]);
+    fp.extend_from_slice(&0u64.to_le_bytes());
+    fp.extend_from_slice(&0u64.to_le_bytes());
+    fp.extend_from_slice(&3u64.to_le_bytes());
+    fp.extend_from_slice(&3_000_000u64.to_le_bytes());
+    fp.extend_from_slice(&0u64.to_le_bytes());
+    fp.extend_from_slice(&0u32.to_le_bytes());
+    fp.extend_from_slice(&0u32.to_le_bytes());
+    fp.extend_from_slice(&0x02u32.to_le_bytes());
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes());
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes());
+    fp.extend_from_slice(&64_000u32.to_le_bytes());
+
+    let wav = wav_header(0x0161, 1, 8000, 16);
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&ASF_AUDIO_STREAM);
+    sp.extend_from_slice(&[0u8; 16]);
+    sp.extend_from_slice(&0u64.to_le_bytes());
+    sp.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    sp.extend_from_slice(&1u16.to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    sp.extend_from_slice(&wav);
+
+    let mut ecd = Vec::new();
+    ecd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for e in entries {
+        ecd.extend_from_slice(e);
+    }
+
+    let header_body = [
+        object(ASF_FILE_HEADER, &fp),
+        object(ASF_STREAM_HEADER, &sp),
+        object(ASF_EXTENDED_CONTENT_HEADER, &ecd),
+    ]
+    .concat();
+    let mut header_obj_body = Vec::new();
+    header_obj_body.extend_from_slice(&3u32.to_le_bytes());
+    header_obj_body.extend_from_slice(&[0x01, 0x02]);
+    header_obj_body.extend_from_slice(&header_body);
+    let header_obj = object(ASF_HEADER, &header_obj_body);
+
+    let mut data_body = Vec::new();
+    data_body.extend_from_slice(&[0u8; 16]);
+    data_body.extend_from_slice(&3u64.to_le_bytes());
+    data_body.extend_from_slice(&0x0101u16.to_le_bytes());
+    for (i, payload) in payloads.iter().enumerate() {
+        data_body.extend_from_slice(&asf_packet(100 * i as u32, payload, packet_len, true));
+    }
+    let data_obj = object(ASF_DATA_HEADER, &data_body);
+
+    let mut file = header_obj;
+    file.extend_from_slice(&data_obj);
+    (file, payloads)
+}
+
+fn make_id3v2_tag_title(title: &str) -> Vec<u8> {
+    // Minimal ID3v2.3 tag with a single TIT2 frame (ISO-8859-1 text).
+    let mut payload = Vec::new();
+    payload.push(0); // encoding: ISO-8859-1
+    payload.extend_from_slice(title.as_bytes());
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"TIT2");
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]); // flags
+    frame.extend_from_slice(&payload);
+
+    let mut tag = Vec::new();
+    tag.extend_from_slice(b"ID3");
+    tag.push(3); // version
+    tag.push(0); // revision
+    tag.push(0); // flags
+    let size = frame.len() as u32;
+    tag.push(((size >> 21) & 0x7f) as u8);
+    tag.push(((size >> 14) & 0x7f) as u8);
+    tag.push(((size >> 7) & 0x7f) as u8);
+    tag.push((size & 0x7f) as u8);
+    tag.extend_from_slice(&frame);
+    tag
+}
+
+#[test]
+fn wm_picture_byte_array_creates_attached_pic_stream_and_packet() {
+    let picture_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9]; // tiny fake jpeg
+    let wm_pic = make_wm_picture(3, "image/jpeg", "cover desc", &picture_bytes);
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &wm_pic);
+    let (bytes, payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture.asf", &bytes);
+
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        input.streams.len(),
+        2,
+        "expected audio + attached picture stream"
+    );
+    let pic_st = &input.streams[1];
+    assert_eq!(pic_st.codec_params.media_type, MediaType::Video);
+    assert_eq!(pic_st.codec_params.codec_id, CodecId::Mjpeg);
+    assert_eq!(pic_st.time_base, Rational::new(1, 90_000));
+    assert_eq!(pic_st.metadata.get("comment"), Some("Cover (front)"));
+    assert_eq!(pic_st.metadata.get("title"), Some("cover desc"));
+
+    let packets = read_all_packets(&mut input);
+    assert_eq!(packets.len(), 4, "3 audio packets + 1 attached picture");
+    assert_eq!(packets[0].stream_index, 1);
+    assert_eq!(packets[0].pts, 0);
+    assert_eq!(packets[0].dts, 0);
+    assert!(
+        packets[0]
+            .flags
+            .contains(oxmpeg_core::packet::PacketFlags::KEY)
+    );
+    assert_eq!(packets[0].data.data(), picture_bytes.as_slice());
+    for (i, p) in packets.iter().skip(1).enumerate() {
+        assert_eq!(p.stream_index, 0);
+        assert_eq!(p.data.data(), payloads[i].as_slice());
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn id3_byte_array_merges_metadata() {
+    let id3 = make_id3v2_tag_title("ID3 Title");
+    let entry = ext_desc_entry("ID3", 1 /* ASF_BYTE_ARRAY */, &id3);
+    let (bytes, _payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("id3_tag.asf", &bytes);
+
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(input.metadata.get("title"), Some("ID3 Title"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn wm_picture_unknown_mime_is_skipped() {
+    let picture_bytes = vec![1, 2, 3, 4];
+    let wm_pic = make_wm_picture(3, "application/octet-stream", "x", &picture_bytes);
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &wm_pic);
+    let (bytes, payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture_unknown_mime.asf", &bytes);
+
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        input.streams.len(),
+        1,
+        "unknown mime must not create picture stream"
+    );
+    let packets = read_all_packets(&mut input);
+    assert_eq!(packets.len(), 3);
+    for (i, p) in packets.iter().enumerate() {
+        assert_eq!(p.stream_index, 0);
+        assert_eq!(p.data.data(), payloads[i].as_slice());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn wm_picture_malformed_size_returns_invalid_data() {
+    // Too-small picture payload (< 1+4+2+2).
+    let bad = vec![0u8; 4];
+    let entry = ext_desc_entry("WM/Picture", 1 /* ASF_BYTE_ARRAY */, &bad);
+    let (bytes, _payloads) = make_wma_asf_with_ext_desc(&[entry]);
+    let path = write_temp("wm_picture_bad.asf", &bytes);
+
+    let err = match InputContext::open(path.to_str().unwrap()) {
+        Ok(_) => panic!("malformed WM/Picture should fail to open"),
+        Err(e) => e,
+    };
+    let is_invalid = matches!(err, Error::InvalidData)
+        || matches!(&err, Error::Context { source, .. } if matches!(source.as_ref(), Error::InvalidData));
+    assert!(
+        is_invalid,
+        "malformed WM/Picture should be InvalidData, got {err:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
