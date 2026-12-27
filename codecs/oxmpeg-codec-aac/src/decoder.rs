@@ -152,6 +152,16 @@ impl Default for CouplingChannel {
     }
 }
 
+/// Output-configuration slot status (`OutputConfiguration.status` in
+/// FFmpeg's `aacdec_template.c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OcStatus {
+    #[default]
+    None,
+    TrialPce,
+    Locked,
+}
+
 /// Native AAC-LC decoder.
 pub struct AacDecoder {
     sample_rate: u32,
@@ -180,6 +190,10 @@ pub struct AacDecoder {
     remap_tags: bool,
     /// Configured element count per element type, for `remap_tags`.
     elem_counts: [u8; 4],
+    /// Saved output config slot (FFmpeg `ac->oc[0].status`).
+    oc0_status: OcStatus,
+    /// Current output config slot (FFmpeg `ac->oc[1].status`).
+    oc1_status: OcStatus,
     random_state: u32,
     /// Remaining priming to drop from the decoded output, in output samples.
     /// FFmpeg's `decode_fill` sets `avci->skip_samples = 1024` when a fill
@@ -221,6 +235,8 @@ impl AacDecoder {
             channel_map: Vec::new(),
             remap_tags: false,
             elem_counts: [0; 4],
+            oc0_status: OcStatus::None,
+            oc1_status: OcStatus::None,
             random_state: 0x1f2e3d4c,
             libfaac_skip: 0,
             output_queue: VecDeque::new(),
@@ -649,12 +665,22 @@ impl AacDecoder {
                 }
                 TYPE_DSE => skip_data_stream_element(br)?,
                 TYPE_PCE => {
-                    if pce_found {
+                    let pushed = self.push_output_configuration();
+                    if pce_found && !pushed {
                         return Err(Error::InvalidData);
                     }
                     let tags = decode_pce(br, &mut self.pce_layout, payload_alignment)?;
-                    self.apply_pce_layout(tags)?;
-                    pce_found = true;
+                    if pce_found {
+                        tracing::warn!(
+                            "Not evaluating a further program_config_element as this construct is dubious at best."
+                        );
+                        self.pop_output_configuration();
+                    } else {
+                        self.apply_pce_layout(tags)?;
+                        // output_configure(..., OC_TRIAL_PCE, 1)
+                        self.oc1_status = OcStatus::TrialPce;
+                        pce_found = true;
+                    }
                 }
                 TYPE_FIL => {
                     let mut cnt = elem_id;
@@ -688,6 +714,9 @@ impl AacDecoder {
 
         if !audio_found {
             return Ok(());
+        }
+        if self.oc1_status != OcStatus::None {
+            self.oc1_status = OcStatus::Locked;
         }
         if self.layout.nb_channels > 2 {
             return self.output_multichannel(&present, packet);
@@ -1167,6 +1196,28 @@ impl AacDecoder {
             Ok(id)
         } else {
             Ok(raw_id)
+        }
+    }
+
+    /// Save current output configuration if and only if it has been locked
+    /// (`push_output_configuration`).
+    fn push_output_configuration(&mut self) -> bool {
+        let pushed = self.oc1_status == OcStatus::Locked || self.oc0_status == OcStatus::None;
+        if pushed {
+            self.oc0_status = self.oc1_status;
+        }
+        self.oc1_status = OcStatus::None;
+        pushed
+    }
+
+    /// Restore the previous output configuration if and only if the current
+    /// configuration is unlocked (`pop_output_configuration`).
+    fn pop_output_configuration(&mut self) {
+        if self.oc1_status != OcStatus::Locked && self.oc0_status != OcStatus::None {
+            self.oc1_status = self.oc0_status;
+            self.oc0_status = OcStatus::None;
+        } else {
+            self.oc1_status = OcStatus::None;
         }
     }
 
