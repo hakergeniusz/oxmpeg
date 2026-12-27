@@ -7,33 +7,37 @@
 
 use crate::bitwriter::BitWriter;
 
-/// Level limit table from H.264 Table A-1: `(level_idc, MaxFS, field_coding)`,
-/// in increasing order of `MaxFS`. Level 1b shares the limits of level 1.1.
+/// Level limit table from H.264 Table A-1:
+/// `(level_idc, MaxFS, MaxDpbMbs, field_coding)`, in increasing order of
+/// `MaxFS`. Level 1b shares the limits of level 1.1.
 ///
-/// `field_coding` is the `frame_mbs_only_flag` column of Table A-4 (Main, High,
-/// High 10, High 4:2:2 and High 4:4:4 profiles): levels 1, 1b, 1.1, 1.2, 1.3 and
-/// 2, and levels 4.2 and above, require `frame_mbs_only_flag = 1`, so field
-/// pictures (PAFF) and MBAFF pairs are only allowed at levels 2.1 to 4.1.
-const LEVEL_MAX_FS: [(u8, u64, bool); 19] = [
-    (10, 99, false),
-    (11, 396, false),
-    (12, 396, false),
-    (13, 396, false),
-    (20, 396, false),
-    (21, 792, true),
-    (22, 1_620, true),
-    (30, 1_620, true),
-    (31, 3_600, true),
-    (32, 5_120, true),
-    (40, 8_192, true),
-    (41, 8_192, true),
-    (42, 8_704, false),
-    (50, 22_080, false),
-    (51, 36_864, false),
-    (52, 36_864, false),
-    (60, 139_264, false),
-    (61, 139_264, false),
-    (62, 139_264, false),
+/// `MaxDpbMbs` bounds the decoded picture buffer: A.3.1 requires
+/// `PicSizeInMbs * MaxNumRefFrames <= MaxDpbMbs`, so the level depends on the
+/// `refs` option, not only on the picture size. `field_coding` is the
+/// `frame_mbs_only_flag` column of Table A-4 (Main, High, High 10, High 4:2:2
+/// and High 4:4:4 profiles): levels 1, 1b, 1.1, 1.2, 1.3 and 2, and levels 4.2
+/// and above, require `frame_mbs_only_flag = 1`, so field pictures (PAFF) and
+/// MBAFF pairs are only allowed at levels 2.1 to 4.1.
+const LEVEL_MAX_FS: [(u8, u64, u64, bool); 19] = [
+    (10, 99, 396, false),
+    (11, 396, 900, false),
+    (12, 396, 2_376, false),
+    (13, 396, 2_376, false),
+    (20, 396, 2_376, false),
+    (21, 792, 4_752, true),
+    (22, 1_620, 8_100, true),
+    (30, 1_620, 8_100, true),
+    (31, 3_600, 18_000, true),
+    (32, 5_120, 20_480, true),
+    (40, 8_192, 32_768, true),
+    (41, 8_192, 32_768, true),
+    (42, 8_704, 34_816, false),
+    (50, 22_080, 110_400, false),
+    (51, 36_864, 184_320, false),
+    (52, 36_864, 184_320, false),
+    (60, 139_264, 696_320, false),
+    (61, 139_264, 696_320, false),
+    (62, 139_264, 696_320, false),
 ];
 
 /// Geometry and parameter-set state shared by all pictures of a session.
@@ -85,27 +89,42 @@ pub struct EncoderParams {
 }
 
 impl EncoderParams {
-    /// The lowest level whose frame-size limits fit this picture (H.264
-    /// A.3.1), or level 6.2 for pictures larger than any level allows.
+    /// The lowest level whose frame-size and DPB limits fit this picture
+    /// (H.264 A.3.1), or level 6.2 for pictures larger than any level allows.
+    ///
+    /// `dpb_frames` is the number of frame buffers the stream may keep
+    /// (`max_num_ref_frames`, widened by the reorder window): the level must
+    /// satisfy `PicSizeInMbs * dpb_frames <= MaxDpbMbs`.
     ///
     /// Interlaced streams additionally obey Table A-4: field coding is only
     /// allowed at levels 2.1 to 4.1. A picture too large for level 4.1 keeps
     /// level 4.1, the highest level that still permits `frame_mbs_only_flag`
     /// equal to 0.
-    fn level_idc(mb_width: u32, mb_height: u32, interlaced: bool) -> u8 {
+    fn level_idc(mb_width: u32, mb_height: u32, interlaced: bool, dpb_frames: u32) -> u8 {
         let width = u64::from(mb_width);
         let height = u64::from(mb_height);
+        let dpb_frames = u64::from(dpb_frames.max(1));
         LEVEL_MAX_FS
             .iter()
-            .find(|&&(_, max_fs, field_coding)| {
+            .find(|&&(_, max_fs, max_dpb_mbs, field_coding)| {
                 width * height <= max_fs
                     && width * width <= 8 * max_fs
                     && height * height <= 8 * max_fs
+                    && width * height * dpb_frames <= max_dpb_mbs
                     && (field_coding || !interlaced)
             })
-            .map_or(if interlaced { 41 } else { 62 }, |&(level_idc, _, _)| {
+            .map_or(if interlaced { 41 } else { 62 }, |&(level_idc, ..)| {
                 level_idc
             })
+    }
+
+    /// Re-derive [`Self::level_idc`] after `num_ref_frames` or `bframes`
+    /// changed. The level must fit the picture size (H.264 A.3.1) and the DPB
+    /// the stream may keep, so setting `refs` on a large picture can raise it.
+    pub fn refresh_level(&mut self) {
+        let dpb_frames = self.max_dec_frame_buffering();
+        self.level_idc =
+            Self::level_idc(self.mb_width, self.mb_height, self.interlaced, dpb_frames);
     }
 
     /// Validate the picture size and derive macroblock counts and cropping.
@@ -156,7 +175,7 @@ impl EncoderParams {
             mb_width,
             mb_height,
             crop,
-            level_idc: Self::level_idc(mb_width, mb_height, interlaced),
+            level_idc: Self::level_idc(mb_width, mb_height, interlaced, 1),
             high_profile: false,
             cabac: false,
             num_ref_frames: 1,
@@ -434,6 +453,56 @@ mod tests {
         assert_eq!(paff.level_idc, 41);
         let progressive = EncoderParams::new(3840, 2160).unwrap();
         assert_eq!(progressive.level_idc, 51);
+    }
+
+    #[test]
+    fn level_accounts_for_dpb_references() {
+        // 1920x1080 is 8160 MBs: level 4.0 fits the picture, and its DPB
+        // (32768 MBs) holds exactly four 1080p references.
+        let mut params = EncoderParams::new(1920, 1080).unwrap();
+        assert_eq!(params.level_idc, 40);
+        params.num_ref_frames = 4;
+        params.refresh_level();
+        assert_eq!(params.level_idc, 40);
+        // Eight references need 65280 MBs: level 5.0 (110400) is the first.
+        params.num_ref_frames = 8;
+        params.refresh_level();
+        assert_eq!(params.level_idc, 50);
+
+        // UHD is level 5.1 by picture size; eight 4K references exceed its
+        // 184320-MB DPB and need level 6.0.
+        let mut uhd = EncoderParams::new(3840, 2160).unwrap();
+        assert_eq!(uhd.level_idc, 51);
+        uhd.num_ref_frames = 8;
+        uhd.refresh_level();
+        assert_eq!(uhd.level_idc, 60);
+    }
+
+    #[test]
+    fn vui_max_dec_frame_buffering_covers_refs_and_reorder() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.num_ref_frames = 4;
+        params.bframes = 2;
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert!(sps.vui_parameters_present);
+        assert_eq!(sps.max_num_ref_frames, 4);
+        assert_eq!(sps.num_reorder_frames, 2);
+        assert_eq!(sps.max_dec_frame_buffering, 4);
+    }
+
+    #[test]
+    fn p_only_sps_omits_vui_and_level_inference_covers_refs() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.num_ref_frames = 4;
+        params.refresh_level();
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.max_num_ref_frames, 4);
+        // No B pictures and progressive: no VUI, so max_dec_frame_buffering
+        // is inferred from the level and must still cover every reference.
+        assert!(!sps.vui_parameters_present);
+        let inferred =
+            oxmpeg_codec_h264::dpb::max_dpb_frames(sps.level_idc, sps.mb_width, sps.mb_height);
+        assert!(inferred >= params.num_ref_frames as usize);
     }
 
     #[test]

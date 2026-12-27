@@ -2968,3 +2968,73 @@ fn intra_refresh_decodes_identically_with_ffmpeg() {
     }
     assert_eq!(ours, ffmpeg, "decoders differ on an intra-refresh sequence");
 }
+// ---------------------------------------------------------------------------
+// SPS signalling (refs / level / VUI)
+// ---------------------------------------------------------------------------
+
+/// The SPS must advertise the configured `refs` as `max_num_ref_frames`, a
+/// level whose DPB fits that many pictures (H.264 A.3.1) and, when VUI is
+/// present, a `max_dec_frame_buffering` covering them. Every stream must
+/// decode in both decoders.
+#[test]
+fn sps_signals_refs_and_a_level_that_fits_the_dpb() {
+    use oxmpeg_codec_h264::nal::{NalUnitType, split_annex_b};
+    use oxmpeg_codec_h264::sps::parse_sps;
+    use oxmpeg_codec_h264::tables::LEVEL_MAX_DPB_MBS;
+
+    let (width, height) = (64, 48);
+    let frames = moving_clip(width, height, 6);
+    for refs in [1u32, 2, 4] {
+        let refs_str = refs.to_string();
+        let options = [("qp", "26"), ("refs", refs_str.as_str())];
+        let mut enc = H264Encoder::new(&builder_with(width, height, &options)).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let nalus = split_annex_b(&packets[0]);
+        let sps_nal = nalus
+            .iter()
+            .find(|nal| nal.nal_type == NalUnitType::Sps)
+            .expect("the IDR packet carries the SPS");
+        let sps = parse_sps(&sps_nal.data).unwrap();
+        assert_eq!(
+            sps.max_num_ref_frames, refs,
+            "refs {refs}: max_num_ref_frames"
+        );
+        let frame_mbs = sps.mb_width * sps.mb_height;
+        let max_dpb_mbs = LEVEL_MAX_DPB_MBS
+            .iter()
+            .find(|(level, _)| *level == u32::from(sps.level_idc))
+            .map(|(_, mbs)| *mbs)
+            .expect("the encoder signals a known level");
+        assert!(
+            frame_mbs * refs <= max_dpb_mbs,
+            "refs {refs}: level {} allows {max_dpb_mbs} DPB MBs, need {}",
+            sps.level_idc,
+            frame_mbs * refs
+        );
+        if sps.vui_parameters_present {
+            assert!(
+                sps.max_dec_frame_buffering >= refs as i32,
+                "refs {refs}: VUI max_dec_frame_buffering {}",
+                sps.max_dec_frame_buffering
+            );
+        }
+
+        let stream = packets.concat();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "refs {refs}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(
+            &stream,
+            width,
+            height,
+            frames.len(),
+            &format!("sps-refs{refs}"),
+        ) else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(ours, ffmpeg, "refs {refs}: decoders disagree");
+    }
+}
