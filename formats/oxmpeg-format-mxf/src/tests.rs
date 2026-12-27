@@ -1126,9 +1126,14 @@ fn seek_indexless_uses_bitrate_byte_fallback() {
     let after = input.read_packet().unwrap();
     assert_eq!(after.stream_index, 0);
     assert_eq!(after.pos, first.pos);
+    // Counter update must match FFmpeg's common post-seek loop: for a video
+    // stream at edit-unit 0 the sample counter is 0, so the first packet's
+    // timestamp matches the initial read.
+    assert_eq!(after.pts, first.pts);
+    assert_eq!(after.dts, first.dts);
 
     // A later timestamp maps to a non-negative byte position; seek must still
-    // succeed (clamped within file) rather than failing.
+    // succeed rather than failing (FFmpeg does not clamp to file_size).
     input.seek(0, 2, SeekFlags::BACKWARD).unwrap();
     let pkt = input.read_packet().unwrap();
     // We landed somewhere valid in the file; packet must belong to a known stream.
@@ -1140,6 +1145,7 @@ fn seek_indexless_bitrate_byte_seek_position() {
     // Directly validates FFmpeg's formula:
     // seconds = av_rescale_q(sample_time, st->time_base, {1,1})
     // seekpos = (bit_rate * seconds) >> 3
+    // FFmpeg does not clamp to file_size; the seek target is passed through.
     let mut demux = MxfDemuxer::new();
     demux.header_read = true;
     demux.bit_rate = 8_000_000; // 8 Mb/s
@@ -1155,7 +1161,7 @@ fn seek_indexless_bitrate_byte_seek_position() {
         media_type: MediaType::Video,
         codec_id: CodecId::Mpeg2video,
         sample_rate: 0,
-        counter: 0,
+        counter: 99,
         ptses: None,
         edit_units_per_packet: 1,
         bytes_per_unit: 0,
@@ -1164,7 +1170,7 @@ fn seek_indexless_bitrate_byte_seek_position() {
     });
 
     let path = tmp_path("oxmpeg_mxf_noindex_bytepos.mxf");
-    std::fs::write(&path, vec![0u8; 128]).unwrap();
+    std::fs::write(&path, vec![0u8; 4_000_000]).unwrap();
     let mut io = BufferedIo::new(Box::new(oxmpeg_format::io::FileIo::open(&path).unwrap()));
 
     // timestamp 50 in 1/25 timebase => 2 seconds; seekpos = (8_000_000 * 2) >> 3 = 2_000_000
@@ -1172,12 +1178,61 @@ fn seek_indexless_bitrate_byte_seek_position() {
         .seek_with_index(&mut io, 0, 50, SeekFlags::BACKWARD)
         .unwrap();
     assert_eq!(io.tell().unwrap(), 2_000_000);
+    // Post-seek counter update (FFmpeg common loop): video track_edit_unit is
+    // the seek sample_time (edit units). For 1/25 tb, timestamp 50 == 50 edit
+    // units and sample_count for video == edit_unit.
+    assert_eq!(demux.tracks[0].counter, 50);
 
     // Negative timestamp clamps to 0 seconds => seekpos 0.
     demux
         .seek_with_index(&mut io, 0, -10, SeekFlags::BACKWARD)
         .unwrap();
     assert_eq!(io.tell().unwrap(), 0);
+    assert_eq!(demux.tracks[0].counter, 0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn seek_indexless_audio_converts_to_edit_units_before_byte_seek() {
+    // FFmpeg converts audio sample_time (st->time_base) to edit units before
+    // the no-index branch, then computes seconds from edit units and updates
+    // all track counters via the common post-seek loop.
+    let mut demux = MxfDemuxer::new();
+    demux.header_read = true;
+    demux.bit_rate = 8_000_000; // 8 Mb/s
+    demux.file_size = 10_000_000;
+    demux.tracks.push(TrackState {
+        active: true,
+        track_number: AUDIO_TRACK_NUMBER,
+        body_sid: 1,
+        index_sid: 0,
+        edit_rate: Rational::new(25, 1),
+        wrapping: Wrapping::Frame,
+        intra_only: false,
+        media_type: MediaType::Audio,
+        codec_id: CodecId::PcmS16le,
+        sample_rate: 48000,
+        counter: 0,
+        ptses: None,
+        edit_units_per_packet: 1,
+        bytes_per_unit: 0,
+        original_duration: 250,
+        stream_time_base: Rational::new(1, 48000),
+    });
+
+    let path = tmp_path("oxmpeg_mxf_noindex_audio_seek.mxf");
+    std::fs::write(&path, vec![0u8; 4_000_000]).unwrap();
+    let mut io = BufferedIo::new(Box::new(oxmpeg_format::io::FileIo::open(&path).unwrap()));
+
+    // 48000 samples @ 1/48000 = 1 second. Converted to edit units: 25.
+    // seconds = 1, seekpos = (8_000_000 * 1) >> 3 = 1_000_000.
+    demux
+        .seek_with_index(&mut io, 0, 48_000, SeekFlags::BACKWARD)
+        .unwrap();
+    assert_eq!(io.tell().unwrap(), 1_000_000);
+    // Counter update uses edit units: compute_sample_count(audio, 25) = 48000.
+    assert_eq!(demux.tracks[0].counter, 48_000);
 
     let _ = std::fs::remove_file(&path);
 }
