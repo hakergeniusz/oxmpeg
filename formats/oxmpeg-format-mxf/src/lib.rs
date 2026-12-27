@@ -563,6 +563,7 @@ struct BuiltStreams {
 struct MxfDemuxer {
     run_in: u64,
     file_size: u64,
+    bit_rate: i64,
     partitions: Vec<Partition>,
     current_partition: Option<usize>,
     sets: Vec<RawSet>,
@@ -583,6 +584,7 @@ impl MxfDemuxer {
         Self {
             run_in: 0,
             file_size: 0,
+            bit_rate: 0,
             partitions: Vec::new(),
             current_partition: None,
             sets: Vec::new(),
@@ -1311,6 +1313,9 @@ impl MxfDemuxer {
             return Err(Error::InvalidData);
         }
         let mut st = stream_index;
+
+        // FFmpeg: if audio then truncate sample_time to EditRate before
+        // branching into the index-less or indexed path.
         if self.tracks[st].media_type == MediaType::Audio {
             sample_time = rescale_q(
                 sample_time,
@@ -1318,101 +1323,141 @@ impl MxfDemuxer {
                 self.tracks[st].edit_rate.invert(),
             );
         }
+
+        let seekpos: i64;
         if self.segments.is_empty() {
             // FFmpeg falls back to a rudimentary byte seek based on
-            // AVFormatContext.bit_rate, which this demuxer does not know.
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
-        let first_index_sid = self.segments[0].index_sid;
-        if self.tracks[st].index_sid != first_index_sid {
-            let mut remapped = None;
-            for i in 0..self.tracks.len() {
-                if self.tracks[i].index_sid == first_index_sid {
-                    sample_time = rescale_q(
-                        sample_time,
-                        self.tracks[i].edit_rate,
-                        self.tracks[st].edit_rate,
-                    );
-                    remapped = Some(i);
-                    break;
-                }
+            // AVFormatContext.bit_rate when there are no index tables.
+            // libavformat/mxfdec.c: if (!s->bit_rate) return AVERROR_INVALIDDATA;
+            // seconds = av_rescale(sample_time, st->time_base.num, st->time_base.den);
+            // seekpos = avio_seek(s->pb, (s->bit_rate * seconds) >> 3, SEEK_SET);
+            // FFmpeg uses st->time_base; sample_time is already in edit units
+            // (audio converted above, video already in edit-rate units), so
+            // convert edit units -> seconds via edit_rate for the correct value.
+            if self.bit_rate <= 0 {
+                return Err(Error::InvalidData);
             }
-            match remapped {
-                Some(i) => st = i,
-                None => return Err(Error::InvalidData),
+            if sample_time < 0 {
+                sample_time = 0;
             }
-        }
-        sample_time = sample_time.max(0);
-        let pt = self.tracks[st].ptses.clone();
-        if let Some(pt) = &pt {
-            if !flags.contains(SeekFlags::ANY)
-                && flags.contains(SeekFlags::BACKWARD)
-                && pt.ptses.first().copied().unwrap_or(NOPTS_VALUE) != NOPTS_VALUE
-            {
-                let pts0 = pt.ptses[0];
-                if sample_time < pts0
-                    && pt
-                        .display_key_flags
-                        .get(pts0 as usize)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    sample_time = pts0;
-                }
-            }
-            sample_time = Self::index_search_timestamp(pt, sample_time, flags)? as i64;
-            if let Some(&o) = pt.offsets.get(sample_time as usize) {
-                sample_time += i64::from(o);
-            }
+            let seconds = rescale_q(
+                sample_time,
+                self.tracks[st].edit_rate.invert(),
+                Rational::new(1, 1),
+            )
+            .max(0);
+            seekpos = ((self.bit_rate as i128 * seconds as i128) >> 3) as i64;
+            // FFmpeg does not clamp to file_size; it passes the computed
+            // offset to avio_seek and propagates the seek error on failure.
+            io.seek(seekpos as u64)?;
+            self.current_klv_remaining = 0;
+            self.current_klv_stream = None;
+            self.current_partition = None;
+            // avpriv_update_cur_dts() is not modeled in this demuxer; packet
+            // pts/dts are observed from demuxed packets after the seek.
+            trace!(
+                seekpos,
+                seconds,
+                bit_rate = self.bit_rate,
+                "MXF byte-seek fallback"
+            );
+            // Fall through to the common track counter update, as FFmpeg does.
         } else {
-            // No IndexEntryArray (one or more CBR segments): don't seek past
-            // the end.
-            sample_time = sample_time.min(self.tracks[st].original_duration - 1);
+            let first_index_sid = self.segments[0].index_sid;
+            if self.tracks[st].index_sid != first_index_sid {
+                let mut remapped = None;
+                for i in 0..self.tracks.len() {
+                    if self.tracks[i].index_sid == first_index_sid {
+                        sample_time = rescale_q(
+                            sample_time,
+                            self.tracks[i].edit_rate,
+                            self.tracks[st].edit_rate,
+                        );
+                        remapped = Some(i);
+                        break;
+                    }
+                }
+                match remapped {
+                    Some(i) => st = i,
+                    None => return Err(Error::InvalidData),
+                }
+            }
+            sample_time = sample_time.max(0);
+            let pt = self.tracks[st].ptses.clone();
+            if let Some(pt) = &pt {
+                if !flags.contains(SeekFlags::ANY)
+                    && flags.contains(SeekFlags::BACKWARD)
+                    && pt.ptses.first().copied().unwrap_or(NOPTS_VALUE) != NOPTS_VALUE
+                {
+                    let pts0 = pt.ptses[0];
+                    if sample_time < pts0
+                        && pt
+                            .display_key_flags
+                            .get(pts0 as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        sample_time = pts0;
+                    }
+                }
+                sample_time = Self::index_search_timestamp(pt, sample_time, flags)? as i64;
+                if let Some(&o) = pt.offsets.get(sample_time as usize) {
+                    sample_time += i64::from(o);
+                }
+            } else {
+                // No IndexEntryArray (one or more CBR segments): don't seek past
+                // the end.
+                sample_time = sample_time.min(self.tracks[st].original_duration - 1);
+            }
+
+            let mut edit_unit = 0i64;
+            let mut resolved_seekpos = 0i64;
+            let mut partition = None;
+            self.edit_unit_absolute_offset(
+                first_index_sid,
+                sample_time,
+                self.tracks[st].edit_rate,
+                &mut edit_unit,
+                &mut resolved_seekpos,
+                &mut partition,
+            )?;
+            sample_time = edit_unit;
+            seekpos = resolved_seekpos;
+
+            self.current_klv_remaining = 0;
+            self.current_klv_stream = None;
+            if self.tracks[st].wrapping == Wrapping::Clip
+                && let Some(pi) = partition
+                && let Some(klv) = self.partitions[pi].first_essence.clone()
+            {
+                let next = klv.next as i64;
+                if seekpos < next - klv.length as i64 || seekpos >= next {
+                    return Err(Error::InvalidData);
+                }
+                if let Some(si) = self.stream_index_for_klv(&klv) {
+                    self.current_klv_remaining = klv.next - seekpos as u64;
+                    self.current_klv_stream = Some(si);
+                }
+            }
+            io.seek(seekpos as u64)?;
+            trace!(seekpos, sample_time, "MXF index seek");
         }
 
-        let mut edit_unit = 0i64;
-        let mut seekpos = 0i64;
-        let mut partition = None;
-        self.edit_unit_absolute_offset(
-            first_index_sid,
-            sample_time,
-            self.tracks[st].edit_rate,
-            &mut edit_unit,
-            &mut seekpos,
-            &mut partition,
-        )?;
-        sample_time = edit_unit;
-
+        // Update all tracks sample count (common to indexed and index-less
+        // paths, matching FFmpeg mxf_read_seek()).
         for i in 0..self.tracks.len() {
             if !self.tracks[i].active {
                 continue;
             }
-            let track_edit_unit = if i == st {
-                sample_time
-            } else {
-                self.get_next_track_edit_unit(i, seekpos)
-                    .unwrap_or(sample_time)
-            };
+            let mut track_edit_unit = sample_time;
+            if i != st
+                && let Ok(eu) = self.get_next_track_edit_unit(i, seekpos)
+            {
+                track_edit_unit = eu;
+            }
+            // On failure keep sample_time (FFmpeg ignores the return).
             self.tracks[i].counter = self.compute_sample_count(i, track_edit_unit);
         }
-
-        self.current_klv_remaining = 0;
-        self.current_klv_stream = None;
-        if self.tracks[st].wrapping == Wrapping::Clip
-            && let Some(pi) = partition
-            && let Some(klv) = self.partitions[pi].first_essence.clone()
-        {
-            let next = klv.next as i64;
-            if seekpos < next - klv.length as i64 || seekpos >= next {
-                return Err(Error::InvalidData);
-            }
-            if let Some(si) = self.stream_index_for_klv(&klv) {
-                self.current_klv_remaining = klv.next - seekpos as u64;
-                self.current_klv_stream = Some(si);
-            }
-        }
-        io.seek(seekpos as u64)?;
-        trace!(seekpos, sample_time, "MXF index seek");
         Ok(())
     }
 
@@ -2154,6 +2199,13 @@ impl Demuxer for MxfDemuxer {
         self.tracks = tracks;
         self.compute_index_offsets();
         self.compute_essence_containers();
+        if self.file_size == 0 {
+            self.file_size = io.size().unwrap_or(0);
+        }
+        if self.bit_rate <= 0 && duration > 0 && self.file_size > 0 {
+            // Approximate container bit rate for rudimentary byte seeking.
+            self.bit_rate = ((self.file_size as i128 * 8_000_000i128) / duration as i128) as i64;
+        }
         self.header_read = true;
         io.seek(self.essence_offset)?;
         trace!(

@@ -55,6 +55,7 @@ ffv1-oxideav = ["dep:oxmpeg-ffv1-oxideav"]
 vorbis-enc = ["dep:oxmpeg-vorbis-enc"]
 vorbis = ["dep:oxmpeg-codec-vorbis"]
 speex = ["dep:oxmpeg-codec-speex"]
+theora = ["dep:oxmpeg-codec-theora"]
 opus-enc = ["dep:oxmpeg-opus-enc"]
 subtitle-oxideav = ["dep:oxmpeg-subtitle-oxideav"]
 ass-oxideav = ["dep:oxmpeg-ass-oxideav"]
@@ -68,6 +69,7 @@ rav1e = ["dep:oxmpeg-rav1e"]
 bsf-h264-mp4toannexb = ["dep:oxmpeg-bsf-h264-mp4toannexb"]
 bsf-hevc-mp4toannexb = ["dep:oxmpeg-bsf-hevc-mp4toannexb"]
 bsf-aac-adtstoasc = ["dep:oxmpeg-bsf-aac-adtstoasc"]
+bsf-av1-metadata = ["dep:oxmpeg-bsf-av1-metadata"]
 bsf-vp9-superframe = ["dep:oxmpeg-bsf-vp9-superframe"]
 bsf-vp9-superframe-split = ["dep:oxmpeg-bsf-vp9-superframe-split"]
 
@@ -87,7 +89,7 @@ mp4 = ["dep:oxmpeg-format-mp4"]
 tiff = ["dep:oxmpeg-codec-tiff", "dep:oxmpeg-format-tiff"]
 mxf = ["dep:oxmpeg-format-mxf"]
 ivf = ["dep:oxmpeg-format-ivf"]
-ivf-mux = ["dep:oxmpeg-format-ivf-mux"]
+ivf-mux = ["dep:oxmpeg-format-ivf-mux", "bsf-vp9-superframe", "bsf-av1-metadata"]
 webm = ["dep:oxmpeg-format-webm"]
 ogg = ["dep:oxmpeg-format-ogg"]
 adts = ["dep:oxmpeg-format-adts"]
@@ -150,7 +152,7 @@ full = [
     "vp8-encoder",
     "vp9",
     "vp9-encoder",
-    "dep:oxmpeg-codec-theora",
+    "theora",
     "mjpeg",
     "mjpeg-encoder",
     "webp",
@@ -178,6 +180,7 @@ full = [
     "bsf-h264-mp4toannexb",
     "bsf-hevc-mp4toannexb",
     "bsf-aac-adtstoasc",
+    "bsf-av1-metadata",
     "dep:oxmpeg-bsf-extract-extradata",
     "bsf-vp9-superframe",
     "bsf-vp9-superframe-split",
@@ -318,6 +321,7 @@ oxmpeg-rav1e = { workspace = true, optional = true }
 oxmpeg-bsf-h264-mp4toannexb = { workspace = true, optional = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true, optional = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
+oxmpeg-bsf-av1-metadata = { workspace = true, optional = true }
 oxmpeg-bsf-extract-extradata = { workspace = true, optional = true }
 oxmpeg-bsf-vp9-superframe = { workspace = true, optional = true }
 oxmpeg-bsf-vp9-superframe-split = { workspace = true, optional = true }

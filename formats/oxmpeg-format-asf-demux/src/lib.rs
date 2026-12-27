@@ -1932,10 +1932,13 @@ impl Demuxer for AsfDemuxer {
                 let rfc1766 =
                     &self.stream_languages[self.streams[i].stream_language_index as usize];
                 if rfc1766.len() > 1 {
-                    // FFmpeg converts the primary tag to ISO 639-2; keep the
-                    // raw RFC 1766 primary tag (DIVERGENCES.md).
-                    let primary = rfc1766[..2].to_string();
-                    st.metadata.set("language", primary);
+                    // FFmpeg converts the RFC 1766 primary tag (first two
+                    // bytes, country code ignored) to ISO 639-2/B and only
+                    // sets the metadata when a conversion exists.
+                    let primary = &rfc1766[..2];
+                    if let Some(language) = tags::rfc1766_to_iso639_2(primary) {
+                        st.metadata.set("language", language);
+                    }
                 }
             }
         }

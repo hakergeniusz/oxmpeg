@@ -16,7 +16,9 @@ use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, ProgramEvent, SeekFlags, Stream, compute_chapters_end,
 };
 use crate::io::{BufferedIo, Interrupt};
-use crate::muxer::{Muxer, apply_filters};
+use crate::muxer::{
+    Muxer, apply_filters, create_bitstream_filters, create_bitstream_filters_with_specs,
+};
 use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
@@ -614,11 +616,29 @@ impl OutputContext {
             muxer.set_programs(programs)?;
         }
         muxer.write_header(&mut io, streams)?;
-        Ok(Self {
+        let mut ctx = Self {
             muxer,
             io,
             bitstream_filters: Vec::new(),
-        })
+        };
+        // Attach the bitstream filters the muxer declares for its first stream,
+        // mirroring FFmpeg's per-stream BSF list built in avformat_write_header()
+        // (e.g. ivf_init attaching vp9_superframe for VP9 and av1_metadata with
+        // td=insert for AV1).
+        if let Some(stream) = streams.first() {
+            let specs = ctx.muxer.bitstream_filter_specs();
+            if !specs.is_empty() {
+                let filters = create_bitstream_filters_with_specs(specs, &stream.codec_params)?;
+                ctx.add_bitstream_filters(0, filters);
+            } else {
+                let names = ctx.muxer.bitstream_filters();
+                if !names.is_empty() {
+                    let filters = create_bitstream_filters(names, &stream.codec_params)?;
+                    ctx.add_bitstream_filters(0, filters);
+                }
+            }
+        }
+        Ok(ctx)
     }
 
     /// Forward a single muxer option to the underlying muxer. Only effective

@@ -522,7 +522,10 @@ fn m10_pce_5_1_side() {
         "PCE bytes at the start of the first frame"
     );
 
-    let adts = mux(&packets, &layout, Some(&extradata));
+    // Packets already carry the in-band PCE; passing extradata too would make
+    // the mux (FFmpeg-parity) prepend it again, producing a duplicate PCE on
+    // the first frame that ffmpeg rejects.
+    let adts = mux(&packets, &layout, None);
     let aac_path = artifact("m10_5_1_side.aac");
     std::fs::File::create(&aac_path)
         .unwrap()
