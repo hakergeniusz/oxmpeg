@@ -609,7 +609,7 @@ fn rejects_non_tiff() {
 }
 
 #[test]
-fn rejects_planar2_tiled_and_fax() {
+fn rejects_planar2_and_tiled() {
     let planar = Builder::new(true)
         .tag(0x100, SHORT, vec![1])
         .tag(0x101, SHORT, vec![1])
@@ -637,9 +637,24 @@ fn rejects_planar2_tiled_and_fax() {
         .strips(vec![vec![0]])
         .build();
     assert!(decode_tiff(&tiled).is_err());
+}
 
-    let fax = image(true, 1, 1, &[1], 0, 3, &[0]);
-    assert!(decode_tiff(&fax).is_err());
+#[test]
+fn g4_decodes_white_line() {
+    // A single all-white Group 4 line is the V0 code "1". The fax decoder
+    // writes 0 for white; photometric white-is-zero then inverts it into the
+    // MonoBlack convention.
+    let file = image(true, 8, 1, &[1], 0, 4, &[0b1000_0000]);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::MonoBlack);
+    assert_eq!(row(v, 0, 1), &[0xFF]);
+
+    // Black-is-zero leaves the decoded bits untouched.
+    let file = image(true, 8, 1, &[1], 1, 4, &[0b1000_0000]);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(row(v, 0, 1), &[0x00]);
 }
 
 #[test]
@@ -680,4 +695,260 @@ fn missing_strip_data_is_an_error() {
         .expect("StripOffsets entry");
     file[pos + 8..pos + 12].fill(0);
     assert!(decode_tiff(&file).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// YCbCr and separated (CMYK) photometrics
+// ---------------------------------------------------------------------------
+
+/// YCbCr image: width/height, subsampling, one strip per payload.
+fn ycbcr(le: bool, width: u32, height: u32, subsampling: (u32, u32), payload: &[u8]) -> Vec<u8> {
+    ycbcr_strips(
+        le,
+        width,
+        height,
+        subsampling,
+        height,
+        vec![payload.to_vec()],
+    )
+}
+
+/// YCbCr image with an explicit RowsPerStrip and strip list.
+fn ycbcr_strips(
+    le: bool,
+    width: u32,
+    height: u32,
+    subsampling: (u32, u32),
+    rps: u32,
+    strips: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    Builder::new(le)
+        .tag(0x100, SHORT, vec![width])
+        .tag(0x101, SHORT, vec![height])
+        .tag(0x102, SHORT, vec![8, 8, 8])
+        .tag(0x103, SHORT, vec![1])
+        .tag(0x106, SHORT, vec![6])
+        .tag(0x115, SHORT, vec![3])
+        .tag(0x116, SHORT, vec![rps])
+        .tag(0x212, SHORT, vec![subsampling.0, subsampling.1])
+        .strips(strips)
+        .build()
+}
+
+#[test]
+fn ycbcr_444_splits_planes() {
+    // Two 4:4:4 blocks per row: Y then U then V for each block.
+    let payload = [
+        10, 100, 150, 20, 110, 160, // row 0
+        30, 120, 170, 40, 130, 180, // row 1
+    ];
+    for le in [true, false] {
+        let file = ycbcr(le, 2, 2, (1, 1), &payload);
+        let frame = decode(&file);
+        let v = video(&frame);
+        assert_eq!(v.format, PixelFormat::Yuv444p);
+        assert_eq!(plane(v, 0), &[10, 20, 30, 40]);
+        assert_eq!(plane(v, 1), &[100, 110, 120, 130]);
+        assert_eq!(plane(v, 2), &[150, 160, 170, 180]);
+    }
+}
+
+#[test]
+fn ycbcr_422_subsamples_horizontally() {
+    // 4x2, one block per row covers two luma columns at 4:2:2.
+    let payload = [
+        10, 11, 100, 150, // row 0
+        20, 21, 101, 151, // row 1
+    ];
+    let file = ycbcr(true, 2, 2, (2, 1), &payload);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Yuv422p);
+    assert_eq!(plane(v, 0), &[10, 11, 20, 21]);
+    assert_eq!(plane(v, 1), &[100, 101]);
+    assert_eq!(plane(v, 2), &[150, 151]);
+}
+
+#[test]
+fn ycbcr_420_subsamples_both_ways() {
+    // 4x2, blocks of 2x2: four Y samples, then U and V, per block.
+    let payload = [
+        1, 2, 5, 6, 100, 150, // block (0,0): rows 0..1, cols 0..1
+        3, 4, 7, 8, 101, 151, // block (1,0): rows 0..1, cols 2..3
+    ];
+    let file = ycbcr(true, 4, 2, (2, 2), &payload);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Yuv420p);
+    assert_eq!(plane(v, 0), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(plane(v, 1), &[100, 101]);
+    assert_eq!(plane(v, 2), &[150, 151]);
+}
+
+#[test]
+fn ycbcr_subsampling_tails_are_clamped() {
+    // 3x3 at 4:2:0 with RowsPerStrip 2: the last block column and row must
+    // clamp instead of overflowing the planes. Expected values follow
+    // FFmpeg's unpack_yuv exactly, including the re-writes caused by
+    // clamping onto the last row/column.
+    let strip0 = [
+        1, 2, 3, 4, 100, 150, // block (0,0)
+        5, 6, 7, 8, 101, 151, // block (1,0)
+    ];
+    let strip1 = [
+        9, 10, 11, 12, 102, 152, // block (0,1)
+        13, 14, 15, 16, 103, 153, // block (1,1)
+    ];
+    let file = ycbcr_strips(
+        true,
+        3,
+        3,
+        (2, 2),
+        2,
+        vec![strip0.to_vec(), strip1.to_vec()],
+    );
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Yuv420p);
+    assert_eq!(v.planes[0].linesize, 3);
+    assert_eq!(v.planes[1].linesize, 2);
+    assert_eq!(plane(v, 0), &[1, 2, 6, 3, 4, 8, 11, 12, 16]);
+    assert_eq!(plane(v, 1), &[100, 101, 102, 103]);
+    assert_eq!(plane(v, 2), &[150, 151, 152, 153]);
+}
+
+#[test]
+fn ycbcr_requires_yuv_layout() {
+    // 8-bit gray with YCbCr photometric: FFmpeg rejects the YCbCr variant.
+    let file = image(true, 1, 1, &[8], 6, 1, &[0]);
+    let err = decode_tiff(&file).unwrap_err();
+    assert!(format!("{err}").contains("YCbCr"), "{err}");
+}
+
+#[test]
+fn ycbcr_rejects_unknown_subsampling() {
+    let file = ycbcr(true, 1, 1, (8, 1), &[0; 3]);
+    assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn ycbcr_rejects_zero_width() {
+    // width == 0 must not underflow `(width - 1) / sub0 + 1`.
+    let file = ycbcr(true, 0, 1, (1, 1), &[]);
+    assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn ycbcr_rejects_zero_height() {
+    // height == 0 is rejected before any plane indexing.
+    let file = ycbcr(true, 1, 0, (1, 1), &[]);
+    assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn fax_rejects_zero_width() {
+    // width == 0 must not underflow the offset/size math in unpack_fax.
+    let file = image(true, 0, 1, &[1], 0, 2, &[]);
+    assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn fax_rejects_zero_height() {
+    let file = image(true, 1, 0, &[1], 0, 2, &[]);
+    assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn g4_malformed_data_is_rejected() {
+    // Malformed G4 data must be reported as an error, not silently replaced
+    // with the reference line. FFmpeg's ff_ccitt_unpack returns an error on
+    // 2D decode failure.
+    let mut dst = [0u8; 2];
+    let err = crate::faxcompr::ccitt_unpack(&mut dst, 8, 1, 1, &[], 4, 0).unwrap_err();
+    assert!(format!("{err}").contains("fax line past end of data"));
+}
+
+#[test]
+fn cmyk_expands_to_rgb0() {
+    // FFmpeg's expansion: k = 255 - K; c = (255 - C) * k; out = c * 257 >> 16.
+    let payload = [10, 20, 30, 40, 0, 0, 0, 0];
+    let file = image(true, 2, 1, &[8, 8, 8, 8], 5, 1, &payload);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Rgbx);
+    assert_eq!(row(v, 0, 8), &[206, 198, 189, 255, 254, 254, 254, 255]);
+}
+
+#[test]
+fn cmyka_expands_to_rgba() {
+    // Five components unpack through a temporary 5-byte buffer; alpha is
+    // copied verbatim.
+    let payload = [10, 20, 30, 40, 50];
+    let file = image(true, 1, 1, &[8, 8, 8, 8, 8], 5, 1, &payload);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Rgba);
+    assert_eq!(row(v, 0, 4), &[206, 198, 189, 50]);
+}
+
+#[test]
+fn cmyk16_be_expands_to_rgba64be() {
+    let mut payload = Vec::new();
+    for v in [1000u16, 2000, 3000, 4000] {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    let file = image(false, 1, 1, &[16, 16, 16, 16], 5, 1, &payload);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Rgba64be);
+    let expected: Vec<u8> = [60596u16, 59657, 58718, 65535]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect();
+    assert_eq!(row(v, 0, 8), &expected[..]);
+}
+
+#[test]
+fn g3_2d_t4_options_are_honored() {
+    // G3 2D is selected by T4Options bit 0. The option must be applied
+    // regardless of IFD tag parse order (Compression vs T4Options).
+    // Payload is a G3 2D all-white 8px line: tag bit 0 (2D) + V0 (1).
+    let file = Builder::new(true)
+        .tag(0x100, SHORT, vec![8]) // Width
+        .tag(0x101, SHORT, vec![1]) // Height
+        .tag(0x102, SHORT, vec![1]) // BitsPerSample
+        .tag(0x103, SHORT, vec![3]) // Compression = G3
+        .tag(0x106, SHORT, vec![0]) // Photometric = WhiteIsZero
+        .tag(0x115, SHORT, vec![1]) // SamplesPerPixel
+        .tag(0x116, SHORT, vec![1]) // RowsPerStrip
+        .tag(0x124, LONG, vec![1]) // T4Options: 2D
+        .strips(vec![vec![0b0100_0000]])
+        .build();
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(row(v, 0, 1), &[0xFF]);
+}
+
+#[test]
+fn ycbcr_last_strip_block_rows_beyond_image_are_clamped() {
+    // width=2,height=3, subsampling 2x2, RowsPerStrip=2. The last strip has
+    // 1 image line but the 2-row block carries 2 luma rows; out-of-image
+    // samples must be clamped to the image edge (FFmpeg-compatible) and must
+    // not panic/OOB.
+    // Block layout (sub0=2,sub1=2): Y(j=0,k=0),Y(j=0,k=1), Y(j=1,k=0),Y(j=1,k=1), U, V.
+    let strip0 = vec![
+        10, 11, // row 0
+        20, 21, // row 1
+        128, 128,
+    ];
+    let strip1 = vec![
+        30, 31, // row 2 (inside image, last row)
+        99, 99, // row 3 (beyond image) clamps onto row 2
+        128, 128,
+    ];
+    let file = ycbcr_strips(true, 2, 3, (2, 2), 2, vec![strip0, strip1]);
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Yuv420p);
+    assert_eq!(plane(v, 0), &[10, 11, 20, 21, 99, 99]);
 }
