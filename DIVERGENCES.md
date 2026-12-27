@@ -120,6 +120,21 @@ the final packet is no longer dropped: `silk-lbrr-mono.mka` decodes to
 43278 samples (was 42888), matching FFmpeg's count, with the 570-sample
 tail trimmed.
 
+Pre-skip: rusty-opus's measured encoder lookahead is mode-dependent -
+exactly 120 samples for CELT-only packets and ~340 for SILK/hybrid - while
+libopus measures 311-312 in every mode (it buffers `Fs/250` samples for
+SILK even in CELT-only frames). No single OpusHead pre-skip can match both,
+so the adapter declares 120 for CELT-targeted applications (restricted low
+delay and general audio) and libopus's 312 for voice. Container end
+trimming keeps the decoded length exact; only the waveform alignment can
+shift by up to ~220 samples.
+
+The Ogg decoder now consumes the demuxer's `SkipSamples` side data (start
+trim from OpusHead, end trim from the EOS granule) instead of only the
+ID-header pre-skip, and the Ogg muxer writes `granule = pts + duration +
+pre_skip` for Opus like `oggenc.c`, so encode -> mux -> demux -> decode
+returns exactly the input sample count.
+
 ### Vorbis floating-point precision
 
 **FFmpeg**: Internal Vorbis decoder compiled with platform-specific float

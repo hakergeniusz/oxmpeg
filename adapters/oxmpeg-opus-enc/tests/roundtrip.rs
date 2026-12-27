@@ -390,15 +390,16 @@ fn dtx_silence_emits_toc_only_packets() {
 }
 
 /// Application::Audio runs the SILK/CELT/hybrid mode decision. At 16 kbps the
-/// decision picks hybrid for this tone, the OpusHead pre-skip is 312
-/// (Fs/400 + Fs/250) and the stream still decodes through our decoder.
+/// decision picks hybrid for this tone, yet the OpusHead declares the CELT
+/// pre-skip (120): rusty-opus's lookahead is mode-dependent (see
+/// DIVERGENCES.md), and the stream still decodes through our decoder.
 #[test]
-fn audio_application_roundtrip_uses_312_pre_skip() {
+fn audio_application_roundtrip_uses_celt_pre_skip() {
     let source = sine(RATE as usize);
     let (extradata, packets) = encode(&source, 1, 16_000, &[("application", "audio")]);
     assert_eq!(
         u16::from_le_bytes([extradata[10], extradata[11]]),
-        312,
+        120,
         "audio application pre-skip"
     );
 
@@ -410,7 +411,7 @@ fn audio_application_roundtrip_uses_312_pre_skip() {
     assert!(hybrid > 0, "the mode decision never left CELT");
 
     let decoded = decode(&extradata, 1, &packets);
-    assert_eq!(decoded.len(), 51 * FRAME_SIZE - 312);
+    assert_eq!(decoded.len(), 51 * FRAME_SIZE - 120);
     assert!(rms(&decoded) > 0.2, "decoded RMS {} too low", rms(&decoded));
 }
 
@@ -474,8 +475,24 @@ fn frame_sizes_have_exact_sample_counts() {
             "packet count at {frame_size}"
         );
         for (i, pkt) in packets.iter().enumerate() {
-            assert_eq!(pkt.pts, (i * frame_size) as i64, "pts at {frame_size}");
-            assert_eq!(pkt.duration, frame_size as i64, "duration at {frame_size}");
+            // PTS follows FFmpeg's audio_frame_queue: the stream starts at
+            // -pre_skip so decoded position 0 lines up after trimming.
+            assert_eq!(
+                pkt.pts,
+                (i * frame_size) as i64 - 120,
+                "pts at {frame_size}"
+            );
+            // The final packet ends at input + pre-skip (FFmpeg's
+            // audio_frame_queue), so it can be shorter than a full frame.
+            let expected_duration = if i + 1 == packets.len() {
+                (n + 120) - i * frame_size
+            } else {
+                frame_size
+            };
+            assert_eq!(
+                pkt.duration, expected_duration as i64,
+                "duration at {frame_size}"
+            );
         }
         let decoded = decode(&extradata, 1, &packets);
         assert_eq!(decoded.len(), packets.len() * frame_size - 120);

@@ -373,10 +373,24 @@ fn opus_headers_and_granule() {
     assert_eq!(pages[1].flags, 0);
     assert_eq!(packets_in_page(&pages[1]), vec![opus_tags()]);
     assert_eq!(pages[2].flags, PAGE_FLAG_EOS);
-    // granule = pts + duration (decoded sample count): the OpusHead pre-skip
-    // is part of the decoded stream and is only added to the final granule.
-    assert_eq!(pages[2].granule, 1024);
+    // granule = pts + duration + pre-skip, FFmpeg's oggenc formula: the
+    // packet timeline starts at -pre-skip, while the granule counts decoded
+    // samples including the codec delay.
+    assert_eq!(pages[2].granule, 1024 + 312);
     assert_eq!(packets_in_page(&pages[2]), vec![packet]);
+}
+
+#[test]
+fn opus_pre_skip_is_not_rescaled_by_declared_input_rate() {
+    // RFC 7845: pre-skip is in 48 kHz samples even when OpusHead's input-rate
+    // field declares another rate (44.1 kHz here); it must not be rescaled.
+    let mut extradata = opus_head();
+    extradata[12..16].copy_from_slice(&44_100u32.to_le_bytes());
+    extradata.extend_from_slice(&opus_tags());
+    let packet = vec![0x78, 0x00, 0x00];
+    let bytes = write_ogg(CodecId::Opus, extradata, 48_000, &[packet], 7);
+    let pages = parse_pages(&bytes);
+    assert_eq!(pages[2].granule, 1024 + 312);
 }
 
 #[test]

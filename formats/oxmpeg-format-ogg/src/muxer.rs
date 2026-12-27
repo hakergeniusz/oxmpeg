@@ -151,18 +151,19 @@ impl StreamState {
     /// Update the granule position for a packet.
     ///
     /// FFmpeg's `ogg_write_packet_internal()` uses
-    /// `granule = pkt->pts + pkt->duration` (rescaled into granule units):
-    /// the granule counts decoded samples, including the codec delay at the
-    /// start, so the Opus pre-skip is *not* added here (measured against
-    /// `ffmpeg -c:a libopus`: a 2 s file has data page granules 48000 and
-    /// 96000). Only when the packet carries no PTS does it fall back to
-    /// accumulating decoded durations. The pre-skip is added once to the
-    /// final page granule in `write_trailer`.
+    /// `granule = pkt->pts + pkt->duration` (rescaled into granule units),
+    /// plus the Opus pre-skip: the granule counts decoded samples including
+    /// the codec delay at the start, while the packet timeline starts at
+    /// `-pre_skip` (FFmpeg's `audio_frame_queue`). Only when the packet
+    /// carries no PTS does it fall back to accumulating decoded durations.
     fn advance_granule(&mut self, data: &[u8], packet: &Packet) {
         if packet.pts != i64::MIN {
             let rate = Rational::new(1, self.granule_rate as i32);
             let end = packet.pts.wrapping_add(packet.duration.max(0));
-            let granule = rescale_q(end, self.time_base, rate);
+            let mut granule = rescale_q(end, self.time_base, rate);
+            if self.codec == OggAudioCodec::Opus {
+                granule = granule.saturating_add(self.pre_skip);
+            }
             if self.page_start.is_none() {
                 self.page_start = Some(rescale_q(packet.pts, self.time_base, rate));
             }
@@ -345,22 +346,14 @@ impl Muxer for OggMuxer {
                         headers[1] = with_chapter_comments(&headers[1], 8, &self.chapters)?;
                     }
                     // FFmpeg adds the codec's initial padding (the OpusHead
-                    // pre-skip, rescaled from the input rate to the 48 kHz
-                    // granule clock) to every packet's granule position.
+                    // pre-skip, in the 48 kHz granule clock) to every packet's
+                    // granule position. RFC 7845 defines pre-skip in 48 kHz
+                    // samples regardless of the input rate the header
+                    // declares, so it is used as-is, like oggenc.c does.
                     let pre_skip = headers[0]
                         .get(10..12)
                         .map(|b| u16::from_le_bytes([b[0], b[1]]) as i64)
                         .unwrap_or(0);
-                    let sample_rate = if params.sample_rate > 0 {
-                        params.sample_rate
-                    } else {
-                        48_000
-                    };
-                    let pre_skip = rescale_q(
-                        pre_skip,
-                        Rational::new(1, sample_rate as i32),
-                        Rational::new(1, 48_000),
-                    );
                     (OggAudioCodec::Opus, headers, 48_000, None, pre_skip, 0)
                 }
                 CodecId::Flac => {
