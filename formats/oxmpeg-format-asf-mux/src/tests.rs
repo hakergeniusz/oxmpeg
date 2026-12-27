@@ -643,3 +643,156 @@ fn creation_time_metadata_present_unix_timestamp() {
     assert_eq!(read_file_properties_creation_time(&bytes), expected);
     let _ = std::fs::remove_file(&path);
 }
+
+fn find_guid(bytes: &[u8], guid: &Guid) -> Option<usize> {
+    bytes.windows(16).position(|w| w == guid)
+}
+
+fn read_u32le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn read_u64le(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+fn header_extension_data_len(bytes: &[u8]) -> Option<u32> {
+    let off = find_guid(bytes, &super::ASF_HEAD1_GUID)?;
+    // object body starts at off+24: head2_guid(16) + reserved(2) + ext_data_len(4)
+    Some(read_u32le(bytes, off + 24 + 16 + 2))
+}
+
+fn header_extension_objects(bytes: &[u8]) -> Vec<Guid> {
+    let off = match find_guid(bytes, &super::ASF_HEAD1_GUID) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let ext_len = read_u32le(bytes, off + 24 + 16 + 2) as usize;
+    let mut pos = off + 24 + 16 + 2 + 4;
+    let end = pos + ext_len;
+    let mut out = Vec::new();
+    while pos + 24 <= end && pos + 24 <= bytes.len() {
+        let mut guid = [0u8; 16];
+        guid.copy_from_slice(&bytes[pos..pos + 16]);
+        let size = read_u64le(bytes, pos + 16) as usize;
+        if size < 24 || pos + size > bytes.len() {
+            break;
+        }
+        out.push(guid);
+        pos += size;
+    }
+    out
+}
+
+fn audio_stream(language: &str) -> Stream {
+    let mut st = pcm_stream();
+    st.metadata.set("language", language);
+    st
+}
+
+#[test]
+fn header_extension_empty_when_no_languages_or_sar() {
+    let path = temp_path("ext_empty.asf");
+    {
+        let mut out =
+            OutputContext::create(path.to_str().unwrap(), "asf", &[pcm_stream()]).unwrap();
+        let mut pkt = Packet::new();
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 40;
+        pkt.flags = PacketFlags::KEY;
+        pkt.data = Buffer::from_slice(&[0u8; 640]);
+        out.write_packet(&pkt).unwrap();
+        out.finish().unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(header_extension_data_len(&bytes), Some(0));
+    assert!(header_extension_objects(&bytes).is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn language_list_and_stream_language_index_roundtrip() {
+    let path = temp_path("lang.asf");
+    let mut s0 = audio_stream("en");
+    s0.index = 0;
+    let mut s1 = audio_stream("fr");
+    s1.index = 1;
+    // keep distinct stream params
+    s1.codec_params.bit_rate = 128_000;
+    {
+        let mut out =
+            OutputContext::create(path.to_str().unwrap(), "asf", &[s0.clone(), s1.clone()])
+                .unwrap();
+        for si in 0..2u32 {
+            let mut pkt = Packet::new();
+            pkt.stream_index = si as usize;
+            pkt.pts = 0;
+            pkt.dts = 0;
+            pkt.duration = 40;
+            pkt.flags = PacketFlags::KEY;
+            pkt.data = Buffer::from_slice(&[0u8; 640]);
+            out.write_packet(&pkt).unwrap();
+        }
+        out.finish().unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let objs = header_extension_objects(&bytes);
+    assert!(objs.contains(&super::ASF_LANGUAGE_GUID));
+    assert!(objs.contains(&super::ASF_EXT_STREAM_HEADER));
+    assert!(objs.contains(&super::ASF_GROUP_MUTUAL_EXCLUSION_OBJECT));
+
+    let ictx = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(ictx.streams.len(), 2);
+    assert_eq!(ictx.stream(0).unwrap().metadata.get("language"), Some("en"));
+    assert_eq!(ictx.stream(1).unwrap().metadata.get("language"), Some("fr"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn aspect_ratio_metadata_written_for_video_sar() {
+    let path = temp_path("sar.asf");
+    let mut video = mjpeg_stream();
+    video.sample_aspect_ratio = Rational::new(16, 9);
+    let frame = mjpeg_frame(64, 48);
+    let mut pkt = Packet::new();
+    pkt.stream_index = 0;
+    pkt.pts = 0;
+    pkt.dts = 0;
+    pkt.duration = 40;
+    pkt.flags = PacketFlags::KEY;
+    pkt.data = Buffer::from_slice(&frame);
+    mux(&path, &video, &[pkt]);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let objs = header_extension_objects(&bytes);
+    assert!(objs.contains(&super::ASF_METADATA_HEADER));
+    let needle_x: Vec<u8> = "AspectRatioX"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let needle_y: Vec<u8> = "AspectRatioY"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    assert!(
+        bytes
+            .windows(needle_x.len())
+            .any(|w| w == needle_x.as_slice())
+    );
+    assert!(
+        bytes
+            .windows(needle_y.len())
+            .any(|w| w == needle_y.as_slice())
+    );
+
+    // Demuxer must accept the file (it consumes AspectRatioX/Y records).
+    let ictx = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(ictx.streams.len(), 1);
+    assert_eq!(
+        ictx.stream(0).unwrap().codec_params.codec_id,
+        CodecId::Mjpeg
+    );
+    let _ = std::fs::remove_file(&path);
+}

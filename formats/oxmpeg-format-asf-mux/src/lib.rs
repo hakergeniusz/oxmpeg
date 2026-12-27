@@ -63,9 +63,11 @@ use tracing::trace;
 
 use guid::{
     ASF_AUDIO_CONCEAL_SPREAD, ASF_AUDIO_STREAM, ASF_CODEC_COMMENT_HEADER,
-    ASF_CODEC_COMMENT1_HEADER, ASF_COMMENT_HEADER, ASF_DATA_HEADER, ASF_EXTENDED_CONTENT_HEADER,
-    ASF_FILE_HEADER, ASF_HEAD1_GUID, ASF_HEAD2_GUID, ASF_HEADER, ASF_MY_GUID,
-    ASF_SIMPLE_INDEX_HEADER, ASF_STREAM_HEADER, ASF_VIDEO_CONCEAL_NONE, ASF_VIDEO_STREAM, Guid,
+    ASF_CODEC_COMMENT1_HEADER, ASF_COMMENT_HEADER, ASF_DATA_HEADER, ASF_EXT_STREAM_HEADER,
+    ASF_EXTENDED_CONTENT_HEADER, ASF_FILE_HEADER, ASF_GROUP_MUTUAL_EXCLUSION_OBJECT,
+    ASF_HEAD1_GUID, ASF_HEAD2_GUID, ASF_HEADER, ASF_LANGUAGE_GUID, ASF_METADATA_HEADER,
+    ASF_MUTEX_LANGUAGE, ASF_MY_GUID, ASF_SIMPLE_INDEX_HEADER, ASF_STREAM_HEADER,
+    ASF_VIDEO_CONCEAL_NONE, ASF_VIDEO_STREAM, Guid,
 };
 
 // ---------------------------------------------------------------------------
@@ -467,6 +469,66 @@ fn codec_description(codec: CodecId) -> Option<&'static str> {
     }
 }
 
+/// Normalize a language tag to an ISO 639-1 2-letter code, matching FFmpeg's
+/// `ff_convert_lang_to(..., AV_LANG_ISO639_1)` behavior for the common cases.
+fn iso6391_lang(value: &str) -> Option<String> {
+    let primary = value.split(['-', '_']).next().unwrap_or(value).trim();
+    if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(primary.to_ascii_lowercase());
+    }
+    let two = match primary.to_ascii_lowercase().as_str() {
+        "eng" => "en",
+        "ger" | "deu" => "de",
+        "fre" | "fra" => "fr",
+        "spa" => "es",
+        "ita" => "it",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "rus" => "ru",
+        "chi" | "zho" => "zh",
+        "por" => "pt",
+        "pol" => "pl",
+        "dut" | "nld" => "nl",
+        "swe" => "sv",
+        "nor" | "nob" | "nno" => "no",
+        "dan" => "da",
+        "fin" => "fi",
+        "cze" | "ces" => "cs",
+        "hun" => "hu",
+        "rum" | "ron" => "ro",
+        "ukr" => "uk",
+        "ara" => "ar",
+        "heb" => "he",
+        "tur" => "tr",
+        "gre" | "ell" => "el",
+        _ => return None,
+    };
+    Some(two.to_owned())
+}
+
+fn stream_language_index(streams: &[Stream]) -> (Vec<Option<usize>>, Vec<String>) {
+    let mut languages: Vec<String> = Vec::new();
+    let mut indices: Vec<Option<usize>> = Vec::with_capacity(streams.len());
+    for st in streams {
+        let idx = st
+            .metadata
+            .get("language")
+            .and_then(iso6391_lang)
+            .and_then(|iso| {
+                if let Some(pos) = languages.iter().position(|l| l == &iso) {
+                    Some(pos)
+                } else if languages.len() < 128 {
+                    languages.push(iso);
+                    Some(languages.len() - 1)
+                } else {
+                    None
+                }
+            });
+        indices.push(idx);
+    }
+    (indices, languages)
+}
+
 /// Write one Stream Properties Object.
 fn write_stream_properties(io: &mut BufferedIo, stream: &Stream, stream_number: u16) -> Result<()> {
     let par = &stream.codec_params;
@@ -835,11 +897,120 @@ impl AsfMuxer {
         })?;
         end_header(io, hpos)?;
 
-        // Header Extension Object (empty; no language list or aspect ratios).
+        // Header Extension Object.
+        let (lang_indices, languages) = stream_language_index(&self.header_streams);
+        let has_aspect_ratio = self
+            .header_streams
+            .iter()
+            .filter(|s| {
+                s.codec_params.media_type == MediaType::Video
+                    && s.sample_aspect_ratio.num > 0
+                    && s.sample_aspect_ratio.den > 0
+            })
+            .count();
+
         let hpos = put_header(io, &ASF_HEAD1_GUID)?;
         io.write_bytes(&ASF_HEAD2_GUID)?;
         io.write_u16le(6)?; // reserved
-        io.write_u32le(0)?; // extension data length
+        io.write_u32le(0)?; // extension data length, patched below
+
+        if !languages.is_empty() {
+            let hpos2 = put_header(io, &ASF_LANGUAGE_GUID)?;
+            io.write_u16le(languages.len() as u16)?;
+            for lang in &languages {
+                let data = utf16le(lang);
+                if data.len() > u8::MAX as usize {
+                    return Err(Error::InvalidArgument);
+                }
+                io.write_u8(data.len() as u8)?;
+                io.write_bytes(&data)?;
+            }
+            end_header(io, hpos2)?;
+
+            let mut audio_language_counts = vec![0u16; languages.len()];
+            for (i, st) in self.header_streams.iter().enumerate() {
+                if st.codec_params.media_type == MediaType::Audio
+                    && let Some(li) = lang_indices[i]
+                {
+                    audio_language_counts[li] += 1;
+                }
+            }
+            let nb_audio_languages = audio_language_counts.iter().filter(|&&c| c > 0).count();
+            if nb_audio_languages > 1 {
+                let hpos2 = put_header(io, &ASF_GROUP_MUTUAL_EXCLUSION_OBJECT)?;
+                io.write_bytes(&ASF_MUTEX_LANGUAGE)?;
+                io.write_u16le(nb_audio_languages as u16)?;
+                for (li, &count) in audio_language_counts.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    io.write_u16le(count)?;
+                    for (n, st) in self.header_streams.iter().enumerate() {
+                        if lang_indices[n] == Some(li)
+                            && st.codec_params.media_type == MediaType::Audio
+                        {
+                            io.write_u16le(n as u16 + 1)?;
+                        }
+                    }
+                }
+                end_header(io, hpos2)?;
+            }
+
+            let seekable = io.is_seekable();
+            for (n, st) in self.header_streams.iter().enumerate() {
+                let Some(lang_idx) = lang_indices[n] else {
+                    continue;
+                };
+                let es_pos = put_header(io, &ASF_EXT_STREAM_HEADER)?;
+                io.write_u64le(0)?; // start time
+                io.write_u64le(0)?; // end time
+                let br = st.codec_params.bit_rate.max(0) as u32;
+                io.write_u32le(br)?; // data bitrate bps
+                io.write_u32le(5000)?; // buffer size ms
+                io.write_u32le(0)?; // initial buffer fullness
+                io.write_u32le(br)?; // peak data bitrate
+                io.write_u32le(5000)?; // maximum buffer size ms
+                io.write_u32le(0)?; // max initial buffer fullness
+                io.write_u32le(0)?; // max object size
+                io.write_u32le(u32::from(seekable) << 1)?; // flags
+                io.write_u16le(n as u16 + 1)?; // stream number
+                io.write_u16le(lang_idx as u16)?; // language id index
+                io.write_u64le(0)?; // avg time per frame
+                io.write_u16le(0)?; // stream name count
+                io.write_u16le(0)?; // payload extension system count
+                end_header(io, es_pos)?;
+            }
+        }
+
+        if has_aspect_ratio > 0 {
+            let hpos2 = put_header(io, &ASF_METADATA_HEADER)?;
+            io.write_u16le((2 * has_aspect_ratio) as u16)?;
+            for (n, st) in self.header_streams.iter().enumerate() {
+                if st.codec_params.media_type != MediaType::Video {
+                    continue;
+                }
+                let sar = st.sample_aspect_ratio;
+                if sar.num <= 0 || sar.den <= 0 {
+                    continue;
+                }
+                for (name, value) in [("AspectRatioX", sar.num), ("AspectRatioY", sar.den)] {
+                    io.write_u16le(0)?; // lang list index
+                    io.write_u16le(n as u16 + 1)?; // stream number
+                    let name_bytes = utf16le(name);
+                    io.write_u16le(name_bytes.len() as u16)?; // name_len
+                    io.write_u16le(3)?; // value_type = DWORD
+                    io.write_u32le(4)?; // value_len
+                    io.write_bytes(&name_bytes)?;
+                    io.write_u32le(value as u32)?;
+                }
+            }
+            end_header(io, hpos2)?;
+        }
+
+        let pos1 = io.tell()?;
+        io.seek(hpos + 42)?;
+        io.write_u32le((pos1 - hpos - 46) as u32)?;
+        io.seek(pos1)?;
         end_header(io, hpos)?;
 
         if has_title {
