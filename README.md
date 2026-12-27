@@ -80,7 +80,8 @@ subtitles, chapters and seeking.
 - **Bitstream filters**: H.264/HEVC MP4 to Annex B, VP9 superframe merge/split,
   AAC ADTS to ASC.
 - **Filters**: a DAG graph with FFmpeg 8 style format negotiation, plus crop,
-  pad, fps, flip, transpose, setpts/asetpts and more.
+  copy, format, fps, flip (hflip/vflip), pad, scale, setpts/asetpts, transpose,
+  hue, fade and colorspace.
 - **Protocols**: file, HTTP, TCP and pipe/stdin/stdout input.
 - **Player**: `oxmpeg-play` renders with wgpu and follows ffplay-style A/V sync.
 
