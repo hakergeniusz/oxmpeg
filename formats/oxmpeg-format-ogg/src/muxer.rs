@@ -1,4 +1,4 @@
-//! Ogg muxer for Vorbis, Opus, FLAC and Speex audio.
+//! Ogg muxer for Vorbis, Opus, FLAC, Speex and Theora.
 //!
 //! Mirrors FFmpeg's `libavformat/oggenc.c`: each logical bitstream gets its
 //! own serial number and page sequence, headers are written first (the first
@@ -13,6 +13,10 @@
 //! block sizes / the Opus TOC byte) and then PTS deltas. The Opus pre-skip is
 //! added once to the final page granule (see `write_trailer`).
 //!
+//! Theora granules are keyframe-shifted instead: the high bits count the
+//! frames up to the last keyframe and the low `kfgshift` bits count frames
+//! since it (libtheora's granule convention, packed by FFmpeg's oggenc).
+//!
 //! Pages flush when full, when the remaining space is smaller than the next
 //! packet, or once the page spans the default `page_duration` of 1 second.
 //!
@@ -20,13 +24,14 @@
 //! the FLAC mapping magic, the mapping versions, the header count, the fLaC
 //! marker and the STREAMINFO block; the second carries a VORBIS_COMMENT block.
 //!
-//! The muxer deliberately does not write Theora streams: Oxmpeg has no
-//! encoder emitting their Xiph extradata in the packet API yet.
+//! Theora streams write the three Xiph headers (identification, comment,
+//! setup) exactly as the extradata carries them, so a demux/remux round trip
+//! keeps every header packet identical.
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::Packet;
+use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
@@ -39,17 +44,34 @@ use crate::page::{MAX_SEGMENTS, PageBuilder, lacing_values};
 use crate::vorbis_parser::{VorbisParser, split_xiph_headers};
 
 /// Codecs the Ogg muxer can write header packets for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OggAudioCodec {
+pub(crate) enum OggCodec {
     Vorbis,
     Opus,
     Flac,
     Speex,
+    Theora(TheoraState),
+}
+
+/// Theora granule state (FFmpeg's `OGGStreamContext` fields `kfgshift`,
+/// `last_kf_pts` and `vrev`).
+pub(crate) struct TheoraState {
+    /// Width of the granule's "frames since the last keyframe" field.
+    pub(crate) kfgshift: u32,
+    /// Version sub-byte of the identification header. Before 3.2.1 the granule
+    /// marks the frame start instead of its end.
+    pub(crate) vrev: u8,
+    /// Frame index of the last keyframe.
+    pub(crate) last_kf_pts: i64,
+    /// Unpacked timestamp of the previous packet, for the VFR page flush.
+    pub(crate) last_timestamp: i64,
+    /// The current page holds a keyframe and must be flushed before the next
+    /// packet (or by the trailer, which marks it EOS).
+    pub(crate) pending_flush: bool,
 }
 
 /// Per-stream muxer state. Mirrors FFmpeg's `OGGStreamContext`.
 pub(crate) struct StreamState {
-    pub(crate) codec: OggAudioCodec,
+    pub(crate) codec: OggCodec,
     pub(crate) time_base: Rational,
     /// Granule position unit (Vorbis stream rate, 48000 for Opus).
     pub(crate) granule_rate: u32,
@@ -57,7 +79,8 @@ pub(crate) struct StreamState {
     pub(crate) page: PageBuilder,
     pub(crate) vorbis_parser: Option<VorbisParser>,
     /// Granule position of the current packet, as FFmpeg computes it:
-    /// `pts + duration` in granule units, plus `pre_skip` for Opus.
+    /// `pts + duration` in granule units, plus `pre_skip` for Opus. Theora
+    /// stores the keyframe-shifted granule here.
     pub(crate) granule: u64,
     /// Codec initial padding (Opus pre-skip), in granule units.
     pub(crate) pre_skip: i64,
@@ -78,7 +101,7 @@ pub(crate) struct StreamState {
 
 impl StreamState {
     fn new(
-        codec: OggAudioCodec,
+        codec: OggCodec,
         time_base: Rational,
         granule_rate: u32,
         serial: u32,
@@ -105,8 +128,8 @@ impl StreamState {
 
     /// Number of samples a packet adds to the granule position.
     fn packet_duration(&mut self, data: &[u8], packet_duration: i64) -> i64 {
-        match self.codec {
-            OggAudioCodec::Vorbis => {
+        match &mut self.codec {
+            OggCodec::Vorbis => {
                 if let Some(parser) = &mut self.vorbis_parser {
                     let d = parser.frame(data).unwrap_or(0);
                     if d > 0 {
@@ -114,25 +137,29 @@ impl StreamState {
                     }
                 }
             }
-            OggAudioCodec::Opus => {
+            OggCodec::Opus => {
                 let d = opus_duration(data).unwrap_or(0);
                 if d > 0 {
                     return d;
                 }
             }
-            OggAudioCodec::Flac => {
+            OggCodec::Flac => {
                 // FLAC frames carry their block size in the frame header.
                 let d = flac_frame_duration(data);
                 if d > 0 {
                     return d;
                 }
             }
-            OggAudioCodec::Speex => {
+            OggCodec::Speex => {
                 // Speex packets have no self-delimiting duration field; the
                 // identification header gives the fixed packet size.
                 if self.speex_packet_size > 0 {
                     return self.speex_packet_size;
                 }
+            }
+            OggCodec::Theora(_) => {
+                // Theora granules are keyframe-shifted; advance_granule()
+                // handles them before reaching this fallback.
             }
         }
 
@@ -158,7 +185,34 @@ impl StreamState {
     /// 96000). Only when the packet carries no PTS does it fall back to
     /// accumulating decoded durations. The pre-skip is added once to the
     /// final page granule in `write_trailer`.
+    ///
+    /// Theora packs a keyframe-shifted granule instead: the high bits hold the
+    /// frame index of the last keyframe and the low `kfgshift` bits the frames
+    /// since it (FFmpeg's oggenc and libtheora's granule convention).
     fn advance_granule(&mut self, data: &[u8], packet: &Packet) {
+        if let OggCodec::Theora(theora) = &mut self.codec {
+            let pts = if theora.vrev < 1 {
+                packet.pts
+            } else {
+                packet.pts.wrapping_add(packet.duration)
+            };
+            if packet.flags.contains(PacketFlags::KEY) {
+                theora.last_kf_pts = pts;
+            }
+            let mut pframe = pts.wrapping_sub(theora.last_kf_pts);
+            // A missing keyframe flag must not overflow the pframe field.
+            if pframe >= (1i64 << theora.kfgshift) {
+                theora.last_kf_pts = theora.last_kf_pts.wrapping_add(pframe);
+                pframe = 0;
+            }
+            let mask = (1u64 << theora.kfgshift) - 1;
+            self.granule =
+                ((theora.last_kf_pts as u64) << theora.kfgshift) | (pframe as u64 & mask);
+            if self.page_start.is_none() {
+                self.page_start = Some(packet.pts);
+            }
+            return;
+        }
         if packet.pts != i64::MIN {
             let rate = Rational::new(1, self.granule_rate as i32);
             let end = packet.pts.wrapping_add(packet.duration.max(0));
@@ -197,18 +251,44 @@ impl StreamState {
         }
     }
 
+    /// Unpack a Theora granule into its frame index (FFmpeg's
+    /// `ogg_granule_to_timestamp()`): `(gp >> shift) + (gp & mask)`. For audio
+    /// codecs the granule already is the timestamp.
+    fn granule_timestamp(&self, granule: u64) -> i64 {
+        match &self.codec {
+            OggCodec::Theora(theora) => {
+                let mask = (1u64 << theora.kfgshift) - 1;
+                ((granule >> theora.kfgshift) + (granule & mask)) as i64
+            }
+            _ => granule as i64,
+        }
+    }
+
+    /// FFmpeg's `ogg_key_granule()`: a Theora granule with no frames since
+    /// the keyframe marks a keyframe page.
+    fn is_key_granule(&self) -> bool {
+        match &self.codec {
+            OggCodec::Theora(theora) => {
+                theora.kfgshift > 0 && self.granule & ((1u64 << theora.kfgshift) - 1) == 0
+            }
+            _ => false,
+        }
+    }
+
     /// FFmpeg's default `page_duration` option is 1 second: flush the
     /// current page once its granule span reaches that.
     fn page_span_exceeded(&self) -> bool {
         let Some(start) = self.page_start else {
             return false;
         };
-        let span = self.granule as i64 - start;
-        let span_us = rescale_q(
-            span,
-            Rational::new(1, self.granule_rate as i32),
-            Rational::new(1, 1_000_000),
-        );
+        let span = self.granule_timestamp(self.granule) - start;
+        // Theora granules are frames, whose duration is the stream time base;
+        // audio granules are samples at `granule_rate`.
+        let granule_time_base = match &self.codec {
+            OggCodec::Theora(_) => self.time_base,
+            _ => Rational::new(1, self.granule_rate as i32),
+        };
+        let span_us = rescale_q(span, granule_time_base, Rational::new(1, 1_000_000));
         span_us >= 1_000_000
     }
 }
@@ -259,7 +339,7 @@ impl OggMuxer {
         // than the whole packet: flush first so the packet starts fresh.
         if !state.page.is_empty() && MAX_SEGMENTS * 255 - state.page.body_len() < data.len() {
             state.page.flush(io, false)?;
-            state.page_start = Some(state.granule as i64);
+            state.page_start = Some(state.granule_timestamp(state.granule));
         }
         let lacing = lacing_values(data.len());
         let mut offset = 0usize;
@@ -270,7 +350,7 @@ impl OggMuxer {
                 // is a normal page with no continuation.
                 state.page.flush(io, false)?;
                 state.page.set_continued(i > 0);
-                state.page_start = Some(state.granule as i64);
+                state.page_start = Some(state.granule_timestamp(state.granule));
             }
             let len = usize::from(segment);
             state.page.add(&[segment], &data[offset..offset + len])?;
@@ -311,6 +391,7 @@ impl Muxer for OggMuxer {
         let mut prepared: Vec<(StreamState, Vec<Vec<u8>>)> = Vec::with_capacity(streams.len());
         for (i, stream) in streams.iter().enumerate() {
             let params = &stream.codec_params;
+            let mut time_base = stream.time_base;
             let (codec, headers, granule_rate, parser, pre_skip, packet_size) = match params
                 .codec_id
             {
@@ -335,7 +416,7 @@ impl Muxer for OggMuxer {
                             None
                         }
                     };
-                    (OggAudioCodec::Vorbis, headers, rate, parser, 0, 0)
+                    (OggCodec::Vorbis, headers, rate, parser, 0, 0)
                 }
                 CodecId::Opus => {
                     let channels = params.channel_layout.nb_channels.max(1) as u8;
@@ -361,12 +442,12 @@ impl Muxer for OggMuxer {
                         Rational::new(1, sample_rate as i32),
                         Rational::new(1, 48_000),
                     );
-                    (OggAudioCodec::Opus, headers, 48_000, None, pre_skip, 0)
+                    (OggCodec::Opus, headers, 48_000, None, pre_skip, 0)
                 }
                 CodecId::Flac => {
                     let (headers, rate) =
                         flac_headers(&params.extradata, &stream.metadata, &self.chapters)?;
-                    (OggAudioCodec::Flac, headers, rate, None, 0, 0)
+                    (OggCodec::Flac, headers, rate, None, 0, 0)
                 }
                 CodecId::Speex => {
                     let channels = params.channel_layout.nb_channels.max(1) as u8;
@@ -377,7 +458,21 @@ impl Muxer for OggMuxer {
                         params.bit_rate,
                         &stream.metadata,
                     )?;
-                    (OggAudioCodec::Speex, headers, rate, None, 0, packet_size)
+                    (OggCodec::Speex, headers, rate, None, 0, packet_size)
+                }
+                CodecId::Theora => {
+                    let theora = theora_headers(&params.extradata, &self.chapters)?;
+                    if let Some(tb) = theora.time_base {
+                        time_base = tb;
+                    }
+                    let codec = OggCodec::Theora(TheoraState {
+                        kfgshift: theora.kfgshift,
+                        vrev: theora.vrev,
+                        last_kf_pts: 0,
+                        last_timestamp: 0,
+                        pending_flush: false,
+                    });
+                    (codec, theora.packets, 0, None, 0, 0)
                 }
                 _ => {
                     warn!(codec_id = ?params.codec_id, "unsupported codec for Ogg muxing");
@@ -387,7 +482,7 @@ impl Muxer for OggMuxer {
 
             let mut state = StreamState::new(
                 codec,
-                stream.time_base,
+                time_base,
                 granule_rate,
                 base_serial.wrapping_add(i as u32),
                 parser,
@@ -416,15 +511,50 @@ impl Muxer for OggMuxer {
         }
         let idx = packet.stream_index;
         let state = self.streams.get_mut(idx).ok_or(Error::StreamNotFound)?;
+        // A keyframe page is held back so the trailer can still mark it EOS;
+        // it is flushed right before the next packet.
+        let pending = matches!(&state.codec, OggCodec::Theora(t) if t.pending_flush);
+        if pending {
+            let previous = match &mut state.codec {
+                OggCodec::Theora(theora) => {
+                    theora.pending_flush = false;
+                    theora.last_timestamp
+                }
+                _ => 0,
+            };
+            state.page.flush(io, false)?;
+            state.page_start = Some(previous);
+        }
         let data = packet.data.data();
         state.advance_granule(data, packet);
         let granule = state.granule;
-        Self::add_packet(io, state, data, granule)?;
-        // FFmpeg's default page_duration is 1 s: flush once the page spans
-        // at least that much (pages also flush when full, inside add_packet).
-        if state.page_span_exceeded() && !state.page.is_empty() {
+        // FFmpeg's ogg_buffer_data() starts a fresh page before a Theora
+        // keyframe or a VFR jump, then flushes that page right after the
+        // packet, so every keyframe carries its own timestamped granule and
+        // stays seekable.
+        let (flush, timestamp, previous) = match &state.codec {
+            OggCodec::Theora(theora) => {
+                let timestamp = state.granule_timestamp(granule);
+                (
+                    state.is_key_granule() || timestamp > theora.last_timestamp + 1,
+                    timestamp,
+                    theora.last_timestamp,
+                )
+            }
+            _ => (false, 0, 0),
+        };
+        if flush && !state.page.is_empty() {
             state.page.flush(io, false)?;
-            state.page_start = Some(state.granule as i64);
+            state.page_start = Some(previous);
+        }
+        Self::add_packet(io, state, data, granule)?;
+        if let OggCodec::Theora(theora) = &mut state.codec {
+            theora.last_timestamp = timestamp;
+            theora.pending_flush = flush;
+        }
+        if !flush && state.page_span_exceeded() && !state.page.is_empty() {
+            state.page.flush(io, false)?;
+            state.page_start = Some(state.granule_timestamp(state.granule));
         }
         trace!(
             stream_index = idx,
@@ -446,7 +576,7 @@ impl Muxer for OggMuxer {
             // ends with granule 96312 = 96000 + 312), so the padding packet
             // emitted to flush the encoder lookahead is end-trimmed instead of
             // extending the duration by one frame.
-            if state.codec == OggAudioCodec::Opus
+            if matches!(state.codec, OggCodec::Opus)
                 && let Some(duration) = state.stream_duration
             {
                 let end = rescale_q(
@@ -607,6 +737,60 @@ pub(crate) fn vorbis_headers(extradata: &[u8]) -> Result<Vec<Vec<u8>>> {
         return Err(Error::InvalidData);
     }
     Ok(parts.iter().map(|p| p.0.to_vec()).collect())
+}
+
+/// The muxer-relevant fields of Theora extradata: the three header packets
+/// plus the identification header values the granule packing needs.
+pub(crate) struct TheoraHeaders {
+    pub(crate) packets: Vec<Vec<u8>>,
+    /// Width of the granule's "frames since the last keyframe" field.
+    pub(crate) kfgshift: u32,
+    /// Version sub-byte of the identification header.
+    pub(crate) vrev: u8,
+    /// Frame-rate time base when the identification header declares one.
+    pub(crate) time_base: Option<Rational>,
+}
+
+/// Split Xiph-laced Theora extradata into its three header packets.
+///
+/// The identification header is 42 bytes, the length FFmpeg's oggenc passes to
+/// `avpriv_split_xiph_headers()`. The packets are kept verbatim so a demux and
+/// remux round trip preserves them byte for byte; chapters are appended to the
+/// comment packet when requested.
+pub(crate) fn theora_headers(extradata: &[u8], chapters: &[Chapter]) -> Result<TheoraHeaders> {
+    let parts = split_xiph_headers(extradata, 42)?;
+    let expected: [(u8, &[u8]); 3] = [(0x80, b"theora"), (0x81, b"theora"), (0x82, b"theora")];
+    for (part, (packet_type, magic)) in parts.iter().zip(expected.iter()) {
+        if part.1 == 0 || part.0.first() != Some(packet_type) || !part.0[1..].starts_with(magic) {
+            return Err(Error::InvalidData);
+        }
+    }
+    let id = parts[0].0;
+    if id.len() < 42 {
+        return Err(Error::InvalidData);
+    }
+    // The identification header stores the granule shift in the low bits of
+    // bytes 40-41 and the frame rate (as a time base denominator/numerator) at
+    // offsets 22 and 26; FFmpeg's oggenc reads the same fields.
+    let kfgshift = (u32::from(id[40] & 3) << 3) | u32::from(id[41] >> 5);
+    let vrev = id[9];
+    let den = u32::from_be_bytes([id[22], id[23], id[24], id[25]]);
+    let num = u32::from_be_bytes([id[26], id[27], id[28], id[29]]);
+    let time_base = if num > 0 && den > 0 {
+        Some(Rational::new(num as i32, den as i32))
+    } else {
+        None
+    };
+    let mut packets: Vec<Vec<u8>> = parts.iter().map(|p| p.0.to_vec()).collect();
+    if !chapters.is_empty() {
+        packets[1] = with_chapter_comments(&packets[1], 7, chapters)?;
+    }
+    Ok(TheoraHeaders {
+        packets,
+        kfgshift,
+        vrev,
+        time_base,
+    })
 }
 
 /// Build the two Opus header packets.
