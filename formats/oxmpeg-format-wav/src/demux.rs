@@ -27,7 +27,7 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
-use crate::{DISP_KEY, INST_KEY, encode_hex};
+use crate::{DISP_KEY, INST_KEY, SMPL_KEY, encode_hex};
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
@@ -65,6 +65,10 @@ pub(crate) const W64_GUID_DATA: [u8; 16] = [
 /// against a malformed size field.
 const MAX_INST_CHUNK: u64 = 1 << 20;
 
+/// Largest `smpl` chunk we buffer. Real chunks are 36 + 24 * loops bytes, so
+/// this only guards against a malformed size field.
+const MAX_SMPL_CHUNK: u64 = 1 << 20;
+
 /// Chunk kinds the demuxer reacts to, shared by RIFF and Wave64.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkKind {
@@ -73,6 +77,7 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    Smpl,
     Other,
 }
 
@@ -632,9 +637,9 @@ impl Demuxer for WavDemuxer {
         let mut got_fmt = false;
         let mut data_size: u64 = ds64_data_size;
         let mut got_data = false;
-        // Container metadata: chunks such as `DISP` or `inst` can sit before
-        // or after the audio payload in RF64 files, so they are collected
-        // here.
+        // Container metadata: chunks such as `DISP`, `inst` or `smpl` can sit
+        // before or after the audio payload in RF64 files, so they are
+        // collected here.
         let mut metadata = Metadata::new();
 
         loop {
@@ -683,6 +688,7 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    b"smpl" => ChunkKind::Smpl,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -777,6 +783,16 @@ impl Demuxer for WavDemuxer {
                     && let Ok(data) = io.read_bytes(payload_size as usize)
                 {
                     metadata.set(INST_KEY, encode_hex(&data));
+                }
+            } else if kind == ChunkKind::Smpl {
+                // FFmpeg's wav_read_header() skips `smpl` as an unknown chunk;
+                // oxmpeg keeps the first one verbatim (hex in metadata) so the
+                // muxer can restore the sampler loop points.
+                if metadata.get(SMPL_KEY).is_none()
+                    && payload_size <= MAX_SMPL_CHUNK
+                    && let Ok(data) = io.read_bytes(payload_size as usize)
+                {
+                    metadata.set(SMPL_KEY, encode_hex(&data));
                 }
             } else if kind == ChunkKind::Fact && sample_count == 0 {
                 if self.w64 {
