@@ -27,7 +27,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Maximum packet size, `CAF_MAX_PKT_SIZE` in cafdec.c.
 const CAF_MAX_PKT_SIZE: usize = 4096;
@@ -292,8 +292,10 @@ fn caf_codec_id_from_tag(tag: &[u8; 4]) -> CodecId {
         b".mp1" => CodecId::Mp1,
         b".mp2" => CodecId::Mp2,
         b".mp3" => CodecId::Mp3,
-        [b'm', b's', 0x00, 0x11] => CodecId::AdpcmImaWav,
-        [b'm', b's', 0x00, 0x02] => CodecId::AdpcmMs,
+        // ADPCM CAF cookies carry codec-specific `wave`/WAVEFORMATEX data
+        // (FFmpeg parses via ff_mov_read_wfex). Until we parse that format,
+        // leave these tags unmapped to avoid exposing a recognized codec with
+        // raw/wrong extradata.
         b"lpcm" => CodecId::None, // handled separately
         _ => CodecId::None,
     }
@@ -723,6 +725,12 @@ impl Demuxer for CafDemuxer {
             nb_frames = pakt.valid_frames + i64::from(pakt.priming) + i64::from(pakt.remainder);
             // Mirror FFmpeg: set Opus pre-skip from priming once known.
             if params.codec_id == CodecId::Opus && params.extradata.len() == 19 {
+                if pakt.priming > u16::MAX as u32 {
+                    warn!(
+                        priming = pakt.priming,
+                        "CAF Opus pre-skip exceeds u16 OpusHead field; clamping"
+                    );
+                }
                 let pre_skip = pakt.priming.min(u16::MAX as u32) as u16;
                 params.extradata[10..12].copy_from_slice(&pre_skip.to_le_bytes());
             }
@@ -1220,5 +1228,76 @@ mod tests {
             ]),
             48000
         );
+    }
+
+    fn build_caf_opus_with_pakt(priming: u32, remainder: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_tag(&mut out, b"caff");
+        push_u16be(&mut out, 1); // version
+        push_u16be(&mut out, 0); // flags
+
+        // desc chunk
+        push_tag(&mut out, b"desc");
+        push_u64be(&mut out, 32);
+        push_f64be(&mut out, 48000.0);
+        push_u32le(&mut out, u32::from_le_bytes(*b"opus"));
+        push_u32be(&mut out, 0); // flags
+        push_u32be(&mut out, 4); // bytes_per_packet
+        push_u32be(&mut out, 960); // frames_per_packet
+        push_u32be(&mut out, 2); // channels
+        push_u32be(&mut out, 0); // bits_per_channel
+
+        // kuki (opaque for Opus; FFmpeg synthesizes OpusHead)
+        let kuki = [0u8; 16];
+        push_tag(&mut out, b"kuki");
+        push_u64be(&mut out, kuki.len() as u64);
+        out.extend_from_slice(&kuki);
+
+        // pakt chunk
+        push_tag(&mut out, b"pakt");
+        push_u64be(&mut out, 24);
+        push_u64be(&mut out, 1); // num_packets
+        push_u64be(&mut out, 960); // valid_frames
+        push_u32be(&mut out, priming);
+        push_u32be(&mut out, remainder);
+
+        // data chunk: edit_count + one packet (4 bytes)
+        push_tag(&mut out, b"data");
+        push_u64be(&mut out, 8);
+        push_u32be(&mut out, 0); // edit count
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn kuki_opus_patches_preskip_from_pakt_priming() {
+        let caf = build_caf_opus_with_pakt(312, 0);
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Opus);
+        assert_eq!(&p.extradata[0..8], b"OpusHead");
+        assert_eq!(u16::from_le_bytes([p.extradata[10], p.extradata[11]]), 312);
+    }
+
+    #[test]
+    fn kuki_aac_direct_es_descr_extracts_decoder_specific_info() {
+        // Direct ES_Descriptor form (no version/flags prefix), supported by parse_aac_esds().
+        let esds: Vec<u8> = vec![
+            0x03, 0x16, // ES_Descriptor tag, len 22
+            0x00, 0x00, 0x00, // ES_ID + flags
+            0x04, 0x11, // DecoderConfigDescriptor tag, len 17
+            0x40, // objectTypeIndication (AAC)
+            0x15, // streamType
+            0x00, 0x00, 0x00, // bufferSizeDB
+            0x00, 0x01, 0xf4, 0x00, // maxBitrate
+            0x00, 0x01, 0xf4, 0x00, // avgBitrate
+            0x05, 0x02, // DecoderSpecificInfo tag, len 2
+            0x12, 0x10, // AudioSpecificConfig
+        ];
+        let caf = build_caf(*b"aac ", 44100.0, 2, 0, 4, 1024, Some(&esds));
+        let header = demux_bytes(&caf).expect("read_header");
+        let p = &header.streams[0].codec_params;
+        assert_eq!(p.codec_id, CodecId::Aac);
+        assert_eq!(p.extradata, vec![0x12, 0x10]);
     }
 }
