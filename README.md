@@ -14,7 +14,17 @@
 
 ## ⚡ Install
 
-Release assets for Linux and Windows are on the
+**One-liner** (Linux and macOS, x86_64 / aarch64; no sudo needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
+```
+
+It downloads the latest release, verifies its `.sha256` companion and installs
+the binaries into `~/.local/bin`. Pin a tag with `OXMPEG_VERSION=v0.5.0`, choose
+another destination with `OXMPEG_INSTALL_DIR`, or preview with `--dry-run`.
+
+Release assets for Linux, macOS and Windows are on the
 [latest release](https://github.com/hakergeniusz/oxmpeg/releases/latest).
 
 **Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64:
