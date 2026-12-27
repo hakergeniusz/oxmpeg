@@ -31,9 +31,11 @@ use oxmpeg_aac_oxideav as _;
 use oxmpeg_ac3_oxideav as _;
 use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
+use oxmpeg_bsf_av1_metadata as _;
 use oxmpeg_bsf_extract_extradata as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
+use oxmpeg_bsf_vp9_superframe as _;
 use oxmpeg_codec_aac as _;
 use oxmpeg_codec_adpcm as _;
 use oxmpeg_codec_bmp as _;
@@ -78,6 +80,7 @@ use oxmpeg_filter_pad as _;
 use oxmpeg_filter_setpts as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_filter_volume as _;
 use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
@@ -160,6 +163,129 @@ use oxmpeg_format::demuxer::{Chapter, SeekFlags, Stream};
 use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 use tracing::{debug, warn};
+
+// ---------------------------------------------------------------------------
+// Codec-private option validation (issue #365)
+// ---------------------------------------------------------------------------
+
+/// FFmpeg options that oxmpeg does not implement. Rejected with a clear,
+/// option-naming error instead of being silently swallowed as codec-private
+/// options (issue #365).
+const KNOWN_UNIMPLEMENTED_OPTIONS: &[&str] =
+    &["ac", "re", "progress", "itsoffset", "stream_loop", "aspect"];
+
+/// Codec-private option keys that at least one registered encoder or adapter
+/// actually reads via `CodecOptions::get`. Anything else reaching the catch-all
+/// parser arm is rejected instead of being silently ignored.
+const KNOWN_CODEC_OPTIONS: &[&str] = &[
+    // Shared / multi-codec.
+    "maxrate",
+    "bufsize",
+    "vbv_maxrate",
+    "vbv_bufsize",
+    "bitrate",
+    "target_bitrate",
+    "framerate",
+    "fps",
+    "qp",
+    "crf",
+    "preset",
+    "threads",
+    "q:v",
+    "q:a",
+    "qscale",
+    "two_pass",
+    "pass",
+    "passlogfile",
+    "application",
+    "frame_size",
+    "bitrate_mode",
+    "cbr",
+    "vbr",
+    "dtx",
+    "fec",
+    "packet_loss",
+    // H.264 encoder / adapters.
+    "interlaced",
+    "intra",
+    "i4x4",
+    "i8x8",
+    "i8x8_rd",
+    "pcm_fallback",
+    "p8x8",
+    "p8x8_sub",
+    "p16x8",
+    "b8x8",
+    "b16x8",
+    "b_l1",
+    "b16mix",
+    "b8dir",
+    "b_weight",
+    "p_weight",
+    "direct",
+    "deblock",
+    "deblock_alpha",
+    "deblock_beta",
+    "deblock_auto",
+    "gop",
+    "keyint",
+    "intra_refresh",
+    "intra_refresh_period",
+    "bframes",
+    "refs_max",
+    "b_qp_offset",
+    "b_pyramid",
+    "entropy",
+    "crf_mode",
+    "rc_alpha",
+    "rc_unit",
+    // HEVC encoder / adapters.
+    "ctu_size",
+    "max_cu_depth",
+    "deblock_tc",
+    "deblock_search",
+    "anchor_qp",
+    "intra_part",
+    "intra_rd",
+    "i_qp_offset",
+    "mode",
+    "me_subpel",
+    // WebP animated encoder (oxmpeg-codec-webp anim_encoder).
+    "loop",
+    "loop_count",
+    "background",
+    // DVD subtitle decoder (oxmpeg-codec-dvdsub).
+    "ifo_palette",
+    "palette",
+    // MPEG-4.
+    "inverse-transform",
+    // VP8 / VP9.
+    "multi_ref",
+    "loop_filter",
+    "tx_select",
+    "tx_lambda_pct",
+    "rd_lambda",
+    "sb_size",
+    "part_rd",
+    "inter",
+    "adapt",
+    "golden_interval",
+    // FLAC / PNG / MJPEG / RAV1E.
+    "lpc_type",
+    "ch_mode",
+    "lpc_coeff_precision",
+    "exact_rice_parameters",
+    "prediction_order_method",
+    "compression_level",
+    "filter",
+    "quality",
+    "huffman",
+    "intra_dc_precision",
+    "speed",
+    "quantizer",
+    "min-keyint",
+    "tiles",
+];
 
 mod probe;
 
@@ -1279,6 +1405,21 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             // Codec-private options: -key value (anything starting with -).
             other if other.len() > 1 => {
                 let key = other.trim_start_matches('-').to_string();
+
+                // Known FFmpeg options oxmpeg does not implement: reject with a
+                // clear message naming the option instead of swallowing it.
+                if KNOWN_UNIMPLEMENTED_OPTIONS.contains(&key.as_str()) {
+                    opts.fail(format!("Option '-{key}' is not supported"));
+                    return opts;
+                }
+
+                // Only genuine codec-private options reach the encoder. Anything
+                // else (typos like -vff, unsupported globals) is rejected.
+                if !KNOWN_CODEC_OPTIONS.contains(&key.as_str()) {
+                    opts.fail(format!("Unrecognized option '-{key}'"));
+                    return opts;
+                }
+
                 i += 1;
                 if i >= args.len() || args[i].starts_with('-') {
                     opts.fail(format!("Unrecognized option '{other}': expected a value"));
@@ -1588,7 +1729,7 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "copy",
             "null",
         ];
-        let allowed_audio = ["anull", "copy", "aresample", "asetpts"];
+        let allowed_audio = ["anull", "copy", "volume", "aresample", "asetpts"];
         let allowed = if video {
             &allowed_video[..]
         } else {
@@ -1708,6 +1849,9 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
         // (it implies primaries/transfer conversion); space/range and the
         // input overrides are supported.
         "colorspace" => named(&["all", "space", "range", "ispace", "irange"])?,
+        // `volume=<gain>` takes a single positional gain (linear factor or
+        // `<n>dB`), like FFmpeg's af_volume.
+        "volume" => named(&["volume"])?,
         // `aresample=44100:fltp` uses positional osr/osf like FFmpeg's
         // aresample, whose first two options are the output rate and format.
         "aresample" => named(&["osr", "osf"])?,
@@ -2292,7 +2436,7 @@ fn print_usage() {
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,hue,eq,crop,fade,transpose,pad,fps,setpts,format)"
     );
-    println!("  -af <chain>            audio filter chain (anull,copy,aresample,asetpts)");
+    println!("  -af <chain>            audio filter chain (anull,copy,volume,aresample,asetpts)");
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
@@ -5926,6 +6070,10 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::PcmDvda
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
+        | CodecId::AdpcmCt
+        | CodecId::AdpcmSbpro4
+        | CodecId::AdpcmSbpro3
+        | CodecId::AdpcmSbpro2
         | CodecId::Mp1
         | CodecId::Mp2
         | CodecId::Mp3
@@ -6036,6 +6184,10 @@ mod media_type_tests {
             (CodecId::PcmDvda, MediaType::Audio),
             (CodecId::AdpcmImaWav, MediaType::Audio),
             (CodecId::AdpcmMs, MediaType::Audio),
+            (CodecId::AdpcmCt, MediaType::Audio),
+            (CodecId::AdpcmSbpro4, MediaType::Audio),
+            (CodecId::AdpcmSbpro3, MediaType::Audio),
+            (CodecId::AdpcmSbpro2, MediaType::Audio),
             (CodecId::Mp1, MediaType::Audio),
             (CodecId::Mp2, MediaType::Audio),
             (CodecId::Mp3, MediaType::Audio),

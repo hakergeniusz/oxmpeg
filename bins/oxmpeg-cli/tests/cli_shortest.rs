@@ -1,10 +1,10 @@
 //! End-to-end `-shortest` coverage for `oxmpeg-cli`.
 //!
-//! Each case builds a 3 s video + 1 s audio fixture with the CLI itself,
+//! Each case builds a 0.8 s video + 0.4 s audio fixture with the CLI itself,
 //! muxes it with and without `-shortest`, and reads the output duration back
 //! from the Matroska Segment Info. FFmpeg's `-shortest` stops the output when
-//! the shortest output stream ends, so the muxed duration must drop to ~1 s;
-//! without it the 3 s video keeps the container at ~3 s.
+//! the shortest output stream ends, so the muxed duration must drop to ~0.4 s;
+//! without it the 0.8 s video keeps the container at ~0.8 s.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -124,12 +124,16 @@ fn read_float(bytes: &[u8]) -> f64 {
     }
 }
 
-/// 3 s of 64x48 yuv420p: the H.264 elementary demuxer runs at 25 fps (the
-/// encoder writes no VUI timing info), so 75 frames make a 3 s track.
+/// 0.8 s of 64x48 yuv420p: the H.264 elementary demuxer runs at 25 fps (the
+/// encoder writes no VUI timing info), so 20 frames make a 0.8 s track.
+///
+/// Kept small on purpose: the debug-mode h264 encode is single-threaded and
+/// dominates the test runtime, and these tests run under nextest's 60 s
+/// per-test timeout while the whole workspace competes for cores on CI.
 fn write_yuv_video(path: &Path) {
     const W: usize = 64;
     const H: usize = 48;
-    const FRAMES: usize = 75;
+    const FRAMES: usize = 20;
     let mut data = Vec::new();
     for frame in 0..FRAMES {
         let luma = (frame * 8) as u8;
@@ -143,10 +147,10 @@ fn write_yuv_video(path: &Path) {
     std::fs::write(path, data).unwrap();
 }
 
-/// 1 s of 8 kHz mono 16-bit PCM.
+/// 0.4 s of 8 kHz mono 16-bit PCM.
 fn write_wav_audio(path: &Path) {
     const RATE: u32 = 8000;
-    const SAMPLES: usize = RATE as usize;
+    const SAMPLES: usize = RATE as usize * 4 / 10;
     let mut out = Vec::new();
     let data_len = (SAMPLES * 2) as u32;
     out.extend_from_slice(b"RIFF");
@@ -259,18 +263,18 @@ fn mux(inputs: &[&Path], shortest: bool, extra: &[&str], tag: &str) -> i64 {
 fn shortest_cuts_a_long_video_to_the_short_audio() {
     let fixture = build_fixture("single");
     let full = mux(&[&fixture.combined], false, &[], "single-full");
-    assert_duration_near(full, 3_000_000, "without -shortest");
+    assert_duration_near(full, 800_000, "without -shortest");
     let cut = mux(&[&fixture.combined], true, &[], "single-cut");
-    assert_duration_near(cut, 1_000_000, "with -shortest");
+    assert_duration_near(cut, 400_000, "with -shortest");
 }
 
 #[test]
 fn shortest_applies_across_multiple_inputs() {
     let fixture = build_fixture("multi");
     let full = mux(&[&fixture.video, &fixture.audio], false, &[], "multi-full");
-    assert_duration_near(full, 3_000_000, "without -shortest");
+    assert_duration_near(full, 800_000, "without -shortest");
     let cut = mux(&[&fixture.video, &fixture.audio], true, &[], "multi-cut");
-    assert_duration_near(cut, 1_000_000, "with -shortest");
+    assert_duration_near(cut, 400_000, "with -shortest");
 }
 
 #[test]
@@ -278,19 +282,19 @@ fn shortest_is_a_noop_for_a_single_stream() {
     let fixture = build_fixture("single-stream");
     let full = mux(&[&fixture.video], false, &[], "solo-full");
     let cut = mux(&[&fixture.video], true, &[], "solo-cut");
-    assert_duration_near(full, 3_000_000, "single stream");
-    assert_duration_near(cut, 3_000_000, "single stream with -shortest");
+    assert_duration_near(full, 800_000, "single stream");
+    assert_duration_near(cut, 800_000, "single stream with -shortest");
 }
 
 #[test]
 fn earlier_t_wins_over_shortest() {
     let fixture = build_fixture("t-interaction");
-    // -t 0.5 is earlier than the 1 s audio.
-    let cut = mux(&[&fixture.combined], true, &["-t", "0.5"], "t-shorter");
-    assert_duration_near(cut, 500_000, "-t 0.5 with -shortest");
-    // -t 2 is later than the 1 s audio: -shortest wins.
-    let cut = mux(&[&fixture.combined], true, &["-t", "2"], "t-longer");
-    assert_duration_near(cut, 1_000_000, "-t 2 with -shortest");
+    // -t 0.2 is earlier than the 0.4 s audio: -t wins.
+    let cut = mux(&[&fixture.combined], true, &["-t", "0.2"], "t-shorter");
+    assert_duration_near(cut, 200_000, "-t 0.2 with -shortest");
+    // -t 0.6 is later than the 0.4 s audio: -shortest wins.
+    let cut = mux(&[&fixture.combined], true, &["-t", "0.6"], "t-longer");
+    assert_duration_near(cut, 400_000, "-t 0.6 with -shortest");
 }
 
 fn assert_duration_near(actual_us: i64, expected_us: i64, what: &str) {

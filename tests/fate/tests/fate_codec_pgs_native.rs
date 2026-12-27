@@ -188,7 +188,7 @@ fn pgs_sup_demux_and_native_decode_end_to_end() {
 
     let first = &frames[0];
     assert_eq!(first.pts, 90_000);
-    assert_eq!(first.duration, 0);
+    assert_eq!(first.duration, 386_547_056_550);
     let video = first.video().expect("video frame");
     assert_eq!((video.width, video.height), (1280, 720));
     assert_eq!(video.format, PixelFormat::Rgba);

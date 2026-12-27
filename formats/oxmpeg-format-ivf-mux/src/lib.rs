@@ -22,10 +22,12 @@
 //   bytes 0-3 : packet size
 //   bytes 4-11: packet pts (raw 64-bit value, AV_NOPTS_VALUE included)
 //
-// FFmpeg's ivf_init() additionally attaches the `vp9_superframe` and
-// `av1_metadata` bitstream filters. The Oxmpeg `Muxer` trait has no BSF hook,
-// so those transforms remain the responsibility of the pipeline that feeds
-// packets to this muxer.
+// FFmpeg's ivf_init() additionally attaches the `vp9_superframe` bitstream
+// filter for VP9 and the `av1_metadata` bitstream filter with `td=insert` for
+// AV1. The `Muxer` trait exposes them through
+// [`Muxer::bitstream_filter_specs`], and the output context applies the
+// declared chain automatically (see `crates/oxmpeg-format/src/context.rs`),
+// mirroring FFmpeg's `ivf_init`.
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -41,10 +43,15 @@ const IVF_FILE_HEADER_LEN: u16 = 32;
 const IVF_FRAME_COUNT_OFFSET: u64 = 24;
 
 /// IVF muxer state. Mirrors FFmpeg's `IVFEncContext`.
+///
+/// `codec_id` is recorded during `write_header` so that
+/// [`Muxer::bitstream_filter_specs`] can declare the codec-specific bitstream
+/// filters FFmpeg attaches in `ivf_init`.
 struct IvfMuxer {
     frame_cnt: u32,
     last_pts: u64,
     last_pkt_duration: i64,
+    codec_id: Option<CodecId>,
 }
 
 impl IvfMuxer {
@@ -53,6 +60,7 @@ impl IvfMuxer {
             frame_cnt: 0,
             last_pts: 0,
             last_pkt_duration: 0,
+            codec_id: None,
         }
     }
 
@@ -74,6 +82,7 @@ impl Muxer for IvfMuxer {
     fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         let stream = streams.first().ok_or(Error::StreamNotFound)?;
         let par = &stream.codec_params;
+        self.codec_id = Some(par.codec_id);
 
         let fourcc = Self::fourcc(par.codec_id).ok_or_else(|| {
             error!("Currently only VP8, VP9 and AV1 are supported!");
@@ -129,6 +138,33 @@ impl Muxer for IvfMuxer {
         }
 
         Ok(())
+    }
+
+    /// Per-stream bitstream filters FFmpeg attaches in `ivf_init`:
+    /// `vp9_superframe` for VP9 and `av1_metadata` for AV1.
+    ///
+    /// FFmpeg reference: `libavformat/ivfenc.c:ivf_init()`.
+    fn bitstream_filters(&self) -> &'static [&'static str] {
+        match self.codec_id {
+            Some(CodecId::Vp9) => &["vp9_superframe"],
+            Some(CodecId::Av1) => &["av1_metadata"],
+            _ => &[],
+        }
+    }
+
+    /// Per-stream bitstream filters with options, matching FFmpeg's
+    /// `ivf_init()`: `vp9_superframe` for VP9 and `av1_metadata` with
+    /// `td=insert` for AV1.
+    ///
+    /// FFmpeg reference: `libavformat/ivfenc.c:ivf_init()`.
+    fn bitstream_filter_specs(
+        &self,
+    ) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+        match self.codec_id {
+            Some(CodecId::Vp9) => &[("vp9_superframe", &[])],
+            Some(CodecId::Av1) => &[("av1_metadata", &[("td", "insert")])],
+            _ => &[],
+        }
     }
 }
 
@@ -396,5 +432,174 @@ mod tests {
         assert_eq!(desc.video_codec, CodecId::Vp8);
         assert_eq!(desc.audio_codec, CodecId::None);
         assert!(factory.create().is_ok());
+    }
+
+    /// Regression: FFmpeg's ivf_init() attaches codec-specific bitstream filters
+    /// before writing packets (`vp9_superframe` for VP9, `av1_metadata` with
+    /// `td=insert` for AV1). The muxer must declare them so OutputContext can
+    /// attach them automatically.
+    ///
+    /// FFmpeg reference: libavformat/ivfenc.c:ivf_init().
+    #[test]
+    fn bitstream_filters_match_ffmpeg_ivf_init() {
+        // Before the header the codec is unknown, so no filter is declared.
+        let muxer = IvfMuxer::new();
+        assert!(muxer.bitstream_filters().is_empty());
+
+        let cases: &[(CodecId, &[&str])] = &[
+            (CodecId::Vp9, &["vp9_superframe"]),
+            (CodecId::Av1, &["av1_metadata"]),
+            (CodecId::Vp8, &[]),
+        ];
+        for (codec_id, expected) in cases {
+            let (io, _shared) = MemoryIo::new(true);
+            let mut io = BufferedIo::new(Box::new(io));
+            let mut muxer = IvfMuxer::new();
+            muxer
+                .write_header(&mut io, &[stream(*codec_id, 64, 48, Rational::new(1, 25))])
+                .unwrap();
+            assert_eq!(
+                muxer.bitstream_filters(),
+                *expected,
+                "bitstream filters for {codec_id:?}"
+            );
+        }
+    }
+
+    /// The AV1 filter must carry the explicit `td=insert` option, matching
+    /// FFmpeg's `ff_stream_add_bitstream_filter(..., "av1_metadata", "td=insert")`.
+    #[test]
+    fn bitstream_filter_specs_match_ffmpeg_ivf_init() {
+        let muxer = IvfMuxer::new();
+        assert!(muxer.bitstream_filter_specs().is_empty());
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Vp9, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        let expected: &[(&str, &[(&str, &str)])] = &[("vp9_superframe", &[])];
+        assert_eq!(muxer.bitstream_filter_specs(), expected);
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Av1, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        let expected: &[(&str, &[(&str, &str)])] = &[("av1_metadata", &[("td", "insert")])];
+        assert_eq!(muxer.bitstream_filter_specs(), expected);
+
+        let (io, _shared) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = IvfMuxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[stream(CodecId::Vp8, 64, 48, Rational::new(1, 25))],
+            )
+            .unwrap();
+        assert!(muxer.bitstream_filter_specs().is_empty());
+    }
+
+    /// End-to-end: OutputContext attaches the IVF muxer's declared AV1
+    /// bitstream filter and the written IVF frame starts with the Temporal
+    /// Delimiter OBU (`12 00`), matching FFmpeg's ivf_init(td=insert).
+    #[test]
+    fn output_context_ivf_av1_attaches_td_bsf() {
+        use oxmpeg_bsf_av1_metadata as _;
+        use oxmpeg_format::context::OutputContext;
+
+        let dir = std::env::temp_dir().join("oxmpeg-ivfbsf-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("av1-td.ivf");
+        let path_str = path.to_str().unwrap();
+
+        let mut out = OutputContext::create(
+            path_str,
+            "ivf",
+            &[stream(CodecId::Av1, 320, 240, Rational::new(1, 25))],
+        )
+        .unwrap();
+        // A minimal AV1 frame OBU (type 6, has_size_field=1, size=1, payload 0xaa).
+        let frame_obu = [0x32, 0x01, 0xaa];
+        let mut packet = Packet::from_slice(&frame_obu);
+        packet.stream_index = 0;
+        packet.pts = 0;
+        out.write_packet(&packet).unwrap();
+        out.finish().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // IVF file header (32) + frame header (12) + payload.
+        assert!(bytes.len() >= 32 + 12 + 2 + frame_obu.len());
+        let frame_size = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let payload = &bytes[44..44 + frame_size];
+        let mut expected = vec![0x12, 0x00];
+        expected.extend_from_slice(&frame_obu);
+        assert_eq!(payload, expected.as_slice());
+    }
+
+    /// End-to-end: OutputContext attaches the IVF muxer's declared VP9
+    /// superframe bitstream filter and the muxed output reflects the merged
+    /// superframe, matching FFmpeg's ivf_init(vp9_superframe).
+    #[test]
+    fn output_context_ivf_vp9_attaches_superframe_bsf() {
+        use oxmpeg_bsf_vp9_superframe as _;
+        use oxmpeg_format::context::OutputContext;
+
+        let dir = std::env::temp_dir().join("oxmpeg-ivfbsf-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vp9-superframe.ivf");
+        let path_str = path.to_str().unwrap();
+
+        let mut out = OutputContext::create(
+            path_str,
+            "ivf",
+            &[stream(CodecId::Vp9, 320, 240, Rational::new(1, 25))],
+        )
+        .unwrap();
+        // Invisible VP9 frame (show_frame=0), then visible frame (show_frame=1).
+        // The vp9_superframe BSF caches the invisible frame and merges it with
+        // the visible frame into one superframe packet.
+        let invisible = [0x84u8, 0xaa, 0xbb];
+        let visible = [0x82u8, 0xcc];
+        let mut p0 = Packet::from_slice(&invisible);
+        p0.stream_index = 0;
+        p0.pts = 0;
+        out.write_packet(&p0).unwrap();
+        let mut p1 = Packet::from_slice(&visible);
+        p1.stream_index = 0;
+        p1.pts = 1;
+        out.write_packet(&p1).unwrap();
+        out.finish().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Header(32) + one frame header(12) + merged payload.
+        let frame_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_eq!(
+            frame_count, 1,
+            "invisible+visible must merge into one frame"
+        );
+        let frame_size = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let payload = &bytes[44..44 + frame_size];
+        let expected: Vec<u8> = [
+            &invisible[..],
+            &visible[..],
+            &[0xc1], // marker: 110 00 001 (1-byte sizes, 2 frames)
+            &[3],    // size of frame 0
+            &[2],    // size of frame 1
+            &[0xc1], // trailing marker
+        ]
+        .concat();
+        assert_eq!(payload, expected.as_slice());
     }
 }
