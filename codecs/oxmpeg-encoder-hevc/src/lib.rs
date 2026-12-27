@@ -130,6 +130,10 @@
 //!   estimated bits (residual syntax plus MPM-aware mode signalling), and the
 //!   five chroma mode indices are compared the same way. The default
 //!   shortlists luma modes by SAD and refines the best few by SSE only.
+//!   `refine` refines the SAD shortlist by exact RD cost, `mpm` also keeps
+//!   the three MPM candidates in the refine set, and `mpm_chroma` adds
+//!   full-RD chroma mode decision: near-`full` quality at a fraction of the
+//!   coding time.
 
 #![forbid(unsafe_code)]
 
