@@ -2,7 +2,8 @@
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -187,6 +188,10 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
+    /// Chapters to write as `cue ` points plus `LIST adtl` labels in the
+    /// trailer. FFmpeg's WAV muxer does not write them; the layout follows the
+    /// RIFF specification so `wavdec.c` reads them back.
+    chapters: Vec<Chapter>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -207,15 +212,118 @@ impl WavMuxer {
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
+            chapters: Vec::new(),
             options: Vec::new(),
         }
+    }
+
+    /// Sample offset of a chapter start, in the stream's 1/sample_rate time
+    /// base.
+    fn chapter_sample_offset(chapter: &Chapter, sample_rate: u32) -> u32 {
+        if sample_rate == 0 {
+            return 0;
+        }
+        let samples = rescale_q(
+            chapter.start,
+            chapter.time_base,
+            Rational::new(1, sample_rate as i32),
+        );
+        samples.clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    /// Write a chunk size in the file's byte order. RIFX chunk sizes are
+    /// big-endian; payload fields keep their own fixed layout.
+    fn write_chunk_size(&self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let size = u32::try_from(size).map_err(|_| Error::InvalidArgument)?;
+        if self.big_endian {
+            io.write_u32be(size)
+        } else {
+            io.write_u32le(size)
+        }
+    }
+
+    /// Write the `cue ` chunk: one 24-byte cue point per chapter, named by
+    /// its 1-based index (the `labl` labels in the `adtl` list use the same
+    /// ids). The chunk size follows the file byte order; cue point fields are
+    /// always little-endian.
+    fn write_cue_chunk(&self, io: &mut BufferedIo, sample_rate: u32) -> Result<()> {
+        let nb_cues = u32::try_from(self.chapters.len()).map_err(|_| Error::InvalidArgument)?;
+        let payload_size = 4u64
+            .checked_add(24 * u64::from(nb_cues))
+            .ok_or(Error::InvalidArgument)?;
+        io.write_bytes(b"cue ")?;
+        self.write_chunk_size(io, payload_size)?;
+        io.write_u32le(nb_cues)?;
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            let id = u32::try_from(i + 1).map_err(|_| Error::InvalidArgument)?;
+            io.write_u32le(id)?; // dwName (cue point id)
+            io.write_u32le(0)?; // dwPosition (play order; unused by FFmpeg)
+            io.write_bytes(b"data")?; // fccChunk
+            io.write_u32le(0)?; // dwChunkStart (0 for WAV)
+            io.write_u32le(0)?; // dwBlockStart (0 for WAV)
+            io.write_u32le(Self::chapter_sample_offset(chapter, sample_rate))?;
+        }
+        Ok(())
+    }
+
+    /// Write the `LIST adtl` chunk with one `labl` title per titled chapter.
+    /// Chapters without a title keep their cue point but get no `labl` entry;
+    /// the LIST chunk is omitted when no chapter has a title.
+    fn write_adtl_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        let mut labels: Vec<(u32, &str)> = Vec::new();
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            if let Some(title) = chapter.title()
+                && !title.is_empty()
+            {
+                let id = u32::try_from(i + 1).map_err(|_| Error::InvalidArgument)?;
+                labels.push((id, title));
+            }
+        }
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let mut list_size = 4u64; // "adtl"
+        let mut sub_sizes = Vec::with_capacity(labels.len());
+        for (_, title) in &labels {
+            let title_len = u64::try_from(title.len()).map_err(|_| Error::InvalidArgument)?;
+            let sub_size = 4u64
+                .checked_add(title_len)
+                .and_then(|v| v.checked_add(1)) // id + text + NUL
+                .ok_or(Error::InvalidArgument)?;
+            u32::try_from(sub_size).map_err(|_| Error::InvalidArgument)?;
+            list_size = list_size
+                .checked_add(8)
+                .and_then(|v| v.checked_add(sub_size))
+                .and_then(|v| v.checked_add(sub_size & 1))
+                .ok_or(Error::InvalidArgument)?;
+            sub_sizes.push(sub_size);
+        }
+        io.write_bytes(b"LIST")?;
+        self.write_chunk_size(io, list_size)?;
+        io.write_bytes(b"adtl")?;
+        for ((id, title), sub_size) in labels.iter().zip(&sub_sizes) {
+            io.write_bytes(b"labl")?;
+            self.write_chunk_size(io, *sub_size)?;
+            io.write_u32le(*id)?;
+            io.write_bytes(title.as_bytes())?;
+            io.write_u8(0)?;
+            if sub_size & 1 == 1 {
+                io.write_u8(0)?; // word alignment
+            }
+        }
+        Ok(())
     }
 }
 
 /// Write a RIFF chunk: fourcc, 32-bit payload size, payload, word padding.
-fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> {
+fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8], big_endian: bool) -> Result<()> {
+    let size = u32::try_from(payload.len()).map_err(|_| Error::InvalidArgument)?;
     io.write_bytes(id)?;
-    io.write_u32le(payload.len() as u32)?;
+    if big_endian {
+        io.write_u32be(size)?;
+    } else {
+        io.write_u32le(size)?;
+    }
     io.write_bytes(payload)?;
     if !payload.len().is_multiple_of(2) {
         io.write_u8(0)?;
@@ -310,7 +418,7 @@ impl Muxer for WavMuxer {
         // oxmpeg-only passthrough; it goes before data like other header
         // chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(disp) = &self.disp {
-            write_chunk(io, b"DISP", disp)?;
+            write_chunk(io, b"DISP", disp, self.big_endian)?;
         }
 
         // Instrument chunk (MIDI note/velocity mapping), captured from the
@@ -318,7 +426,7 @@ impl Muxer for WavMuxer {
         // this is an oxmpeg-only passthrough; it goes before data like other
         // header chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(inst) = &self.inst {
-            write_chunk(io, b"inst", inst)?;
+            write_chunk(io, b"inst", inst, self.big_endian)?;
         }
 
         // data chunk header
@@ -353,6 +461,14 @@ impl Muxer for WavMuxer {
         if !self.data_size.is_multiple_of(2) {
             io.write_u8(0)?;
             io.flush()?;
+        }
+
+        // Chapters go after the data chunk and before the size fields are
+        // patched, so the RIFF size covers them.
+        if !self.chapters.is_empty() {
+            let sample_rate = self.fmt.map(|fmt| fmt.sample_rate).unwrap_or(0);
+            self.write_cue_chunk(io, sample_rate)?;
+            self.write_adtl_chunk(io)?;
         }
 
         let file_size = io.tell()?;
@@ -426,6 +542,11 @@ impl Muxer for WavMuxer {
 
         io.seek(file_size)?;
         io.flush()?;
+        Ok(())
+    }
+
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.chapters = chapters.to_vec();
         Ok(())
     }
 
