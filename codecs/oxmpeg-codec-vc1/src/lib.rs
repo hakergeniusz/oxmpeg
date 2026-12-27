@@ -19,9 +19,10 @@
 //! transforms, overlap smoothing, the in-loop deblocking filter for
 //! loop-filtered pictures, motion-vector prediction, 1MV/4MV motion
 //! compensation (half-pel and VC-1 bicubic quarter-pel), intensity
-//! compensation. B pictures, interlaced/field pictures, slices,
-//! intrax8 (x8_type) and the Simple/Main non-fasttx simple-IDCT path
-//! are clean-unsupported (no frame produced) - see `VC1_M0.md`.
+//! compensation, and Advanced sliced pictures (FRAME + SLICE segments
+//! with mid-picture header re-parses). B pictures, interlaced/field
+//! pictures, intrax8 (x8_type) and the Simple/Main non-fasttx simple-IDCT
+//! path are clean-unsupported (no frame produced) - see `VC1_M0.md`.
 //! `WNV1` is a separate codec (`wnv1dec.c`) and is out of scope here.
 
 use inventory as _;

@@ -326,3 +326,19 @@ fn truncated_and_mutated_frames_never_panic() {
         }
     }
 }
+
+#[test]
+fn slice_row_ranges() {
+    use crate::decoder::Vc1Decoder;
+    // Slice starts 8, 27, 29 over a 30-row picture: [0,8) [8,27) [27,29) [29,30).
+    let starts = [8, 27, 29];
+    assert_eq!(Vc1Decoder::slice_range(&starts, 0, 30), (0, 8));
+    assert_eq!(Vc1Decoder::slice_range(&starts, 1, 30), (8, 27));
+    assert_eq!(Vc1Decoder::slice_range(&starts, 2, 30), (27, 29));
+    assert_eq!(Vc1Decoder::slice_range(&starts, 3, 30), (29, 30));
+    // No slices: the whole picture.
+    assert_eq!(Vc1Decoder::slice_range(&[], 0, 30), (0, 30));
+    // Out-of-range starts wrap modulo the picture height (vc1dec.c).
+    assert_eq!(Vc1Decoder::slice_range(&[31], 0, 30), (0, 1));
+    assert_eq!(Vc1Decoder::slice_range(&[31], 1, 30), (1, 30));
+}
