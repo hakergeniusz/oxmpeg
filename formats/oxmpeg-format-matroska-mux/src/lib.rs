@@ -213,6 +213,10 @@ struct Track {
     width: u32,
     height: u32,
     extradata: Vec<u8>,
+    /// Encoder delay in samples (FFmpeg's `initial_padding`): written as
+    /// CodecDelay and added back to every block timestamp, exactly like
+    /// `mkv_track.ts_offset` in matroskaenc.c.
+    initial_padding: u32,
     /// Stream metadata from the muxer's `Stream` (title, language, ...):
     /// title and language go into TrackEntry, the rest into Tags.
     metadata: Metadata,
@@ -258,6 +262,7 @@ impl Track {
             width: par.width,
             height: par.height,
             extradata: par.extradata.clone(),
+            initial_padding: par.initial_padding,
             metadata: stream.metadata.clone(),
             last_timestamp: 0,
             duration: 0,
@@ -448,6 +453,24 @@ impl MatroskaMuxer {
         rescale_q(ts, track.time_base, file_tb)
     }
 
+    /// Encoder delay of a stream in file-clock units. FFmpeg adds this to
+    /// every block timestamp (`ts += track->ts_offset` in mkv_write_block)
+    /// so the CodecDelay-shifted timestamps a demuxer produces round-trip.
+    fn ts_offset(&self, track_index: usize) -> i64 {
+        let Some(track) = self.tracks.get(track_index) else {
+            return 0;
+        };
+        if track.initial_padding == 0 || track.sample_rate == 0 {
+            return 0;
+        }
+        let file_tb = Rational::new(self.timestamp_scale as i32, 1_000_000_000);
+        rescale_q(
+            i64::from(track.initial_padding),
+            Rational::new(1, track.sample_rate as i32),
+            file_tb,
+        )
+    }
+
     /// Build the EBML header, identical to FFmpeg's `ebml_write_header()`
     /// apart from the DocType and DocTypeVersion.
     fn build_ebml_header(&self) -> Vec<u8> {
@@ -557,6 +580,23 @@ impl MatroskaMuxer {
                     entry.extend_from_slice(&video);
                 }
                 MediaType::Audio => {
+                    // FFmpeg writes CodecDelay from initial_padding (in ns)
+                    // and a fixed 80 ms SeekPreRoll for Opus before the
+                    // TrackType element (mkv_write_track).
+                    if track.initial_padding > 0 && track.sample_rate > 0 {
+                        let codec_delay_ns = rescale_q(
+                            i64::from(track.initial_padding),
+                            Rational::new(1, track.sample_rate as i32),
+                            Rational::new(1, 1_000_000_000),
+                        );
+                        if codec_delay_ns > 0 {
+                            put_uint(&mut entry, ID_CODEC_DELAY, codec_delay_ns as u64);
+                        }
+                    }
+                    if track.codec_id_string == "A_OPUS" {
+                        // OPUS_SEEK_PREROLL in matroskaenc.c.
+                        put_uint(&mut entry, ID_SEEK_PRE_ROLL, 80_000_000);
+                    }
                     put_uint(&mut entry, ID_TRACK_TYPE, 2);
                     let mut audio = Vec::new();
                     put_uint(&mut audio, ID_AUDIO_CHANNELS, track.channels as u64);
@@ -1180,7 +1220,9 @@ impl Muxer for MatroskaMuxer {
         else {
             return Err(Error::StreamNotFound);
         };
-        let ts = self.to_file_time(track_index, packet.pts);
+        let ts = self
+            .to_file_time(track_index, packet.pts)
+            .saturating_add(self.ts_offset(track_index));
         if ts == i64::MIN || ts == i64::MAX {
             return Err(Error::InvalidArgument);
         }
@@ -2158,5 +2200,70 @@ mod tests {
             oxmpeg_format::registry::find_muxer_by_name("webm").map(|f| f.descriptor().extensions),
             Some("webm")
         );
+    }
+
+    /// The Tracks element (up to the first Cluster), where CodecDelay and
+    /// SeekPreRoll live.
+    fn tracks_region(bytes: &[u8]) -> &[u8] {
+        let start = bytes
+            .windows(4)
+            .position(|w| w == [0x16, 0x54, 0xAE, 0x6B])
+            .expect("Tracks element");
+        let end = bytes[start..]
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .map_or(bytes.len(), |pos| start + pos);
+        &bytes[start..end]
+    }
+
+    /// CodecDelay comes from initial_padding (in nanoseconds), SeekPreRoll is
+    /// written for Opus only, and the delay is added back to block timestamps.
+    #[test]
+    fn codec_delay_and_seek_preroll_are_written_and_offset_timestamps() {
+        let mut opus = audio_stream(CodecId::Opus, 48_000, 2);
+        opus.codec_params.initial_padding = 480; // 10 ms at 48 kHz
+        let bytes = write_file(Mode::Webm, &[opus], &[(0, 0, 20, b"opus", true)], true);
+        let tracks = tracks_region(&bytes);
+        // CodecDelay = 10_000_000 ns, SeekPreRoll = OPUS_SEEK_PREROLL (80 ms).
+        assert!(
+            tracks
+                .windows(6)
+                .any(|w| w == [0x56, 0xAA, 0x83, 0x98, 0x96, 0x80]),
+            "CodecDelay element missing"
+        );
+        assert!(
+            tracks
+                .windows(7)
+                .any(|w| w == [0x56, 0xBB, 0x84, 0x04, 0xC4, 0xB4, 0x00]),
+            "SeekPreRoll element missing"
+        );
+        // The 10 ms encoder delay is added to the block timestamp, so the
+        // first Cluster starts at 10 ms even though the packet pts is 0.
+        assert!(
+            bytes.windows(3).any(|w| w == [0xE7, 0x81, 0x0A]),
+            "cluster timecode must include the codec delay offset"
+        );
+
+        // Opus without initial padding: SeekPreRoll only.
+        let bytes = write_file(
+            Mode::Webm,
+            &[audio_stream(CodecId::Opus, 48_000, 2)],
+            &[(0, 0, 20, b"opus", true)],
+            true,
+        );
+        let tracks = tracks_region(&bytes);
+        assert!(!tracks.windows(2).any(|w| w == [0x56, 0xAA]));
+        assert!(tracks.windows(2).any(|w| w == [0x56, 0xBB]));
+
+        // Non-Opus without initial padding: neither element.
+        let bytes = write_file(
+            Mode::Webm,
+            &[audio_stream(CodecId::Vorbis, 48_000, 2)],
+            &[(0, 0, 20, b"vorbis", true)],
+            true,
+        );
+        let tracks = tracks_region(&bytes);
+        assert!(!tracks.windows(2).any(|w| w == [0x56, 0xAA]));
+        assert!(!tracks.windows(2).any(|w| w == [0x56, 0xBB]));
     }
 }
