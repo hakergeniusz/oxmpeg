@@ -818,6 +818,58 @@ fn aac_and_pcm_codec_uls_map() {
     assert_eq!(wrapping_kind(&j2k, true), Wrapping::Clip);
 }
 
+/// One AES3 word as stored by SMPTE 331M: 24-bit sample in bits 4..28, low
+/// 4 bits of auxiliary data.
+fn aes3_word(sample24: u32, channel: u32) -> [u8; 4] {
+    ((sample24 << 4) | (channel & 0xf)).to_le_bytes()
+}
+
+#[test]
+fn d10_aes3_unpacks_channels_and_drops_aux_bits() {
+    // Two 32-byte groups of 8 channels after the 4-byte SMPTE 331M header.
+    let mut elem = vec![0u8, 0, 0, 0];
+    let mut samples = Vec::new();
+    for g in 0..2u32 {
+        for c in 0..8u32 {
+            let s = 0x123456 + g * 8 + c;
+            samples.push(s);
+            elem.extend_from_slice(&aes3_word(s, c));
+        }
+    }
+
+    let want24: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| s.to_le_bytes()[..3].to_vec())
+        .collect();
+    assert_eq!(unpack_d10_aes3(&elem, 8, 24).unwrap(), want24);
+
+    // A 4-channel stream keeps the first 4 words of each group and skips
+    // channels 4..8, which are always stored.
+    let want4: Vec<u8> = (0..2u32)
+        .flat_map(|g| (0..4u32).map(move |c| 0x123456 + g * 8 + c))
+        .flat_map(|s| s.to_le_bytes()[..3].to_vec())
+        .collect();
+    assert_eq!(unpack_d10_aes3(&elem, 4, 24).unwrap(), want4);
+
+    // 16-bit output keeps the top 16 bits of every 24-bit sample.
+    let want16: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| ((s >> 8) as u16).to_le_bytes().to_vec())
+        .collect();
+    assert_eq!(unpack_d10_aes3(&elem, 8, 16).unwrap(), want16);
+}
+
+#[test]
+fn d10_aes3_rejects_invalid_elements() {
+    assert!(unpack_d10_aes3(&[0u8; 4], 0, 24).is_err());
+    assert!(unpack_d10_aes3(&[0u8; 4], 9, 24).is_err());
+    let oversized = vec![0u8; D10_AES3_MAX_LEN as usize + 1];
+    assert!(unpack_d10_aes3(&oversized, 8, 24).is_err());
+    // Shorter than the header or a full group: nothing to unpack.
+    assert!(unpack_d10_aes3(&[0u8; 3], 8, 24).unwrap().is_empty());
+    assert!(unpack_d10_aes3(&[0u8; 4 + 31], 8, 24).unwrap().is_empty());
+}
+
 #[test]
 fn rejects_mxf_without_essence() {
     let mut b = Builder::new();
@@ -927,6 +979,162 @@ fn ffmpeg_generated_multitrack_packets_match_ffprobe() {
         .map(|p| (p.stream_index, p.pts, p.data.size()))
         .collect();
     assert_eq!(ours, expected);
+}
+
+/// Runs one generated D-10 file through ffprobe/ffmpeg and through the
+/// demuxer, comparing the packet list and the unpacked PCM payload.
+fn check_d10_file(ffmpeg: &str, ffprobe: &str, path: &str, bits: u32, pcm_format: &str) {
+    let out = std::process::Command::new(ffprobe)
+        .args([
+            "-hide_banner",
+            "-show_packets",
+            "-show_entries",
+            "packet=stream_index,pts,dts,duration,size",
+            "-of",
+            "csv",
+            path,
+        ])
+        .output()
+        .unwrap();
+    // CSV packet rows are `packet,<stream_index>,<pts>,<dts>,<duration>,<size>`.
+    let expected: Vec<(usize, i64, i64, i64, usize)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split(',');
+            if f.next()? != "packet" {
+                return None;
+            }
+            Some((
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    assert!(!expected.is_empty(), "ffprobe returned no packets");
+
+    // ffmpeg -c copy passes the demuxed (already unpacked) PCM through, so
+    // its raw output is the reference for the bytes we must produce.
+    let pcm = std::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:a",
+            "-c",
+            "copy",
+            "-f",
+            pcm_format,
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pcm.status.success(),
+        "ffmpeg -c copy failed: {}",
+        String::from_utf8_lossy(&pcm.stderr)
+    );
+    let reference_pcm = pcm.stdout;
+
+    let mut input = InputContext::open(path).unwrap();
+    assert_eq!(input.nb_streams(), 2);
+    let audio = input.stream(1).unwrap();
+    assert_eq!(audio.codec_params.media_type, MediaType::Audio);
+    assert_eq!(audio.codec_params.sample_rate, 48000);
+    assert_eq!(audio.codec_params.channel_layout.nb_channels, 8);
+    assert_eq!(audio.codec_params.bits_per_coded_sample, bits);
+
+    let pkts = read_all_packets(&mut input);
+    let ours: Vec<(usize, i64, i64, i64, usize)> = pkts
+        .iter()
+        .map(|p| (p.stream_index, p.pts, p.dts, p.duration, p.data.size()))
+        .collect();
+    // FFmpeg leaves the DTS of intra-only video unset and its generic layer
+    // derives one from has_b_frames, which our demuxer API does not have, so
+    // video drops dts; the audio stream (the D-10 essence this test covers)
+    // must match exactly.
+    let video = |l: &[(usize, i64, i64, i64, usize)]| {
+        l.iter()
+            .filter(|p| p.0 == 0)
+            .map(|p| (p.0, p.1, p.3, p.4))
+            .collect::<Vec<_>>()
+    };
+    let audio = |l: &[(usize, i64, i64, i64, usize)]| {
+        l.iter().filter(|p| p.0 == 1).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(video(&ours), video(&expected), "video packets ({bits}-bit)");
+    assert_eq!(audio(&ours), audio(&expected), "audio packets ({bits}-bit)");
+
+    let our_pcm: Vec<u8> = pkts
+        .iter()
+        .filter(|p| p.stream_index == 1)
+        .flat_map(|p| p.data.data().to_vec())
+        .collect();
+    assert_eq!(our_pcm, reference_pcm, "unpacked PCM ({bits}-bit)");
+}
+
+/// Generates D-10 MXFs (MPEG-2 video + 8-channel AES3 audio) with ffmpeg's
+/// `mxf_d10` muxer and checks both the 24-bit and the 16-bit AES3 unpacking.
+#[test]
+fn ffmpeg_generated_d10_aes3_packets_match_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        eprintln!("SKIP: ffmpeg/ffprobe not available");
+        return;
+    };
+    for (codec, bits, pcm_format) in [("pcm_s24le", 24u32, "s24le"), ("pcm_s16le", 16, "s16le")] {
+        let path = tmp_path(&format!("oxmpeg_mxf_d10_{bits}.mxf"));
+        let mux = std::process::Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=25:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-ac",
+                "8",
+                "-c:v",
+                "mpeg2video",
+                "-b:v",
+                "30M",
+                "-minrate",
+                "30M",
+                "-maxrate",
+                "30M",
+                "-bufsize",
+                "30M",
+                "-rc_init_occupancy",
+                "30M",
+                "-c:a",
+                codec,
+                "-f",
+                "mxf_d10",
+                path.as_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            mux.status.success(),
+            "ffmpeg could not write a D-10 MXF ({codec}): {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        check_d10_file(&ffmpeg, &ffprobe, &path, bits, pcm_format);
+    }
 }
 
 #[test]

@@ -490,6 +490,41 @@ during the forward header scan.
 the first essence partition; index-less files fail to seek instead of
 seeking approximately.
 
+### D-10 AES3 unpacking of zero-channel essence
+
+**FFmpeg**: `mxf_get_d10_aes3_packet()` with `ch_layout.nb_channels == 0`
+terminates its loop immediately and yields an empty packet.
+
+**Oxmpeg**: `unpack_d10_aes3()` rejects `channels == 0` with
+`Error::InvalidData`. The guard is required because a zero channel count
+would make the inner loop consume no input and never advance the source
+slice, spinning forever. A zero-channel D-10 essence element aborts
+demuxing instead of producing empty packets.
+
+**Impact**: Malformed D-10 descriptors with `ChannelCount == 0` fail fast
+with an error instead of emitting empty packets; well-formed D-10 files
+(8 channels) are unaffected.
+
+### D-10 AES3 with clip wrapping
+
+**FFmpeg**: checks the `06 01 10` AES3 key after the wrapping size
+adjustment. Without an index (`next_ofs - pos` per edit unit) it chunks the
+essence into up to 32 MiB pieces and rejects any piece larger than 61444
+bytes with `InvalidData`; with an index it unpacks one frame per edit unit.
+
+**Oxmpeg**: D-10 AES3 essence never takes the clip-wrapped fast path (the
+stored AES3 words are not PCM). A clip-wrapped element of at most 61444
+bytes (one frame) is unpacked whole; a larger multi-frame element fails
+with `InvalidData` instead of being split, because frame sizes are not
+known without an index. Frame-wrapped D-10 (the SMPTE 386M norm) is
+unaffected. Seeking into clip-wrapped essence emits bytes from the seek
+position without AES3 unpacking, matching the pre-existing raw-PCM
+behavior of the clip-wrapped path.
+
+**Impact**: Clip-wrapped multi-frame D-10 files fail loudly instead of
+producing misaligned PCM; such files do not occur in practice (D-10 is
+frame-wrapped per SMPTE 386M).
+
 DIV_EOF_9
 ## PGS bitmap subtitle decoder
 
