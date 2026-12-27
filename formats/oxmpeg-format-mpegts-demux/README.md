@@ -7,7 +7,9 @@
 Pure-Rust MPEG-2 Transport Stream demuxer:
 
 - 188/192/204-byte packet synchronisation and `analyze()`-based packet-size detection
-- PSI section reassembly with CRC-32/MPEG-2 validation, PAT and PMT parsing
+- PSI section reassembly with CRC-32/MPEG-2 validation, multi-section PAT/PMT
+  table reassembly (`section_number`/`last_section_number`) with
+  version-change re-parsing, PAT and PMT parsing
 - SDT parsing: service descriptors fill `Program` metadata (`service_name`,
   `service_provider`, `service_type`), decoded from DVB strings (UTF-8 marker
   exact, single-byte encodings mapped byte-for-byte)

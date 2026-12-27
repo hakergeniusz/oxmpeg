@@ -6,6 +6,8 @@
 //! read-only from `$FATE_SUITE`; tests skip cleanly when the suite or
 //! `ffmpeg` is unavailable.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -329,6 +331,145 @@ fn fate_packet_boundaries_match_ffmpeg() {
     for (i, (w, f)) in produced.iter().zip(expected.iter()).enumerate() {
         assert_eq!(w, f, "PES packet {i} differs (oxmpeg={w:?}, ffmpeg={f:?})");
     }
+}
+
+/// ffprobe's view of one program, parsed from `-show_programs -of compact`.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProbedProgram {
+    id: u32,
+    pmt_pid: u16,
+    pcr_pid: u16,
+    /// `codec_name` of every stream in the program, sorted.
+    codecs: Vec<String>,
+}
+
+/// Run `ffprobe -show_programs` and parse it. Returns `None` only when
+/// ffprobe is not installed; if it runs, its output must be understood, so a
+/// broken cross-check fails the test instead of silently skipping it.
+fn ffprobe_programs(path: &str) -> Option<Vec<ProbedProgram>> {
+    if !common::require_interop_ffmpeg("ffprobe") {
+        return None;
+    }
+    let output = Command::new("ffprobe")
+        .args(["-v", "quiet", "-show_programs", "-of", "compact"])
+        .arg(path)
+        .output()
+        .ok()?;
+    assert!(output.status.success(), "ffprobe failed on {path}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut programs: Vec<ProbedProgram> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('|');
+        let kind = fields.next().unwrap();
+        let kv: Vec<(&str, &str)> = fields.filter_map(|f| f.split_once('=')).collect();
+        let get = |key: &str| kv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        match kind {
+            "program" => programs.push(ProbedProgram {
+                id: get("program_id").expect("program_id").parse().unwrap(),
+                pmt_pid: get("pmt_pid").expect("pmt_pid").parse().unwrap(),
+                pcr_pid: get("pcr_pid").expect("pcr_pid").parse().unwrap(),
+                codecs: Vec::new(),
+            }),
+            "stream" => programs
+                .last_mut()
+                .expect("stream line before program line")
+                .codecs
+                .push(normalize_codec(get("codec_name").expect("codec_name"))),
+            _ => {}
+        }
+    }
+    for program in &mut programs {
+        program.codecs.sort();
+    }
+    programs.sort();
+    Some(programs)
+}
+
+/// Normalize a codec name to the identity both sides can agree on. A PMT only
+/// signals "MPEG audio" (stream_type 0x03/0x04, which FFmpeg maps to MP3),
+/// while ffprobe probes the payload and may report MP2 or MP3, so both
+/// collapse to one family name.
+fn normalize_codec(name: &str) -> String {
+    match name {
+        "mp2" | "mp3" => "mpeg-audio".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `CodecId` to ffprobe's `codec_name` for the codecs this fixture produces.
+fn codec_name(codec_id: CodecId) -> &'static str {
+    match codec_id {
+        CodecId::Mpeg2video => "mpeg2video",
+        CodecId::Mp2 | CodecId::Mp3 => "mpeg-audio",
+        _ => "?",
+    }
+}
+
+/// A real ffmpeg-muxed TS (MPEG-2 video + MP2 audio) demuxed by us and probed
+/// by ffprobe: program numbers, PMT/PCR PIDs and stream codecs must agree.
+#[test]
+fn ffmpeg_generated_ts_matches_ffprobe() {
+    if !common::require_interop_ffmpeg("ffmpeg") {
+        return;
+    }
+    let tmp = common::TempDir::new("mpegts_ffprobe");
+    let path = tmp.path("generated.ts");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=64x64:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "mp2",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&path)
+        .status();
+    let Ok(status) = status else {
+        return;
+    };
+    if !status.success() {
+        eprintln!("SKIP: ffmpeg could not generate the TS fixture");
+        return;
+    }
+    let Some(probed) = ffprobe_programs(&path) else {
+        return;
+    };
+    assert!(!probed.is_empty(), "ffprobe reported no programs");
+
+    let input = InputContext::open(&path).unwrap();
+    let mut ours: Vec<ProbedProgram> = input
+        .programs
+        .iter()
+        .map(|p| ProbedProgram {
+            id: p.id,
+            pmt_pid: p.pmt_pid,
+            pcr_pid: p.pcr_pid,
+            codecs: {
+                let mut codecs: Vec<String> = p
+                    .stream_indices
+                    .iter()
+                    .map(|&i| codec_name(input.streams[i].codec_params.codec_id).to_string())
+                    .collect();
+                codecs.sort();
+                codecs
+            },
+        })
+        .collect();
+    ours.sort();
+    assert_eq!(ours, probed, "demuxed programs must match ffprobe");
 }
 
 /// Timestamp seeking on a seekable TS: the PCR-to-byte ratio jumps near the
