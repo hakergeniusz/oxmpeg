@@ -12,7 +12,7 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder};
 use oxmpeg_codec_vp8::decoder::Vp8Decoder;
 use oxmpeg_codec_vp8::header::{decode_frame_header, initial_probabilities};
-use oxmpeg_codec_vp8::types::LfDelta;
+use oxmpeg_codec_vp8::types::{LfDelta, Segmentation};
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::frame::{Frame, FramePlane};
@@ -102,6 +102,7 @@ fn main() {
             packet.data.data(),
             &initial_probabilities(),
             &LfDelta::default(),
+            &Segmentation::default(),
             width as u32,
             height as u32,
         )

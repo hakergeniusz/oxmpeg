@@ -6,8 +6,12 @@ all-features = true
 
 [advisories]
 # All advisories that previously needed ignores have semver-compatible fixes;
-# Cargo.lock is updated to those versions. Keep this list empty.
-ignore = []
+# Cargo.lock is updated to those versions. Keep this list empty, except:
+# RUSTSEC-2026-0724 (zbus unknown D-Bus header field): zbus 6.8.0 is updated to
+# 6.9.0 here, but the remaining zbus 5.19.0 pulled transitively by
+# gpui_platform_linux/accesskit_unix has no patched 5.x release (advisory
+# patched range is >=6.9.0 only).
+ignore = ["RUSTSEC-2026-0724"]
 
 [licenses]
 confidence-threshold = 0.8
