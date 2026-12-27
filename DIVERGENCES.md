@@ -76,6 +76,19 @@ only priming signal is FAAC's version string in the first frame's fill
 element; the decoder trims one AAC frame for it exactly like FFmpeg's
 `decode_fill` (`avci->skip_samples = 1024`).
 
+### CAF skip-samples side data
+
+**FFmpeg**: The CAF demuxer attaches `AV_PKT_DATA_SKIP_SAMPLES` for
+packet-table priming and remainder. It rescales skip/discard counts with
+`trim_samples()` (AAC implicit-SBR time base) and, for ALAC/FLAC/Opus,
+derives coded samples via `ff_mov_packet_samples()` when trimming the
+remainder.
+
+**Oxmpeg**: The CAF demuxer emits `SkipSamples` side data for constant-frame
+packets (the case LPCM uses) with raw frame counts. `trim_samples()` rescaling
+and ALAC/FLAC/Opus coded-sample remainder trimming are not implemented yet;
+the demuxer currently maps only `lpcm`/`alaw`/`ulaw` CAF tags to codec IDs.
+
 ## Decoder Implementation Differences
 
 ### Opus decoder quality
