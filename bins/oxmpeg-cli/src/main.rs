@@ -5955,6 +5955,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubWebvtt
         | CodecId::SubHdmvText
         | CodecId::SubTtml => MediaType::Subtitle,
+        CodecId::TimedId3 => MediaType::Data,
         CodecId::Ffmetadata => MediaType::Data,
         CodecId::DvdNav => MediaType::Data,
     }

@@ -17,10 +17,13 @@ Pure-Rust MPEG-2 Transport Stream demuxer:
   exposed as `ProgramEvent`s through `Demuxer::program_events()` and
   `InputContext::program_events()`, deduplicated per service/event id
 - PID-to-stream mapping with stream-type to `CodecId` conversion (H264, HEVC,
-  MPEG-2 video, MP3, AAC, AC-3/E-AC-3, AV1/Opus via registration descriptors)
+  MPEG-2 video, MP3, AAC, AC-3/E-AC-3, AV1/Opus via registration descriptors,
+  timed ID3 metadata PIDs via the metadata descriptor)
 - AC-3/E-AC-3 descriptor mapping (DVB 0x6a/0x7a, ATSC 0x81) for private-data
   streams whose codec is not named by the stream type
-- PES assembly with PTS/DTS extraction, PES length handling and padding skip
+- PES assembly with PTS/DTS extraction, PES length handling and padding skip;
+  ID3 payloads of a timed-metadata stream are also folded into the stream
+  metadata
 - `Demuxer` trait (`read_header`/`read_packet`/`seek`), `DemuxerFactory` and
   `inventory::submit!` registration under the name `mpegts`
 

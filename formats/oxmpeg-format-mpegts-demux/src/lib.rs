@@ -32,6 +32,7 @@ use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
     Program, ProgramEvent, SeekFlags, Stream,
 };
+use oxmpeg_format::id3v2;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::{debug, trace, warn};
@@ -213,12 +214,35 @@ impl MpegTsDemuxer {
             for section in sections {
                 self.dispatch_section(pid, section);
             }
-        } else if !header_scan && let Some(pes) = self.pes.get_mut(&pid) {
-            for pkt in pes.push_data(payload, is_start, pes_pos, MAX_PACKET_SIZE) {
-                self.pending_packets.push_back(pkt);
+        } else if !header_scan {
+            let packets = if let Some(pes) = self.pes.get_mut(&pid) {
+                pes.push_data(payload, is_start, pes_pos, MAX_PACKET_SIZE)
+            } else {
+                Vec::new()
+            };
+            for pkt in packets {
+                self.queue_packet(pkt);
             }
         }
         Ok(())
+    }
+
+    /// Queue a demuxed packet, first folding a timed-ID3 payload into the
+    /// stream metadata like FFmpeg's `timed_id3_update_metadata()`.
+    fn queue_packet(&mut self, pkt: Packet) {
+        let is_timed_id3 = self
+            .streams
+            .get(pkt.stream_index)
+            .is_some_and(|s| s.codec_params.codec_id == CodecId::TimedId3);
+        if is_timed_id3
+            && let Ok(Some((tag, _))) = id3v2::parse_tag(pkt.data.data())
+            && let Some(stream) = self.streams.get_mut(pkt.stream_index)
+        {
+            for (key, value) in tag.metadata.iter() {
+                stream.metadata.set(key, value);
+            }
+        }
+        self.pending_packets.push_back(pkt);
     }
 
     /// Route a complete PSI section to the PAT, PMT or SDT callback.
@@ -340,6 +364,7 @@ impl MpegTsDemuxer {
             p += 5;
             let desc_end = (p + es_info_len).min(end);
             let mut es_reg_desc = 0u32;
+            let mut metadata_tag = None;
             let mut language = None;
             let mut desc_codec = None;
             let mut dp = p;
@@ -352,6 +377,30 @@ impl MpegTsDemuxer {
                 }
                 if tag == descriptor::REGISTRATION && len >= 4 {
                     es_reg_desc = u32::from_le_bytes(section[dp..dp + 4].try_into().unwrap());
+                } else if tag == descriptor::METADATA {
+                    // FFmpeg's METADATA_DESCRIPTOR handler: skip the
+                    // application format and format identifier when the
+                    // application format is 0xffff, then read the metadata
+                    // format identifier after the 0xff metadata format.
+                    let mut mp = dp;
+                    let mut mlen = len;
+                    let app = if mlen >= 2 {
+                        let v = u16::from_be_bytes([section[mp], section[mp + 1]]);
+                        mp += 2;
+                        mlen -= 2;
+                        v
+                    } else {
+                        0
+                    };
+                    if app == 0xffff && mlen >= 4 {
+                        mp += 4;
+                        mlen -= 4;
+                    }
+                    if mlen >= 5 && section[mp] == 0xff {
+                        metadata_tag = Some(u32::from_le_bytes(
+                            section[mp + 1..mp + 5].try_into().unwrap(),
+                        ));
+                    }
                 } else if tag == descriptor::ISO_639_LANGUAGE && len >= 3 {
                     language = Some(
                         section[dp..dp + 3]
@@ -367,7 +416,7 @@ impl MpegTsDemuxer {
             p = desc_end;
 
             let (mut codec_id, mut media_type) =
-                stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
+                stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc, metadata_tag);
             // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
             // descriptor table only while the stream type left it unknown.
             if codec_id == CodecId::None
@@ -387,7 +436,7 @@ impl MpegTsDemuxer {
                 idx
             } else {
                 let mut params = CodecParameters::new(codec_id, media_type);
-                params.codec_tag = u32::from(stream_type);
+                params.codec_tag = metadata_tag.unwrap_or(u32::from(stream_type));
                 params.time_base = Rational::new(1, 90000);
                 if media_type == MediaType::Video {
                     params.pixel_format = PixelFormat::Yuv420p;
@@ -856,6 +905,7 @@ fn stream_type_to_codec(
     stream_type: u8,
     prog_reg_desc: u32,
     es_reg_desc: u32,
+    metadata_tag: Option<u32>,
 ) -> (CodecId, MediaType) {
     let reg_desc = if es_reg_desc != 0 {
         es_reg_desc
@@ -870,6 +920,7 @@ fn stream_type_to_codec(
     // *program* registration descriptor is "HDMV" or "HDPR".
     let is_hdmv = prog_reg_desc == u32::from_le_bytes(*b"HDMV")
         || prog_reg_desc == u32::from_le_bytes(*b"HDPR");
+    let id3_reg = u32::from_le_bytes(*b"ID3 ");
     match stream_type {
         stream_type::VIDEO_MPEG1 | stream_type::VIDEO_MPEG2 => {
             (CodecId::Mpeg2video, MediaType::Video)
@@ -889,6 +940,11 @@ fn stream_type_to_codec(
         }
         stream_type::ATSC_AUDIO_EAC3 | stream_type::HLS_SE_AUDIO_EAC3 => {
             (CodecId::Eac3, MediaType::Audio)
+        }
+        // The METADATA PID is identified by its metadata descriptor (FFmpeg's
+        // METADATA_types[]) or a registration descriptor, not by stream type.
+        stream_type::METADATA if metadata_tag == Some(id3_reg) || reg_desc == id3_reg => {
+            (CodecId::TimedId3, MediaType::Data)
         }
         stream_type::PRIVATE_DATA if reg_desc == av1_reg => (CodecId::Av1, MediaType::Video),
         stream_type::PRIVATE_DATA if reg_desc == opus_reg => (CodecId::Opus, MediaType::Audio),
@@ -1034,10 +1090,9 @@ impl Demuxer for MpegTsDemuxer {
                     /* flush pes data left, in stream order (FFmpeg walks PIDs) */
                     for i in 0..self.stream_to_pid.len() {
                         let pid = self.stream_to_pid[i];
-                        if let Some(pes) = self.pes.get_mut(&pid)
-                            && let Some(pkt) = pes.flush_packet()
-                        {
-                            self.pending_packets.push_back(pkt);
+                        let flushed = self.pes.get_mut(&pid).and_then(|pes| pes.flush_packet());
+                        if let Some(pkt) = flushed {
+                            self.queue_packet(pkt);
                         }
                     }
                     self.last_pos = io.tell()?;
@@ -1197,6 +1252,7 @@ inventory::submit!(&MpegTsDemuxerFactory as &dyn DemuxerFactory);
 mod tests {
     use std::io::SeekFrom;
 
+    use oxmpeg_format::id3v2;
     use oxmpeg_format::io::BufferedIo;
 
     use super::*;
@@ -1306,6 +1362,11 @@ mod tests {
             body.extend_from_slice(desc);
         }
         section(constants::PMT_TID, 1, &body)
+    }
+
+    /// One PMT section whose ES entries carry explicit descriptor bytes.
+    fn pmt_with_descriptors(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        pmt_with_desc(entries)
     }
 
     /// PMT whose stream entries carry raw ES descriptors.
@@ -1485,6 +1546,52 @@ mod tests {
         assert_eq!(packets[0].dts, 90000);
         assert_eq!(packets[1].stream_index, 1);
         assert_eq!(packets[1].data.data(), b"mp3 audio");
+    }
+
+    #[test]
+    fn demuxes_id3_metadata_pid() {
+        // Metadata descriptor: 0x26, len 13, 0xffff, "ID3 ", 0xff, "ID3 ",
+        // service id 0, locator/carriage flags 0x0f (FFmpeg mpegtsenc.c).
+        let metadata_desc = [
+            0x26, 0x0d, 0xff, 0xff, b'I', b'D', b'3', b' ', 0xff, b'I', b'D', b'3', b' ', 0x00,
+            0x0f,
+        ];
+
+        let mut writer = id3v2::Id3v2Writer::new(4).unwrap();
+        let mut tag_metadata = Metadata::new();
+        tag_metadata.set("title", "Timed ID3");
+        writer.write_metadata(&tag_metadata).unwrap();
+        let id3 = writer.finish(0);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_descriptors(&[(stream_type::METADATA, 0x102, &metadata_desc)]),
+        ));
+        data.extend_from_slice(&ts_packet(
+            0x102,
+            true,
+            0,
+            &pes(constants::stream_id::PRIVATE_STREAM_1, 90_000, &id3),
+        ));
+
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        let params = &header.streams[0].codec_params;
+        assert_eq!(params.codec_id, CodecId::TimedId3);
+        assert_eq!(params.media_type, MediaType::Data);
+        assert_eq!(params.codec_tag, u32::from_le_bytes(*b"ID3 "));
+
+        let packet = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(packet.stream_index, 0);
+        assert_eq!(packet.data.data(), id3.as_slice());
+        assert_eq!(packet.pts, 90_000);
+        // FFmpeg's timed_id3_update_metadata() folds the tag into the stream
+        // metadata.
+        assert_eq!(demuxer.streams[0].metadata.get("title"), Some("Timed ID3"));
     }
 
     #[test]
@@ -1751,7 +1858,7 @@ mod tests {
             (stream_type::HLS_SE_AUDIO_EAC3, CodecId::Eac3),
         ] {
             assert_eq!(
-                stream_type_to_codec(st, 0, 0),
+                stream_type_to_codec(st, 0, 0, None),
                 (want, MediaType::Audio),
                 "stream type {st:#04x}"
             );
@@ -1799,15 +1906,21 @@ mod tests {
     #[test]
     fn av1_registration_descriptor() {
         assert_eq!(
-            stream_type_to_codec(stream_type::PRIVATE_DATA, u32::from_le_bytes(*b"AV01"), 0).0,
+            stream_type_to_codec(
+                stream_type::PRIVATE_DATA,
+                u32::from_le_bytes(*b"AV01"),
+                0,
+                None
+            )
+            .0,
             CodecId::Av1
         );
         assert_eq!(
-            stream_type_to_codec(stream_type::VIDEO_H264, 0, 0).0,
+            stream_type_to_codec(stream_type::VIDEO_H264, 0, 0, None).0,
             CodecId::H264
         );
         assert_eq!(
-            stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0).0,
+            stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0, None).0,
             CodecId::Aac
         );
     }
@@ -1846,7 +1959,8 @@ mod tests {
             stream_type_to_codec(
                 stream_type::BLURAY_SUBTITLE_PGS,
                 u32::from_le_bytes(*b"HDMV"),
-                0
+                0,
+                None
             ),
             (CodecId::SubPgs, MediaType::Subtitle)
         );
@@ -1854,13 +1968,14 @@ mod tests {
             stream_type_to_codec(
                 stream_type::BLURAY_SUBTITLE_TEXT,
                 u32::from_le_bytes(*b"HDPR"),
-                0
+                0,
+                None
             ),
             (CodecId::SubHdmvText, MediaType::Subtitle)
         );
         // Without the HDMV registration the types stay unknown.
         assert_eq!(
-            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0),
+            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0, None),
             (CodecId::None, MediaType::Data)
         );
     }

@@ -19,6 +19,11 @@ and `service_provider` program metadata tags; for the default single service
 the same tags are read from `Muxer::set_metadata()` (FFmpeg's
 `AVFormatContext` metadata).
 
+Data streams with `CodecId::TimedId3` are muxed like FFmpeg's
+`AV_CODEC_ID_TIMED_ID3`: stream type `0x15` (metadata), PES stream id
+`0xbd` (private stream 1), the data alignment indicator in the PES header,
+and the ID3 metadata descriptor (`0x26`) in the PMT.
+
 A PCR PID that is not one of the output streams (a dedicated PCR PID in
 `0x0020..=0x1FFA`) is carried in adaptation-only packets on its own PID every
 20 ms of PCR time, like FFmpeg's `mpegts_insert_pcr_only_pid()`. The PCR
