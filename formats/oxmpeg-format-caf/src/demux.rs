@@ -18,7 +18,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideDataType};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_format::demuxer::{
@@ -56,6 +56,13 @@ pub struct CafDemuxer {
     /// Raw data size in bytes, or -1 when the data chunk size is unknown.
     data_size: i64,
     remainder: u32,
+    /// Decoded samples to skip on the next packet (`caf->skip_samples` in
+    /// FFmpeg). Initialized to the packet-table priming and cleared after the
+    /// first packet that carries it.
+    skip_samples: u32,
+    /// Valid (trimmed) stream duration in frames, matching FFmpeg's
+    /// `st->duration` used by the skip/discard calculation.
+    valid_duration: i64,
     pakt: Option<Pakt>,
     header_read: bool,
 }
@@ -71,6 +78,8 @@ impl CafDemuxer {
             data_start: 0,
             data_size: 0,
             remainder: 0,
+            skip_samples: 0,
+            valid_duration: 0,
             pakt: None,
             header_read: false,
         }
@@ -169,6 +178,7 @@ impl CafDemuxer {
             remainder,
         });
         self.remainder = remainder;
+        self.skip_samples = priming;
         self.frame_cnt = -(i64::from(priming));
         Ok(())
     }
@@ -468,6 +478,7 @@ impl Demuxer for CafDemuxer {
         }
 
         self.header_read = true;
+        self.valid_duration = duration;
 
         let mut stream = Stream::new(0, params);
         stream.time_base = Rational::new(1, stream.codec_params.sample_rate as i32);
@@ -519,21 +530,15 @@ impl Demuxer for CafDemuxer {
         let mut pkt_size = i64::from(self.bytes_per_packet);
 
         if pkt_size > 0 && pkt_frames == 1 {
-            // Frame a whole number of samples into one packet.
+            // Frame a whole number of samples into one packet (pcm_packet_size).
             pkt_size = (CAF_MAX_PKT_SIZE as i64 / pkt_size) * pkt_size;
             pkt_size = pkt_size.min(left);
             pkt_frames = pkt_size / i64::from(self.bytes_per_packet);
-        } else if pkt_frames > 1 {
-            if let Some(pakt) = self.pakt
-                && self.packet_cnt + 1 == self.num_packets
-            {
-                pkt_frames -= i64::from(pakt.remainder);
-            }
-        } else {
+        } else if pkt_frames < 1 || pkt_size < 1 {
             return Err(Error::InvalidData);
         }
 
-        if pkt_size <= 0 || pkt_frames <= 0 || pkt_size > left {
+        if pkt_size > left {
             return Err(Error::InvalidData);
         }
 
@@ -550,6 +555,30 @@ impl Demuxer for CafDemuxer {
         pkt.stream_index = 0;
         pkt.flags = PacketFlags::KEY;
         pkt.pos = pos as i64;
+
+        // FFmpeg's cafdec.c read_packet() attaches AV_PKT_DATA_SKIP_SAMPLES
+        // side data (10 bytes: skip_start u32le, discard_end u32le, two
+        // reason bytes) when priming and/or remainder apply. Priming is sent
+        // on the first packet; discard is the number of decoded samples past
+        // the valid duration that fall inside this packet.
+        let mut discard: u32 = 0;
+        if self.remainder > 0 {
+            let end = self.frame_cnt.saturating_add(pkt_frames);
+            let over = (end - self.valid_duration).clamp(0, pkt_frames);
+            discard = u32::try_from(over).unwrap_or(u32::MAX);
+        }
+        if self.skip_samples > 0 || discard > 0 {
+            let mut side = Vec::with_capacity(10);
+            side.extend_from_slice(&self.skip_samples.to_le_bytes());
+            side.extend_from_slice(&discard.to_le_bytes());
+            side.push(0); // reason for start skip
+            side.push(0); // reason for end discard
+            pkt.side_data.push(oxmpeg_core::packet::PacketSideData {
+                data_type: PacketSideDataType::SkipSamples,
+                data: side,
+            });
+            self.skip_samples = 0;
+        }
 
         self.packet_cnt += 1;
         self.frame_cnt += pkt_frames;
@@ -583,6 +612,8 @@ impl Demuxer for CafDemuxer {
             - self.pakt.map(|p| i64::from(p.priming)).unwrap_or(0);
 
         io.seek(self.data_start.saturating_add(pos as u64))?;
+        // FFmpeg read_seek(): skip the remaining priming when landing inside it.
+        self.skip_samples = (-frame_cnt).max(0).min(i64::from(u32::MAX)) as u32;
         self.packet_cnt = packet_cnt;
         self.frame_cnt = frame_cnt;
         Ok(())
@@ -639,6 +670,9 @@ inventory::submit!(&CafDemuxerFactory as &dyn DemuxerFactory);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use oxmpeg_core::packet::{Packet, PacketSideDataType};
+    use oxmpeg_format::io::IoContext;
 
     #[test]
     fn lpcm_mapping_matches_ffmpeg() {
@@ -713,5 +747,212 @@ mod tests {
             }),
             0
         );
+    }
+
+    /// In-memory I/O context for synthetic CAF streams.
+    struct MemIo {
+        data: Vec<u8>,
+        pos: usize,
+        seekable: bool,
+    }
+
+    impl IoContext for MemIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::InvalidArgument)
+        }
+        fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
+            if !self.seekable {
+                return Err(Error::InvalidArgument);
+            }
+            self.pos = match pos {
+                std::io::SeekFrom::Start(p) => p as usize,
+                std::io::SeekFrom::Current(p) => (self.pos as i64 + p).max(0) as usize,
+                std::io::SeekFrom::End(p) => (self.data.len() as i64 + p).max(0) as usize,
+            };
+            Ok(self.pos as u64)
+        }
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+        fn is_seekable(&self) -> bool {
+            self.seekable
+        }
+    }
+
+    /// Build a minimal CAF byte stream: `caff` header, an LPCM stereo `desc`
+    /// chunk, a `pakt` chunk with the given priming and remainder, and a
+    /// `data` chunk holding `num_packets * bytes_per_packet` zero bytes.
+    fn make_caf(
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        priming: u32,
+        remainder: u32,
+        num_packets: i64,
+    ) -> Vec<u8> {
+        let data_len = (num_packets as usize) * (bytes_per_packet as usize);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"caff");
+        buf.extend_from_slice(&1u16.to_be_bytes()); // version
+        buf.extend_from_slice(&0u16.to_be_bytes()); // flags
+        // desc chunk, 32-byte payload.
+        buf.extend_from_slice(b"desc");
+        buf.extend_from_slice(&32u64.to_be_bytes());
+        let rate: f64 = 44100.0;
+        buf.extend_from_slice(&rate.to_be_bytes());
+        buf.extend_from_slice(b"lpcm"); // codec tag, little-endian
+        buf.extend_from_slice(&2u32.to_be_bytes()); // flags: LE integer
+        buf.extend_from_slice(&bytes_per_packet.to_be_bytes());
+        buf.extend_from_slice(&frames_per_packet.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes()); // channels
+        buf.extend_from_slice(&16u32.to_be_bytes()); // bits per channel
+        // pakt chunk.
+        buf.extend_from_slice(b"pakt");
+        buf.extend_from_slice(&24u64.to_be_bytes());
+        buf.extend_from_slice(&(num_packets as u64).to_be_bytes());
+        let valid_frames =
+            i64::from(frames_per_packet) * num_packets - i64::from(priming) - i64::from(remainder);
+        buf.extend_from_slice(&(valid_frames as u64).to_be_bytes());
+        buf.extend_from_slice(&priming.to_be_bytes());
+        buf.extend_from_slice(&remainder.to_be_bytes());
+        // data chunk: 4-byte edit count + payload.
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&(4u64 + data_len as u64).to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes()); // edit count
+        buf.resize(buf.len() + data_len, 0);
+        buf
+    }
+
+    /// Returns the SkipSamples side data payload of a packet, if present.
+    fn skip_samples_side_data(pkt: &Packet) -> Option<&[u8]> {
+        pkt.side_data
+            .iter()
+            .find(|sd| sd.data_type == PacketSideDataType::SkipSamples)
+            .map(|sd| sd.data.as_slice())
+    }
+
+    fn skip_samples_payload(skip_start: u32, discard_end: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity(10);
+        data.extend_from_slice(&skip_start.to_le_bytes());
+        data.extend_from_slice(&discard_end.to_le_bytes());
+        data.push(0);
+        data.push(0);
+        data
+    }
+
+    #[test]
+    fn read_packet_attaches_skip_samples_side_data() {
+        // 3 packets of 4096 bytes (1024 frames) each; priming on the first
+        // packet, remainder on the last. Matches FFmpeg cafdec.c: 10-byte
+        // AV_PKT_DATA_SKIP_SAMPLES (skip_start u32le, discard_end u32le,
+        // two reason bytes).
+        let bytes_per_packet = 4096u32;
+        let frames_per_packet = 1024u32;
+        let priming = 512u32;
+        let remainder = 256u32;
+        let num_packets = 3i64;
+        let caf = make_caf(
+            bytes_per_packet,
+            frames_per_packet,
+            priming,
+            remainder,
+            num_packets,
+        );
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+
+        let mut packets = Vec::new();
+        loop {
+            match demuxer.read_packet(&mut io) {
+                Ok(pkt) => packets.push(pkt),
+                Err(Error::Eof) => break,
+                Err(e) => panic!("read_packet: {e}"),
+            }
+        }
+        assert_eq!(packets.len(), num_packets as usize);
+        for pkt in &packets {
+            assert_eq!(pkt.duration, i64::from(frames_per_packet));
+        }
+
+        // First packet carries priming (start skip) and no end discard.
+        assert_eq!(
+            skip_samples_side_data(&packets[0]),
+            Some(skip_samples_payload(priming, 0).as_slice())
+        );
+        // Middle packets carry no skip-samples side data.
+        for pkt in &packets[1..num_packets as usize - 1] {
+            assert!(
+                skip_samples_side_data(pkt).is_none(),
+                "middle packet must not carry skip samples"
+            );
+        }
+        // Last packet carries the remainder (end discard) and no start skip.
+        assert_eq!(
+            skip_samples_side_data(packets.last().unwrap()),
+            Some(skip_samples_payload(0, remainder).as_slice())
+        );
+    }
+
+    #[test]
+    fn read_packet_attaches_skip_samples_single_packet() {
+        // When the only packet is both first and last, one side data carries
+        // both priming and remainder (FFmpeg emits one AV_PKT_DATA_SKIP_SAMPLES).
+        let caf = make_caf(4096, 1024, 64, 32, 1);
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.duration, 1024);
+        assert_eq!(
+            skip_samples_side_data(&pkt),
+            Some(skip_samples_payload(64, 32).as_slice())
+        );
+        assert!(matches!(demuxer.read_packet(&mut io), Err(Error::Eof)));
+    }
+
+    #[test]
+    fn read_packet_no_skip_samples_without_priming_or_remainder() {
+        let caf = make_caf(4096, 1024, 0, 0, 3);
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        let mut count = 0;
+        loop {
+            match demuxer.read_packet(&mut io) {
+                Ok(pkt) => {
+                    assert!(
+                        skip_samples_side_data(&pkt).is_none(),
+                        "no skip samples when priming and remainder are zero"
+                    );
+                    assert_eq!(pkt.duration, 1024);
+                    count += 1;
+                }
+                Err(Error::Eof) => break,
+                Err(e) => panic!("read_packet: {e}"),
+            }
+        }
+        assert_eq!(count, 3);
     }
 }
