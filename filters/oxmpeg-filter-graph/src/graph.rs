@@ -794,17 +794,34 @@ impl Graph {
         None
     }
 
-    /// Take one frame from the first ready input of `node_id`.
-    fn take_input_frame(&mut self, node_id: NodeId) -> Option<Frame> {
+    /// Take the frames queued on the inputs of `node_id`, one slot per input
+    /// pad in pad order.
+    ///
+    /// A slot is `None` when that pad has nothing queued. The whole vector is
+    /// `None` when no input has a frame, so the node is not ready. Multi-input
+    /// filters receive partially filled vectors and buffer what they cannot
+    /// pair yet (FFmpeg's framesync keeps the same per-input queues).
+    fn take_input_frames(&mut self, node_id: NodeId) -> Option<Vec<Option<Frame>>> {
         if self.nodes[node_id].filter.descriptor().inputs.is_empty() {
-            return self.nodes[node_id].pending.pop_front();
+            return self.nodes[node_id]
+                .pending
+                .pop_front()
+                .map(|frame| vec![Some(frame)]);
         }
-        let link_id = self.nodes[node_id]
-            .input_links
-            .iter()
-            .find(|&&link_id| !self.links[link_id].queue.is_empty())
-            .copied()?;
-        self.links[link_id].queue.pop_front()
+        let nb_inputs = self.nodes[node_id].filter.descriptor().inputs.len();
+        let input_links = self.nodes[node_id].input_links.clone();
+        let mut frames: Vec<Option<Frame>> = vec![None; nb_inputs];
+        let mut any = false;
+        for link_id in input_links {
+            let link = &mut self.links[link_id];
+            if let Some(frame) = link.queue.pop_front()
+                && let Some(slot) = frames.get_mut(link.dst_pad)
+            {
+                *slot = Some(frame);
+                any = true;
+            }
+        }
+        any.then_some(frames)
     }
 
     /// Route the frames returned by `filter_frame` downstream.
@@ -833,10 +850,10 @@ impl Graph {
         }
         let mut processed = 0usize;
         while let Some(node_id) = self.find_ready_node() {
-            let Some(frame) = self.take_input_frame(node_id) else {
+            let Some(mut frames) = self.take_input_frames(node_id) else {
                 continue;
             };
-            let outputs = self.nodes[node_id].filter.filter_frame(frame)?;
+            let outputs = self.nodes[node_id].filter.filter_frames(&mut frames)?;
             self.route_outputs(node_id, outputs);
             processed += 1;
             if processed >= MAX_RUN_STEPS {
@@ -867,6 +884,17 @@ impl Graph {
             )));
         }
         self.push(sources[0], frame)?;
+        self.run()?;
+        Ok(self.drain())
+    }
+
+    /// Inject one frame at a specific source node, run the graph and return
+    /// every frame that reached a sink.
+    ///
+    /// Like [`Self::process`] but for graphs with several sources: the caller
+    /// picks which source (input pad set) receives the frame.
+    pub fn process_at(&mut self, source: NodeId, frame: Frame) -> Result<Vec<Frame>> {
+        self.push(source, frame)?;
         self.run()?;
         Ok(self.drain())
     }
