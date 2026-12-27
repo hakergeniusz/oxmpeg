@@ -430,7 +430,8 @@ fn write_chpl(chapters: &[Chapter]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 fn write_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
-    let version = if duration > u32::MAX as u64 { 1 } else { 0 };
+    // `mov_mdhd_mvhd_tkhd_version()`: version 1 from INT32_MAX upwards.
+    let version = if duration < i32::MAX as u64 { 0 } else { 1 };
     let mut c = Vec::with_capacity(108);
     if version == 1 {
         c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
@@ -595,10 +596,11 @@ fn write_fragmented_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
 }
 
 fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8> {
-    let version = if duration_movie > u32::MAX as u64 {
-        1
-    } else {
+    // `mov_mdhd_mvhd_tkhd_version()`: version 1 from INT32_MAX upwards.
+    let version = if duration_movie < i32::MAX as u64 {
         0
+    } else {
+        1
     };
     let mut c = Vec::with_capacity(92);
     if version == 1 {
@@ -655,7 +657,9 @@ fn write_mdia(
 fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     // An empty moov carries no sample duration.
     let duration = if fragmented { 0 } else { track.duration_ts };
-    let version = if duration > u32::MAX as u64 { 1 } else { 0 };
+    // `mov_mdhd_mvhd_tkhd_version()`: 32-bit fields only fit durations below
+    // INT32_MAX, not UINT32_MAX.
+    let version = if duration < i32::MAX as u64 { 0 } else { 1 };
     let mut c = Vec::with_capacity(32);
     if version == 1 {
         c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
@@ -671,11 +675,17 @@ fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     // ISO 639-2/T language, 5 bits per letter (FFmpeg's movenc packs it with
     // ff_mov_iso639_to_lang(); absent or invalid codes fall back to "und" /
     // the unspecified value, exactly like mov_write_mdhd_tag()).
-    let language = track
-        .language
-        .as_deref()
-        .filter(|lang| !lang.is_empty())
-        .map_or(0x55C4, |lang| mov_language_code(lang).unwrap_or(0x7FFF));
+    // The chapter track is created by mov_create_chapter_track() after
+    // mov_init() assigned languages, so FFmpeg writes its never-initialized 0.
+    let language = if track.chapter_track {
+        0
+    } else {
+        track
+            .language
+            .as_deref()
+            .filter(|lang| !lang.is_empty())
+            .map_or(0x55C4, |lang| mov_language_code(lang).unwrap_or(0x7FFF))
+    };
     c.extend_from_slice(&language.to_be_bytes());
     c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
     full_box(b"mdhd", version, 0, &c)
@@ -1979,14 +1989,9 @@ mod tests {
         assert_eq!(chpl.len(), 46);
     }
 
-    /// edts/elst bytes must match FFmpeg's mov_write_edts_tag() for the same
-    /// edit. Reference bytes come from FFmpeg 6.1 encoding 1 s of 48 kHz AAC
-    /// (`ffmpeg -f lavfi -i sine=sample_rate=48000:duration=1 -c:a aac ref.m4a`):
-    /// 48 frames of 1024 samples (media duration 49152), 1024 priming samples
-    /// and 128 padding samples trimmed, movie timescale 48000.
-    #[test]
-    fn edts_matches_ffmpeg_elst_layout() {
-        let track = TrackState {
+    /// Minimal one-second 48 kHz AAC track shared by the box-layout tests.
+    fn audio_track() -> TrackState {
+        TrackState {
             stream_index: 0,
             codec_id: CodecId::Aac,
             media_type: MediaType::Audio,
@@ -2029,8 +2034,17 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
-        };
+        }
+    }
 
+    /// edts/elst bytes must match FFmpeg's mov_write_edts_tag() for the same
+    /// edit. Reference bytes come from FFmpeg 6.1 encoding 1 s of 48 kHz AAC
+    /// (`ffmpeg -f lavfi -i sine=sample_rate=48000:duration=1 -c:a aac ref.m4a`):
+    /// 48 frames of 1024 samples (media duration 49152), 1024 priming samples
+    /// and 128 padding samples trimmed, movie timescale 48000.
+    #[test]
+    fn edts_matches_ffmpeg_elst_layout() {
+        let track = audio_track();
         let edts = write_edts(&track, 48_000, false);
         #[rustfmt::skip]
         let expected: [u8; 36] = [
@@ -2043,6 +2057,146 @@ mod tests {
             0x00, 0x01, 0x00, 0x00, // media rate 1.0
         ];
         assert_eq!(edts, expected);
+    }
+
+    /// mdhd bytes must match FFmpeg's mov_write_mdhd_tag() for the same track.
+    /// Reference bytes come from `ffmpeg -f lavfi -i testsrc ... ref.mp4`
+    /// (FFmpeg n9.1): video track, timescale 10240, duration 10240.
+    #[test]
+    fn mdhd_matches_ffmpeg_layout() {
+        let mut track = audio_track();
+        track.media_type = MediaType::Video;
+        track.timescale = 10_240;
+        track.duration_ts = 10_240;
+
+        #[rustfmt::skip]
+        let expected: [u8; 32] = [
+            0x00, 0x00, 0x00, 0x20, b'm', b'd', b'h', b'd',
+            0x00, 0x00, 0x00, 0x00, // version 0, flags 0
+            0x00, 0x00, 0x00, 0x00, // creation_time
+            0x00, 0x00, 0x00, 0x00, // modification_time
+            0x00, 0x00, 0x28, 0x00, // timescale 10240
+            0x00, 0x00, 0x28, 0x00, // duration
+            0x55, 0xc4,             // language "und"
+            0x00, 0x00,             // pre_defined
+        ];
+        assert_eq!(write_mdhd(&track, false), expected);
+    }
+
+    /// Language field packing is FFmpeg's ff_mov_iso639_to_lang(): 5-bit
+    /// letters, "und" when absent/empty, 0x7fff for invalid codes.
+    #[test]
+    fn mdhd_language_packing() {
+        let mut track = audio_track();
+        track.duration_ts = 1_024;
+        let language = |track: &TrackState| {
+            let mdhd = write_mdhd(track, false);
+            assert_eq!(mdhd[8], 0, "version 0 expected");
+            u16::from_be_bytes([mdhd[28], mdhd[29]])
+        };
+
+        assert_eq!(language(&track), 0x55C4); // "und"
+        track.language = Some(String::new());
+        assert_eq!(language(&track), 0x55C4); // empty -> "und"
+        track.language = Some("und".into());
+        assert_eq!(language(&track), 0x55C4);
+        track.language = Some("eng".into());
+        assert_eq!(language(&track), 0x15C7);
+        track.language = Some("12".into());
+        assert_eq!(language(&track), 0x7FFF); // too short -> invalid
+        track.language = Some("toolong".into());
+        assert_eq!(language(&track), 0x51EF); // first three letters "too"
+        // Chapter tracks are created after FFmpeg assigned languages: raw 0.
+        track.chapter_track = true;
+        track.language = Some("eng".into());
+        assert_eq!(language(&track), 0);
+    }
+
+    /// Version 1 starts at INT32_MAX, not UINT32_MAX
+    /// (`mov_mdhd_mvhd_tkhd_version()` in movenc.c).
+    #[test]
+    fn mdhd_version_threshold() {
+        let mut track = audio_track();
+        track.duration_ts = i32::MAX as u64 - 1;
+        let v0 = write_mdhd(&track, false);
+        assert_eq!(v0[8], 0);
+        assert_eq!(&v0[24..28], &(i32::MAX as u32 - 1).to_be_bytes());
+
+        track.duration_ts = i32::MAX as u64;
+        let v1 = write_mdhd(&track, false);
+        assert_eq!(v1[8], 1);
+        assert_eq!(&v1[32..40], &(i32::MAX as u64).to_be_bytes());
+        assert_eq!(&v1[40..42], &0x55C4u16.to_be_bytes()); // language
+        assert_eq!(v1.len(), 44);
+    }
+
+    /// hdlr bytes must match FFmpeg's mov_write_hdlr_tag() in MP4 mode:
+    /// pre_defined 0, handler type, 12 reserved bytes, C string name.
+    #[test]
+    fn hdlr_matches_ffmpeg_layout() {
+        let mut track = audio_track();
+        let hdlr = |track: &TrackState| {
+            let hdlr = write_hdlr(track);
+            (
+                hdlr[8..12].to_vec(),
+                hdlr[12..].to_vec(),
+                hdlr[4..8].to_vec(),
+            )
+        };
+
+        track.media_type = MediaType::Video;
+        let (vf, rest, typ) = hdlr(&track);
+        assert_eq!(vf, [0, 0, 0, 0]);
+        assert_eq!(typ, *b"hdlr");
+        assert_eq!(rest[0..4], [0, 0, 0, 0]); // pre_defined
+        assert_eq!(&rest[4..8], b"vide");
+        assert_eq!(&rest[8..20], &[0u8; 12]); // reserved
+        assert_eq!(&rest[20..], b"VideoHandler\0");
+
+        track.media_type = MediaType::Audio;
+        let (_, rest, _) = hdlr(&track);
+        assert_eq!(&rest[4..8], b"soun");
+        assert_eq!(&rest[20..], b"SoundHandler\0");
+
+        track.media_type = MediaType::Subtitle;
+        let (_, rest, _) = hdlr(&track);
+        assert_eq!(&rest[4..8], b"sbtl");
+        assert_eq!(&rest[20..], b"SubtitleHandler\0");
+
+        // QuickTime chapter track: `text` handler despite the subtitle name.
+        track.chapter_track = true;
+        let (_, rest, _) = hdlr(&track);
+        assert_eq!(&rest[4..8], b"text");
+        assert_eq!(&rest[20..], b"SubtitleHandler\0");
+    }
+
+    /// Media information headers must match FFmpeg's mov_write_*hd_tag():
+    /// vmhd (flags 1, graphicsmode + opcolor), smhd (balance + reserved),
+    /// nmhd (empty full box).
+    #[test]
+    fn media_headers_match_ffmpeg_layout() {
+        #[rustfmt::skip]
+        let vmhd: [u8; 20] = [
+            0x00, 0x00, 0x00, 0x14, b'v', b'm', b'h', b'd',
+            0x00, 0x00, 0x00, 0x01, // version 0, flags 1
+            0x00, 0x00,             // graphicsmode
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // opcolor
+        ];
+        assert_eq!(write_vmhd(), vmhd);
+
+        #[rustfmt::skip]
+        let smhd: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x10, b's', b'm', b'h', b'd',
+            0x00, 0x00, 0x00, 0x00, // version 0, flags 0
+            0x00, 0x00,             // balance
+            0x00, 0x00,             // reserved
+        ];
+        assert_eq!(write_smhd(), smhd);
+
+        assert_eq!(
+            write_nmhd(),
+            [0, 0, 0, 12, b'n', b'm', b'h', b'd', 0, 0, 0, 0]
+        );
     }
 
     /// Byte layout must match FFmpeg's mov_write_udta_tag(): udta > meta
