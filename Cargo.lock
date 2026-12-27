@@ -2718,6 +2718,7 @@ dependencies = [
  "oxmpeg-encoder-mjpeg",
  "oxmpeg-encoder-mp2",
  "oxmpeg-encoder-mp3",
+ "oxmpeg-encoder-mpeg12",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-colorspace",
@@ -3248,6 +3249,18 @@ dependencies = [
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-wav",
  "oxmpeg-symphonia",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-mpeg12"
+version = "0.5.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-mpeg12",
+ "oxmpeg-codec-mpegvideo",
+ "oxmpeg-core",
  "tracing",
 ]
 

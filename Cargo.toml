@@ -25,6 +25,7 @@ members = [
     "codecs/oxmpeg-encoder-vp8",
     "codecs/oxmpeg-encoder-av1",
     "codecs/oxmpeg-encoder-mjpeg",
+    "codecs/oxmpeg-encoder-mpeg12",
     "codecs/oxmpeg-encoder-flac",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
@@ -215,6 +216,7 @@ oxmpeg-sub-image-oxideav = { path = "adapters/oxmpeg-sub-image-oxideav", version
 oxmpeg-nvcodec = { path = "adapters/oxmpeg-nvcodec", version = "0.5.0" }
 oxmpeg-format-tta = { path = "formats/oxmpeg-format-tta", version = "0.5.0" }
 oxmpeg-vkvideo = { path = "adapters/oxmpeg-vkvideo", version = "0.5.0" }
+oxmpeg-encoder-mpeg12 = { path = "codecs/oxmpeg-encoder-mpeg12", version = "0.5.0" }
 
 # Pure-Rust H.264 encoder (BSD-2-Clause). `default-features = false` avoids
 # the global allocator and the unsafe accel crate; `std` keeps diagnostics.

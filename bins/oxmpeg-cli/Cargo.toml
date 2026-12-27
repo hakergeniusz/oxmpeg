@@ -30,6 +30,7 @@ oxmpeg-encoder-h264 = { workspace = true }
 oxmpeg-encoder-hevc = { workspace = true }
 oxmpeg-encoder-vp9 = { workspace = true }
 oxmpeg-encoder-mjpeg = { workspace = true }
+oxmpeg-encoder-mpeg12 = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
 oxmpeg-format-wv = { workspace = true }
 oxmpeg-format-aiff = { workspace = true }
