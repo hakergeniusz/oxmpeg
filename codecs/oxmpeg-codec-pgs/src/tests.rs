@@ -195,6 +195,29 @@ fn hd_object_composites_over_transparent_canvas() {
 }
 
 #[test]
+fn display_duration_is_infinite_like_ffmpeg() {
+    // PGS has no explicit end time; FFmpeg sets end_display_time to
+    // UINT32_MAX ms and rescales into the packet time base.
+    let mut dec = make_decoder(); // 1/90000
+    let frame = decode(&mut dec, &pkt_hd(), 424_242);
+    assert_eq!(
+        frame.duration,
+        oxmpeg_core::rational::rescale_q(
+            i64::from(u32::MAX),
+            Rational::new(1, 1000),
+            Rational::new(1, 90_000),
+        )
+    );
+    assert_eq!(frame.duration, 386_547_056_550);
+
+    let mut params = CodecParameters::new(CodecId::SubPgs, MediaType::Subtitle);
+    params.time_base = Rational::new(1, 1000);
+    let mut dec_ms = PgsDecoder::new(&params).unwrap();
+    let frame_ms = decode(&mut dec_ms, &pkt_hd(), 0);
+    assert_eq!(frame_ms.duration, 4_294_967_295);
+}
+
+#[test]
 fn sd_object_uses_bt601_palette() {
     let pkt = display_set(&[
         pcs(720, 480, 0, 2, false, 0, &[(1, 0, 0x00, 1, 1, None)]),
