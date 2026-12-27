@@ -214,6 +214,8 @@ use oxmpeg_symphonia as _;
 // Bitstream filters.
 #[cfg(feature = "bsf-aac-adtstoasc")]
 use oxmpeg_bsf_aac_adtstoasc as _;
+#[cfg(feature = "bsf-av1-metadata")]
+use oxmpeg_bsf_av1_metadata as _;
 #[cfg(feature = "bsf-h264-mp4toannexb")]
 use oxmpeg_bsf_h264_mp4toannexb as _;
 #[cfg(feature = "bsf-hevc-mp4toannexb")]
