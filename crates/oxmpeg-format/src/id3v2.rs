@@ -9,7 +9,6 @@
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
-use oxmpeg_core::timestamp::NOPTS_VALUE;
 
 use crate::demuxer::Chapter;
 
@@ -707,13 +706,12 @@ impl Id3v2Writer {
 
     fn write_chapter(&mut self, chapter: &Chapter, id: usize) -> Result<()> {
         let start = rescale_q(chapter.start, chapter.time_base, CHAPTER_TIME_BASE);
-        // FFmpeg would rescale NOPTS to a garbage unsigned value; write the
-        // start instead so the tag stays meaningful.
-        let end = if chapter.end == NOPTS_VALUE {
-            start
-        } else {
-            rescale_q(chapter.end, chapter.time_base, CHAPTER_TIME_BASE)
-        };
+        // FFmpeg rescales AVChapter::end unconditionally
+        // (libavformat/id3v2/writer.c write_chapter()). For a chapter with no
+        // end time (NOPTS_VALUE) that yields an implementation-defined large
+        // unsigned value; match FFmpeg byte-for-byte instead of falling back
+        // to the start.
+        let end = rescale_q(chapter.end, chapter.time_base, CHAPTER_TIME_BASE);
 
         let mut payload = Vec::new();
         payload.extend_from_slice(format!("ch{id}").as_bytes());
@@ -861,6 +859,8 @@ fn write_metadata_frames(buf: &mut Vec<u8>, version: u8, metadata: &Metadata) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use oxmpeg_core::timestamp::NOPTS_VALUE;
 
     fn chapter(start: i64, end: i64, title: &str) -> Chapter {
         let mut chapter = Chapter::new(0, CHAPTER_TIME_BASE, start, end);
@@ -1024,5 +1024,25 @@ mod tests {
     fn unsynchronised_payload_is_restored() {
         let raw = [0xff, 0x00, 0x01, 0xff, 0x00];
         assert_eq!(unsynchronise(&raw), [0xff, 0x01, 0xff]);
+    }
+
+    #[test]
+    fn chapter_without_end_writes_rescaled_nopts_like_ffmpeg() {
+        // FFmpeg rescales AVChapter::end unconditionally in
+        // libavformat/id3v2/writer.c write_chapter(). For a chapter with no
+        // end time (NOPTS_VALUE) the stored CHAP end is
+        // rescale_q(NOPTS_VALUE, 1/1000, 1/1000) truncated to u32, not the
+        // start time. Oxmpeg must match that instead of falling back to start.
+        let mut chapter = Chapter::new(0, CHAPTER_TIME_BASE, 1000, NOPTS_VALUE);
+        chapter.set_title("NoEnd");
+        let mut writer = Id3v2Writer::new(4).unwrap();
+        writer.write_chapters(&[chapter]).unwrap();
+        let tag = writer.finish(10);
+        let (parsed, _) = parse_tag(&tag).unwrap().unwrap();
+        assert_eq!(parsed.chapters.len(), 1);
+        let expected = rescale_q(NOPTS_VALUE, CHAPTER_TIME_BASE, CHAPTER_TIME_BASE) as u32;
+        assert_eq!(parsed.chapters[0].end, expected);
+        // The end must not silently collapse onto the start.
+        assert_ne!(parsed.chapters[0].end, parsed.chapters[0].start);
     }
 }

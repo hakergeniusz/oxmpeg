@@ -389,16 +389,22 @@ impl Muxer for AdtsMuxer {
         if !self.initialized {
             return Err(Error::InvalidArgument);
         }
-        // Configuration 0 needs a PCE in the first raw data block: either the
-        // packet already carries one or it is transferred from the
-        // AudioSpecificConfig. Anything else cannot be configured.
+        // Configuration 0 needs a PCE in the first raw data block: the
+        // extradata PCE (AudioSpecificConfig) is transferred to the first
+        // packet, or the packet already carries one. Anything else cannot be
+        // configured. FFmpeg's adtsenc.c writes the extradata PCE
+        // unconditionally whenever pce_size is set, even if the access unit
+        // already begins with an in-band PCE element, and consumes pce_size
+        // afterwards.
         let starts_with_pce = data.first().is_some_and(|b| (b >> 5) as u32 == TYPE_PCE);
         let mut pce_prefix: &[u8] = &[];
         if self.channel_config == 0 {
-            if starts_with_pce {
-                // The packet carries the PCE itself.
-            } else if self.pce_pending {
+            if self.pce_pending {
+                // FFmpeg: pce_data is written before pkt->data regardless of
+                // the packet's first byte.
                 pce_prefix = &self.pce_data;
+            } else if starts_with_pce {
+                // The packet carries the PCE itself.
             } else if !self.pce_written {
                 return Err(Error::InvalidData);
             }
@@ -607,18 +613,83 @@ mod tests {
 
     #[test]
     fn config_zero_preserves_a_packet_pce() {
+        // Issue #424: with configuration 0, FFmpeg's adtsenc.c writes the
+        // extradata PCE unconditionally on the first packet, even when the
+        // access unit already begins with an in-band PCE element (0xA0). The
+        // extradata PCE comes first, then the packet's own PCE; pce_size is
+        // consumed afterwards.
         let mut first = PCE_5_1_SIDE.to_vec();
         first.extend_from_slice(&[0x21, 0x10]);
         let out = mux_5_1_side(&ASC_5_1_SIDE, &[&first, &[0x21, 0x10]]).unwrap();
         let hdr = parse_adts_header_buf(&out[..ADTS_HEADER_SIZE]).unwrap();
-        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + first.len());
+        assert_eq!(hdr.chan_config, 0);
+        // Frame 1: header + extradata PCE + in-band PCE + payload.
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 8 + 8 + 2);
         assert_eq!(&out[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8], &PCE_5_1_SIDE);
-        let second = ADTS_HEADER_SIZE + first.len();
+        assert_eq!(
+            &out[ADTS_HEADER_SIZE + 8..ADTS_HEADER_SIZE + 16],
+            &PCE_5_1_SIDE
+        );
+        assert_eq!(
+            &out[ADTS_HEADER_SIZE + 16..ADTS_HEADER_SIZE + 18],
+            &[0x21, 0x10]
+        );
+        // pce_size is consumed after the first packet: frame 2 has no prefix.
+        let second = ADTS_HEADER_SIZE + 8 + 8 + 2;
+        let hdr = parse_adts_header_buf(&out[second..second + ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 2);
         assert_eq!(&out[second + ADTS_HEADER_SIZE..], &[0x21, 0x10]);
 
         // Without extradata the first packet's PCE is enough for the stream.
         let out = mux_5_1_side(&[], &[&first, &[0x21, 0x10]]).unwrap();
+        assert_eq!(&out[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8], &PCE_5_1_SIDE);
+        let second = ADTS_HEADER_SIZE + 8 + 2;
+        let hdr = parse_adts_header_buf(&out[second..second + ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 2);
         assert_eq!(&out[second + ADTS_HEADER_SIZE..], &[0x21, 0x10]);
+    }
+
+    #[test]
+    fn config_zero_writes_extradata_pce_unconditionally() {
+        // Issue #424 regression: FFmpeg writes the extradata PCE on the first
+        // packet whenever pce_size is set, even if the access unit already
+        // begins with a PCE element. pce_size is consumed after the first
+        // packet, so later packets are not prefixed again.
+        let mut pce_pkt = PCE_5_1_SIDE.to_vec();
+        pce_pkt.extend_from_slice(&[0x21, 0x10]);
+        let out = mux_5_1_side(&ASC_5_1_SIDE, &[&pce_pkt, &pce_pkt, &[0x21, 0x10]]).unwrap();
+
+        // Frame 1: extradata PCE first, then the packet's own PCE.
+        let hdr = parse_adts_header_buf(&out[..ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 8 + 8 + 2);
+        assert_eq!(&out[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8], &PCE_5_1_SIDE);
+        assert_eq!(
+            &out[ADTS_HEADER_SIZE + 8..ADTS_HEADER_SIZE + 16],
+            &PCE_5_1_SIDE
+        );
+        assert_eq!(
+            &out[ADTS_HEADER_SIZE + 16..ADTS_HEADER_SIZE + 18],
+            &[0x21, 0x10]
+        );
+
+        // Frame 2: pce_size consumed, the packet's PCE stands alone.
+        let second = ADTS_HEADER_SIZE + 8 + 8 + 2;
+        let hdr = parse_adts_header_buf(&out[second..second + ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 8 + 2);
+        assert_eq!(
+            &out[second + ADTS_HEADER_SIZE..second + ADTS_HEADER_SIZE + 8],
+            &PCE_5_1_SIDE
+        );
+        assert_eq!(
+            &out[second + ADTS_HEADER_SIZE + 8..second + ADTS_HEADER_SIZE + 10],
+            &[0x21, 0x10]
+        );
+
+        // Frame 3: no PCE source left, nothing is prefixed.
+        let third = second + ADTS_HEADER_SIZE + 8 + 2;
+        let hdr = parse_adts_header_buf(&out[third..third + ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 2);
+        assert_eq!(&out[third + ADTS_HEADER_SIZE..], &[0x21, 0x10]);
     }
 
     #[test]

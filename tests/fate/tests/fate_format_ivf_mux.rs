@@ -6,7 +6,10 @@
 
 mod common;
 
-// Ensure the muxer and demuxer registrations are linked into the test binary.
+// Ensure the muxer, demuxer, and IVF-attached bitstream filter registrations
+// are linked into the test binary.
+use oxmpeg_bsf_av1_metadata as _;
+use oxmpeg_bsf_vp9_superframe as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 

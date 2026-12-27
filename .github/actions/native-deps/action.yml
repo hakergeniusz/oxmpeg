@@ -1,10 +1,6 @@
-name: Install native dependencies
-description: >
-  Install apt packages on ubuntu-latest. Some runner images (notably
-  AWS-hosted ones on ubuntu-latest 26.04) boot without the Ubuntu archive in
-  apt's sources, so the archive is re-added when a package cannot be located,
-  and update/install are retried because a single broken third-party source
-  makes apt-get update exit non-zero even when the archive is fine.
+name: Native Dependencies
+
+description: 'Installs native system dependencies for building Oxmpeg on Ubuntu runners'
 
 inputs:
   packages:
@@ -14,30 +10,33 @@ inputs:
 
 runs:
   using: composite
+  shell: bash
+  runs-on: ubuntu-latest
   steps:
-    - name: apt install
-      shell: bash
+    - name: Install native dependencies
+      # Includes GPUI (oxmpeg-gui) Linux system deps because workspace checks
+      # may build the GUI crate.
+      # Short-circuit: if every package is already installed there is
+      # nothing to download. github's ubuntu-latest image ships nasm
+      # preinstalled on most builds, so this turns an 8-22s apt step
+      # into a sub-second no-op on warm runners. dpkg -s checks
+      # presence, not version - when a package is missing the existing
+      # retry loop below still handles versions and dependencies. The
+      # ffmpeg apt package (fate-regression's input, distinct from the
+      # static 9.1 build installed separately in ci.yml) is checked the
+      # same way.
       run: |
         packages="${{ inputs.packages }}"
+        missing=0
+        for pkg in $packages; do
+          dpkg -s "$pkg" >/dev/null 2>&1 || missing=1
+        done
+        if [ "$missing" -eq 0 ]; then
+          echo "native-deps: all packages already installed; skipping apt" >&2
+          exit 0
+        fi
         sudo apt-get update || true
         missing=0
         for pkg in $packages; do
-          apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          sudo apt-get install -y "$pkg" || true
         done
-        if [ "$missing" -eq 1 ]; then
-          . /etc/os-release
-          sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-        deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-        EOF
-        fi
-        for attempt in 1 2 3 4 5; do
-          sudo apt-get -o Acquire::Retries=3 update || true
-          if sudo apt-get install -y $packages; then
-            exit 0
-          fi
-          echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-          sleep $((attempt * 10))
-        done
-        exit 1

@@ -32,7 +32,11 @@ from list_crates import ROOT, list_crates
 WORK_UNIT_KINDS = ("codec", "format", "filter", "bsf")
 
 # Files that only touch prose or images; they cannot change compiled output.
+<<<<<<< HEAD
 DOC_PREFIXES = ("docs/", ".github/ISSUE_TEMPLATE/")
+=======
+DOC_PREFIXES = ("docs/", ".github/", ".github/ISSUE_TEMPLATE/")
+>>>>>>> origin/main
 DOC_SUFFIXES = (".md", ".rst", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
 DOC_FILES = {"LICENSE", "COPYING", "AUTHORS", "SECURITY.md"}
 
@@ -56,7 +60,11 @@ SUITE_FILES = {
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
+<<<<<<< HEAD
     "nextest.toml",
+=======
+    ".config/nextest.toml",
+>>>>>>> origin/main
     "scripts/suite_runner.py",
     "scripts/fetch_jvt.py",
     "scripts/ci_plan.py",
