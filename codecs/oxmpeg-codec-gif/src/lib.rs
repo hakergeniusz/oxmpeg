@@ -58,6 +58,9 @@ const GIF_TRAILER: u8 = 0x3b;
 const GIF_EXTENSION_INTRODUCER: u8 = 0x21;
 const GIF_IMAGE_SEPARATOR: u8 = 0x2c;
 const GIF_GCE_EXT_LABEL: u8 = 0xf9;
+const GIF_APP_EXT_LABEL: u8 = 0xff;
+const NETSCAPE_EXT_STR: &[u8] = b"NETSCAPE2.0";
+const ANIMEXTS_EXT_STR: &[u8] = b"ANIMEXTS1.0";
 
 /// Byte cursor over one packet, mirroring FFmpeg's `GetByteContext`
 /// helpers: reads past the end yield errors instead of panicking.
@@ -150,6 +153,9 @@ pub struct GifDecoder {
     stored_bg_color: u32,
     global_palette: [u32; 256],
     local_palette: [u32; 256],
+    /// Loop count from NETSCAPE2.0 / ANIMEXTS1.0 application extension.
+    /// `Some(0)` means loop forever; `Some(n)` means play n times.
+    loop_count: Option<u16>,
 }
 
 impl GifDecoder {
@@ -193,7 +199,15 @@ impl GifDecoder {
             stored_bg_color: 0,
             global_palette: [0; 256],
             local_palette: [0; 256],
+            loop_count: None,
         }
+    }
+
+    /// Loop count from a NETSCAPE2.0 / ANIMEXTS1.0 application extension.
+    /// Returns `Some(0)` for infinite looping, `Some(n)` for n repetitions,
+    /// or `None` if no loop extension was seen.
+    pub fn loop_count(&self) -> Option<u16> {
+        self.loop_count
     }
 
     fn canvas_index(&self, x: u32, y: u32) -> usize {
@@ -296,7 +310,8 @@ impl GifDecoder {
         Ok(())
     }
 
-    /// `gif_read_extension`: Graphic Control Extension handling
+    /// `gif_read_extension`: Graphic Control Extension handling,
+    /// Application Extension parsing (NETSCAPE2.0/ANIMEXTS1.0 loop count),
     /// plus generic sub-block skipping for other extensions.
     fn read_extension(&mut self, r: &mut Reader<'_>) -> Result<()> {
         if r.left() < 2 {
@@ -323,6 +338,19 @@ impl GifDecoder {
             }
             self.gce_disposal = disposal;
             ext_len = r.u8()? as usize;
+        } else if ext_code == GIF_APP_EXT_LABEL && ext_len > 0 {
+            // Application extension: first sub-block is the identifier.
+            let app_id = r.bytes(ext_len)?;
+            let is_loop_ext = app_id == NETSCAPE_EXT_STR || app_id == ANIMEXTS_EXT_STR;
+            ext_len = r.u8()? as usize;
+            while ext_len > 0 {
+                let sub = r.bytes(ext_len)?;
+                if is_loop_ext && ext_len == 3 && sub[0] == 1 {
+                    self.loop_count = Some(u16::from_le_bytes([sub[1], sub[2]]));
+                }
+                ext_len = r.u8()? as usize;
+            }
+            return Ok(());
         }
         while ext_len > 0 {
             r.skip(ext_len)?;

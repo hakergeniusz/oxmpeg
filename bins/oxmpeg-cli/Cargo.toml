@@ -86,6 +86,7 @@ oxmpeg-filter-fps = { workspace = true }
 oxmpeg-filter-setpts = { workspace = true }
 oxmpeg-filter-colorspace = { workspace = true }
 oxmpeg-filter-scale = { workspace = true }
+oxmpeg-filter-volume = { workspace = true }
 oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
 oxmpeg-format-asf-demux = { workspace = true }
@@ -107,6 +108,8 @@ oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-bsf-extract-extradata = { workspace = true }
+oxmpeg-bsf-av1-metadata = { workspace = true }
+oxmpeg-bsf-vp9-superframe = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-speex = { workspace = true }
 oxmpeg-codec-wavpack = { workspace = true }

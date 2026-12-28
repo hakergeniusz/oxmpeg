@@ -69,8 +69,22 @@ const POC_LSB_BITS: u32 = 4;
 const POC_LSB_BITS_PYRAMID: u32 = 8;
 
 /// A refined P_8x8 picture must reconstruct at least this percentage better
-/// (after deblocking) than the plain P_8x8 choice to be kept.
+/// (after deblocking) than the plain P_8x8 choice to be kept: the margin on
+/// the deblocked output error (95 keeps the refinement below 95% of it).
 const REFINE_MARGIN_PCT: u64 = 95;
+
+/// One coding pass over a P picture: slice RBSP, whether P_8x8 and P_16x8/8x16
+/// were used, per-MB deblock info, the colocated snapshot, the highest
+/// reference index and the field-coded inter macroblock count.
+type PPassOut = (
+    Vec<u8>,
+    bool,
+    bool,
+    Vec<MbDeblockInfo>,
+    ColocatedPic,
+    u8,
+    u32,
+);
 
 /// Macroblock coding order: raster for progressive pictures; for MBAFF,
 /// macroblock pairs in pair-row order, top then bottom of each column
@@ -218,6 +232,13 @@ pub struct H264Encoder {
     /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
     /// sub-partitions by rate-distortion comparison.
     p8x8_sub: bool,
+    /// Worker threads for the independent retry codings of one P picture.
+    /// (`threads` option, 0 / unset = one per available CPU, auto).
+    ///
+    /// The default is `std::thread::available_parallelism()`. Set `threads=1`
+    /// to reproduce the old serial behaviour where only the MAIN pass runs
+    /// and no lazy retries are parallelised.
+    threads: usize,
     /// Whether B pictures use spatial direct prediction (the default) or
     /// temporal direct (`direct_spatial_mv_pred_flag = 0`).
     direct_spatial: bool,
@@ -375,6 +396,13 @@ impl H264Encoder {
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let p8x8_sub = builder.options.get_bool("p8x8_sub").unwrap_or(true);
         let p16x8 = builder.options.get_bool("p16x8").unwrap_or(true);
+        // Threads bound the parallel coding of the independent retry passes of
+        // a P picture; the coded bits do not depend on the count.
+        let threads = match builder.effective_thread_count() {
+            Some(n) if n > 0 => n as usize,
+            // 0 / None: auto, one worker per available CPU.
+            _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        };
         let b8x8 = builder.options.get_bool("b8x8").unwrap_or(true);
         let b16x8 = builder.options.get_bool("b16x8").unwrap_or(true);
         let b_l1 = builder.options.get_bool("b_l1").unwrap_or(true);
@@ -766,6 +794,7 @@ impl H264Encoder {
             p8x8,
             p16x8,
             p8x8_sub,
+            threads,
             b8x8,
             b16x8,
             b_l1,
@@ -1185,6 +1214,85 @@ impl H264Encoder {
         (bw.into_bytes(), coder.deblock_info([&[], &[]]))
     }
 
+    /// One P-picture coding pass on a private copy: the picture is coded from
+    /// `recon_start` with the given partition options, and both the pass
+    /// output and its reconstruction are returned.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
+    #[allow(clippy::too_many_arguments)]
+    fn p_slice_pass_copy(
+        &self,
+        source: &PaddedPlanes,
+        recon_start: &PaddedPlanes,
+        allow_p8x8: bool,
+        sub_p8x8: bool,
+        allow_p16x8: bool,
+        filter: bool,
+        poc_lsb: u32,
+    ) -> (PPassOut, PaddedPlanes) {
+        let mut pic = Picture {
+            source: source.clone(),
+            recon: recon_start.clone(),
+        };
+        let pass = self.p_slice_pass(&mut pic, allow_p8x8, sub_p8x8, allow_p16x8, filter, poc_lsb);
+        (pass, pic.recon)
+    }
+
+    /// Codes the given passes of one P picture, at most `threads` at a time,
+    /// and returns them by kind. Each job owns its picture copy, so the passes
+    /// share only read-only encoder state and their outputs do not depend on
+    /// scheduling.
+    fn run_p_passes(
+        &self,
+        jobs: Vec<(usize, PaddedPlanes, bool, bool, bool)>,
+        source: &PaddedPlanes,
+        filter: bool,
+        poc_lsb: u32,
+    ) -> Vec<(usize, (PPassOut, PaddedPlanes))> {
+        let mut out = Vec::with_capacity(jobs.len());
+        let mut jobs = jobs.into_iter();
+        loop {
+            let batch: Vec<_> = jobs.by_ref().take(self.threads).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() == 1 {
+                for (kind, recon, p8x8, sub, p16x8) in batch {
+                    out.push((
+                        kind,
+                        self.p_slice_pass_copy(source, &recon, p8x8, sub, p16x8, filter, poc_lsb),
+                    ));
+                }
+                continue;
+            }
+            let done: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .into_iter()
+                    .map(|(kind, recon, p8x8, sub, p16x8)| {
+                        scope.spawn(move || {
+                            (
+                                kind,
+                                self.p_slice_pass_copy(
+                                    source, &recon, p8x8, sub, p16x8, filter, poc_lsb,
+                                ),
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|e| std::panic::resume_unwind(Box::new(e)))
+                    })
+                    .collect()
+            });
+            out.extend(done);
+        }
+        out
+    }
+
     /// One P picture: every macroblock is P_Skip, P_L0_16x16, P_8x8 or intra,
     /// with skip runs coded as `mb_skip_run` (H.264 7.3.4). Returns the slice
     /// RBSP and the deblock info of the reconstruction that was kept.
@@ -1202,9 +1310,35 @@ impl H264Encoder {
         poc_lsb: u32,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>, ColocatedPic, u8, u32) {
         let recon_start = picture.recon.clone();
-        let (rbsp, used_p8x8, used_p16x8, info, col, max_ref, field_inter) =
-            self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter, poc_lsb);
-        let mut best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
+        // Every coding of the picture below starts from `recon_start` and is
+        // independent of the others, distinguished only by the partitions it
+        // offers. With more than one thread they all run up front (at most
+        // `threads` at a time) and the ordered decision replays the original
+        // sequential choice; with one thread each retry runs where the
+        // decision reaches it. Either way the coded bits are identical.
+        const MAIN: usize = 0;
+        const B_RETRY: usize = 1;
+        const C_RETRY: usize = 2;
+        const REFINE: usize = 3;
+        let mut jobs = vec![(MAIN, recon_start.clone(), self.p8x8, false, self.p16x8)];
+        if self.threads > 1 {
+            if self.p8x8 {
+                jobs.push((B_RETRY, recon_start.clone(), false, false, self.p16x8));
+            }
+            if self.p16x8 {
+                jobs.push((C_RETRY, recon_start.clone(), false, false, false));
+            }
+            if self.p8x8 && self.p8x8_sub {
+                jobs.push((REFINE, recon_start.clone(), true, true, self.p16x8));
+            }
+        }
+        let mut passes: [Option<(PPassOut, PaddedPlanes)>; 4] = [None, None, None, None];
+        for (kind, out) in self.run_p_passes(jobs, &picture.source, filter, poc_lsb) {
+            passes[kind] = Some(out);
+        }
+        let (first, recon) = passes[MAIN].take().expect("main P pass");
+        let (rbsp, used_p8x8, used_p16x8, info, col, max_ref, field_inter) = first;
+        let mut best = (rbsp, recon, info, col, max_ref, field_inter);
         let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
         // At a fixed QP, a rate-distortion partition win that reconstructs
         // worse would lower PSNR. Fall back to the coarser coding whenever it
@@ -1212,38 +1346,61 @@ impl H264Encoder {
         // 16x8/8x16 as well (plain 16x16 inter).
         let mut best_used_p16x8 = used_p16x8;
         if self.p8x8 && used_p8x8 {
-            picture.recon = recon_start.clone();
-            let (rbsp, _, used16, info, col, max_ref, field_inter) =
-                self.p_slice_pass(picture, false, false, self.p16x8, filter, poc_lsb);
-            let ssd = self.visible_ssd(&picture.source, &picture.recon);
+            let (pass, recon) = passes[B_RETRY].take().unwrap_or_else(|| {
+                self.p_slice_pass_copy(
+                    &picture.source,
+                    &recon_start,
+                    false,
+                    false,
+                    self.p16x8,
+                    filter,
+                    poc_lsb,
+                )
+            });
+            let ssd = self.visible_ssd(&picture.source, &recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
-                best_used_p16x8 = used16;
+                best = (pass.0, recon, pass.3, pass.4, pass.5, pass.6);
+                best_used_p16x8 = pass.2;
             }
         }
         if self.p16x8 && best_used_p16x8 {
-            picture.recon = recon_start.clone();
-            let (rbsp, _, _, info, col, max_ref, field_inter) =
-                self.p_slice_pass(picture, false, false, false, filter, poc_lsb);
-            let ssd = self.visible_ssd(&picture.source, &picture.recon);
+            let (pass, recon) = passes[C_RETRY].take().unwrap_or_else(|| {
+                self.p_slice_pass_copy(
+                    &picture.source,
+                    &recon_start,
+                    false,
+                    false,
+                    false,
+                    filter,
+                    poc_lsb,
+                )
+            });
+            let ssd = self.visible_ssd(&picture.source, &recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
+                best = (pass.0, recon, pass.3, pass.4, pass.5, pass.6);
             }
         }
         if self.p8x8_sub && used_p8x8 {
-            picture.recon = recon_start;
-            let (rbsp, _, _, info, col, max_ref, field_inter) =
-                self.p_slice_pass(picture, true, true, self.p16x8, filter, poc_lsb);
-            let recon = picture.recon.clone();
+            let (pass, recon) = passes[REFINE].take().unwrap_or_else(|| {
+                self.p_slice_pass_copy(
+                    &picture.source,
+                    &recon_start,
+                    true,
+                    true,
+                    self.p16x8,
+                    filter,
+                    poc_lsb,
+                )
+            });
             let ssd = self.visible_ssd(&picture.source, &recon);
-            let ssd_out = self.deblocked_ssd(&picture.source, &recon, &info, filter);
+            let ssd_out = self.deblocked_ssd(&picture.source, &recon, &pass.3, filter);
             let best_out = self.deblocked_ssd(&picture.source, &best.1, &best.2, filter);
             // Both the pre-filter error and the deblocked output must improve,
             // the latter by a margin.
             if ssd < best_ssd && ssd_out * 100 < best_out * REFINE_MARGIN_PCT {
-                best = (rbsp, recon, info, col, max_ref, field_inter);
+                best = (pass.0, recon, pass.3, pass.4, pass.5, pass.6);
             }
         }
         picture.recon = best.1;
@@ -1387,6 +1544,12 @@ impl H264Encoder {
         )
     }
 
+    /// One coding pass over a P picture, returning the slice RBSP, whether
+    /// P_8x8 was used and the per-MB deblock info.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
+    #[allow(clippy::too_many_arguments)]
     fn p_slice_pass(
         &self,
         picture: &mut Picture,
@@ -1431,6 +1594,9 @@ impl H264Encoder {
     /// rate-distortion cost `bits + ssd / lambda^2` wins. The weight estimate
     /// is a frame-level fit and can be wrong under motion, so it is never
     /// trusted without this measurement.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_inner(
         &self,
@@ -1513,6 +1679,9 @@ impl H264Encoder {
     /// One coding pass over a P picture with an explicit weight table
     /// (`None` signals default weights), returning the slice RBSP, whether
     /// P_8x8 was used and the per-MB deblock info.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_once(
         &self,
@@ -5285,5 +5454,36 @@ mod tests {
         builder.options.set("interlaced", "none");
         builder.options.set("intra", "pcm");
         assert!(H264Encoder::new(&builder).is_err());
+    }
+
+    /// The codings of a P picture are independent passes, so the encoder
+    /// runs them concurrently when given more than one thread. The chosen
+    /// reconstruction and every emitted byte must not depend on the thread
+    /// count.
+    #[test]
+    fn p_picture_passes_are_bit_identical_across_thread_counts() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..12u32).map(|t| gen_frame(W, H, t)).collect();
+        let stream = |threads: &str| {
+            let (packets, recons, _) =
+                encode_and_collect(&frames, W, H, &[("qp", "26"), ("threads", threads)]);
+            let mut bytes = Vec::new();
+            for p in &packets {
+                bytes.extend_from_slice(p.data.data());
+            }
+            (bytes, recons)
+        };
+        let (serial, serial_recons) = stream("1");
+        for threads in ["2", "3", "4", "8"] {
+            let (parallel, parallel_recons) = stream(threads);
+            assert_eq!(serial, parallel, "threads={threads}");
+            assert_eq!(serial_recons.len(), parallel_recons.len());
+            for ((_, a), (_, b)) in serial_recons.iter().zip(&parallel_recons) {
+                assert_eq!(a.luma, b.luma, "threads={threads}");
+                assert_eq!(a.cb, b.cb, "threads={threads}");
+                assert_eq!(a.cr, b.cr, "threads={threads}");
+            }
+        }
     }
 }
