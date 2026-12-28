@@ -156,6 +156,36 @@ fn read_u24le(io: &mut BufferedIo) -> Result<u32> {
     Ok(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
 }
 
+/// Resolve a block's reported size to the number of payload bytes that follow
+/// the block header (type + 24-bit size), at which point `io` is positioned.
+///
+/// A reported size of zero means "read until end of file", matching
+/// `ff_voc_get_packet()` in libavformat/voc_packet.c: when the size is zero,
+/// FFmpeg requires a seekable input and falls back to
+/// `voc->remaining_size = filesize - avio_tell(pb)`. The position used here is
+/// right after the block header, exactly as FFmpeg's `avio_tell(pb)` is taken
+/// after reading the block header.
+///
+/// This only applies to sound-data blocks whose size drives `remaining_size`;
+/// auxiliary blocks (silence, marker, ...) keep their reported size so a
+/// zero-size auxiliary block stays an empty block instead of swallowing the
+/// rest of the file.
+fn block_remaining_size(io: &mut BufferedIo, size: u32) -> Result<u32> {
+    if size != 0 {
+        return Ok(size);
+    }
+    if !io.is_seekable() {
+        return Err(Error::InvalidData);
+    }
+    let filesize = io.size()?;
+    let pos = io.tell()?;
+    let remaining = filesize.checked_sub(pos).ok_or(Error::InvalidData)?;
+    if remaining > i32::MAX as u64 {
+        return Err(Error::InvalidData);
+    }
+    Ok(remaining as u32)
+}
+
 // ---------------------------------------------------------------------------
 // Demuxer state
 // ---------------------------------------------------------------------------
@@ -226,7 +256,8 @@ impl Demuxer for VocDemuxer {
             match block_type {
                 VocType::Eof => return Err(Error::InvalidData),
                 VocType::VoiceData => {
-                    if size < 2 {
+                    let remaining = block_remaining_size(io, size)?;
+                    if remaining < 2 {
                         return Err(Error::InvalidData);
                     }
                     let time_constant = io.read_u8()?;
@@ -244,14 +275,14 @@ impl Demuxer for VocDemuxer {
                         self.codec_id = voc_tag_to_codec(tag).ok_or(Error::InvalidData)?;
                         self.bits = bits_per_sample(self.codec_id);
                     }
-                    self.remaining_size = size - 2;
+                    self.remaining_size = remaining - 2;
                     break;
                 }
                 VocType::VoiceDataCont => {
                     if self.sample_rate == 0 {
                         return Err(Error::InvalidData);
                     }
-                    self.remaining_size = size;
+                    self.remaining_size = block_remaining_size(io, size)?;
                     break;
                 }
                 VocType::Extended => {
@@ -270,7 +301,8 @@ impl Demuxer for VocDemuxer {
                     }
                 }
                 VocType::NewVoiceData => {
-                    if size < 12 {
+                    let remaining = block_remaining_size(io, size)?;
+                    if remaining < 12 {
                         return Err(Error::InvalidData);
                     }
                     let rate = io.read_u32le()?;
@@ -288,7 +320,7 @@ impl Demuxer for VocDemuxer {
                             bits_per_sample(self.codec_id)
                         };
                     }
-                    self.remaining_size = size - 12;
+                    self.remaining_size = remaining - 12;
                     break;
                 }
                 // Silence is dropped (voc_packet.c skips it too), markers and
@@ -367,26 +399,28 @@ impl Demuxer for VocDemuxer {
             match block_type {
                 VocType::Eof => return Err(Error::Eof),
                 VocType::VoiceData => {
-                    if size < 2 {
+                    let remaining = block_remaining_size(io, size)?;
+                    if remaining < 2 {
                         return Err(Error::InvalidData);
                     }
                     // Parameters were fixed by the first block; ignore any
                     // mid-stream change like ff_voc_get_packet().
                     io.skip(2)?;
-                    self.remaining_size = size - 2;
+                    self.remaining_size = remaining - 2;
                 }
-                VocType::VoiceDataCont => self.remaining_size = size,
+                VocType::VoiceDataCont => self.remaining_size = block_remaining_size(io, size)?,
                 VocType::Extended => {
                     let skip = size.min(4);
                     io.skip(u64::from(skip))?;
                     Self::skip_block(io, size - skip)?;
                 }
                 VocType::NewVoiceData => {
-                    if size < 12 {
+                    let remaining = block_remaining_size(io, size)?;
+                    if remaining < 12 {
                         return Err(Error::InvalidData);
                     }
                     io.skip(12)?;
-                    self.remaining_size = size - 12;
+                    self.remaining_size = remaining - 12;
                 }
                 VocType::Silence
                 | VocType::Marker
