@@ -386,8 +386,6 @@ jobs:
       - name: Skipped (no H.264 changes)
         if: needs.plan.outputs.suites != 'true'
         run: echo "No H.264-relevant changes; JVT regression runs in the nightly workflow."
-<<<<<<< HEAD
-=======
 
   macos:
     name: macOS build
@@ -409,4 +407,3 @@ jobs:
         run: cargo fmt --all --check
       - name: Build CLI and player
         run: cargo build --release --bin oxmpeg-cli --bin oxmpeg-play
->>>>>>> origin/main

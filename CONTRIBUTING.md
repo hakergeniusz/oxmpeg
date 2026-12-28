@@ -129,12 +129,6 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 
 Every PR must include these sections:
 
-<<<<<<< HEAD
-1. **What**: one sentence
-2. **Why**: problem solved or capability added
-3. **Verification**: test output, FATE comparison, or benchmark
-4. **FFmpeg reference** (codec/format work): which C source files were read
-=======
 1. **What** - one sentence
 2. **Why** - problem solved or capability added
 3. **Verification** - test output, FATE comparison, or benchmark
@@ -154,16 +148,11 @@ Every PR must include these sections:
   ```
 
 - Keep PRs scoped to one concrete change, with the verification above.
->>>>>>> origin/main
 
 ## For AI agents
 
 - Read existing code BEFORE writing anything
-<<<<<<< HEAD
-- Match existing code style exactly; look at neighboring files
-=======
 - Match existing code style exactly - look at neighboring files
->>>>>>> origin/main
 - No `#[allow(clippy::...)]` without a comment explaining why
 - No `unsafe` without a `// SAFETY:` comment explaining the invariants
 - Use `wrapping_add`/`wrapping_mul`/`wrapping_neg` for arithmetic that must
@@ -223,9 +212,9 @@ agent as a documented allowlist, not by weakening the checks:
 Any other red check is real: reproduce it locally with the pinned binaries
 before asking for a merge.
 
-PRs also need a code review with no major findings: CodeRabbit, or the
-fallback review subagent described in [AGENTS.md](AGENTS.md) when CodeRabbit
-does not review. Both count the same.
+PRs also need a code review with no major findings: CodeRabbit, or - when
+CodeRabbit does not review - the fallback review subagent described in
+[AGENTS.md](AGENTS.md), which counts exactly the same.
 
 ## License
 
