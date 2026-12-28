@@ -12,6 +12,7 @@
 
 mod builtin;
 mod convert;
+pub use convert::can_convert_pixel_format;
 mod graph;
 
 #[cfg(test)]

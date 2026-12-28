@@ -252,10 +252,11 @@ mod tests {
     use std::io::SeekFrom;
     use std::sync::{Arc, Mutex};
 
-    use oxmpeg_core::channel_layout::ChannelLayout;
+    use oxmpeg_core::channel_layout::{Channel, ChannelLayout};
     use oxmpeg_core::error::Error;
     use oxmpeg_core::media_type::MediaType;
-    use oxmpeg_format::demuxer::Demuxer;
+    use oxmpeg_format::demuxer::{Demuxer, DemuxerHeader};
+    use oxmpeg_format::id3v2;
     use oxmpeg_format::io::IoContext;
     use oxmpeg_format::registry::{find_demuxer_by_name, find_muxer_by_name};
 
@@ -437,5 +438,201 @@ mod tests {
         assert!(bytes.len().is_multiple_of(2), "AIFF files are word aligned");
         let (data, _) = demux(&bytes);
         assert_eq!(data, payload);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Issue #404: CHAN layout and ID3v2 metadata chunks are parsed like FFmpeg.
+    // ---------------------------------------------------------------------------
+
+    /// Build one AIFF chunk: tag + big-endian size + payload, padded to even.
+    fn aiff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Build a FORM AIFF file from chunks.
+    fn form_aiff(chunks: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut body = b"AIFF".to_vec();
+        for chunk in chunks {
+            body.extend_from_slice(&chunk);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// COMM chunk: `channels` channels, one frame, 16-bit, 44.1 kHz, plain AIFF.
+    fn comm_chunk(channels: u16) -> Vec<u8> {
+        aiff_chunk(
+            b"COMM",
+            &[
+                (channels >> 8) as u8,
+                channels as u8, // channels
+                0,
+                0,
+                0,
+                1, // num_frames
+                0,
+                16, // bits
+                0x40,
+                0x0e,
+                0xac,
+                0x44,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0, // 44.1 kHz extended
+            ],
+        )
+    }
+
+    /// SSND chunk with no payload.
+    fn ssnd_chunk() -> Vec<u8> {
+        aiff_chunk(b"SSND", &[0u8; 8])
+    }
+
+    /// ID3v2.4 tag carrying `TIT2` (title) and `TPE1` (artist) text frames.
+    fn id3v2_tag() -> Vec<u8> {
+        let mut title = vec![0x03u8];
+        title.extend_from_slice(b"Hello World");
+        let mut artist = vec![0x03u8];
+        artist.extend_from_slice(b"Test Artist");
+        let mut body = Vec::new();
+        for (id, payload) in [
+            (b"TIT2".as_slice(), title.as_slice()),
+            (b"TPE1".as_slice(), artist.as_slice()),
+        ] {
+            body.extend_from_slice(id);
+            body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            body.extend_from_slice(&[0u8, 0]);
+            body.extend_from_slice(payload);
+        }
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.push(4); // version
+        tag.push(0); // revision
+        tag.push(0); // flags
+        tag.extend_from_slice(&id3v2::syncsafe_bytes(body.len() as u32));
+        tag.extend_from_slice(&body);
+        tag
+    }
+
+    /// Demux and return the header (for metadata/chapters assertions).
+    fn demux_header(bytes: &[u8]) -> DemuxerHeader {
+        let shared = Arc::new(Mutex::new(bytes.to_vec()));
+        let mut io = BufferedIo::new(Box::new(MemoryIo::new(shared)));
+        let factory = find_demuxer_by_name("aiff").expect("aiff demuxer registered");
+        let mut demuxer: Box<dyn Demuxer> = factory.create().unwrap();
+        demuxer.read_header(&mut io).unwrap()
+    }
+
+    #[test]
+    fn demuxer_parses_chan_channel_layout() {
+        // COMM establishes 6 channels → FFmpeg's default 5.1 (rear surrounds).
+        let mut chan = Vec::new();
+        chan.extend_from_slice(&0u32.to_be_bytes()); // layout_tag = USE_DESCRIPTIONS
+        chan.extend_from_slice(&0u32.to_be_bytes()); // bitmap
+        chan.extend_from_slice(&6u32.to_be_bytes()); // num_descriptions
+        for &label in &[1u32, 2, 3, 4, 10, 11] {
+            // FL, FR, FC, LFE, SL, SR (sides instead of rear surrounds).
+            chan.extend_from_slice(&label.to_be_bytes());
+            chan.extend_from_slice(&[0u8, 0, 0, 0]); // mChannelFlags
+            chan.extend_from_slice(&[0u8; 12]); // mCoordinates[3]
+        }
+        let bytes = form_aiff(vec![
+            comm_chunk(6),
+            aiff_chunk(b"CHAN", &chan),
+            ssnd_chunk(),
+        ]);
+        let header = demux_header(&bytes);
+        let layout = &header.streams[0].codec_params.channel_layout;
+        assert_eq!(layout.nb_channels, 6);
+        assert_eq!(
+            layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+            "CHAN descriptions must override the COMM default layout"
+        );
+    }
+
+    #[test]
+    fn demuxer_parses_chan_standard_layout_tag() {
+        // COMM establishes 6 channels → default 5.1 (rear surrounds).
+        // CHAN standard tag MPEG_5_1_A (0x0079_0006) specifies side surrounds.
+        let bytes = form_aiff(vec![
+            comm_chunk(6),
+            aiff_chunk(b"CHAN", &[0x00, 0x79, 0x00, 0x06, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ssnd_chunk(),
+        ]);
+        let header = demux_header(&bytes);
+        let layout = &header.streams[0].codec_params.channel_layout;
+        assert_eq!(
+            layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+            "standard CHAN layout tag must override the COMM default layout"
+        );
+    }
+
+    #[test]
+    fn demuxer_parses_chan_bitmap() {
+        // COMM establishes 6 channels → default 5.1 (rear surrounds).
+        // CHAN bitmap 0x60F = FL+FR+FC+LFE+SL+SR (sides, not rears).
+        let bytes = form_aiff(vec![
+            comm_chunk(6),
+            aiff_chunk(
+                b"CHAN",
+                &[0x00, 0x01, 0x00, 0x00, 0, 0, 0x06, 0x0F, 0, 0, 0, 0],
+            ),
+            ssnd_chunk(),
+        ]);
+        let header = demux_header(&bytes);
+        let layout = &header.streams[0].codec_params.channel_layout;
+        assert_eq!(
+            layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+            "CHAN bitmap must override the COMM default layout"
+        );
+    }
+
+    #[test]
+    fn demuxer_parses_id3v2_metadata() {
+        let bytes = form_aiff(vec![
+            comm_chunk(2),
+            aiff_chunk(b"ID3 ", &id3v2_tag()),
+            ssnd_chunk(),
+        ]);
+        let header = demux_header(&bytes);
+        assert_eq!(header.metadata.get("title"), Some("Hello World"));
+        assert_eq!(header.metadata.get("artist"), Some("Test Artist"));
     }
 }
