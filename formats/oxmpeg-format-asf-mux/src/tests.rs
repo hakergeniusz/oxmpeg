@@ -643,3 +643,46 @@ fn creation_time_metadata_present_unix_timestamp() {
     assert_eq!(read_file_properties_creation_time(&bytes), expected);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn language_metadata_writes_language_list_and_ext_stream_header() {
+    let path = temp_path("lang.wma");
+    let mut stream = pcm_stream();
+    stream.metadata.set("language", "eng");
+    mux(&path, &stream, &pcm_packets());
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(
+        bytes
+            .windows(super::ASF_LANGUAGE_GUID.len())
+            .any(|w| w == super::ASF_LANGUAGE_GUID)
+    );
+    assert!(
+        bytes
+            .windows(super::ASF_EXT_STREAM_HEADER.len())
+            .any(|w| w == super::ASF_EXT_STREAM_HEADER)
+    );
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.metadata.get("language"), Some("eng"));
+    drop(input);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn video_aspect_ratio_writes_metadata_object_roundtrip() {
+    let path = temp_path("sar.wmv");
+    let mut stream = mjpeg_stream();
+    stream.sample_aspect_ratio = Rational::new(16, 9);
+    mux(&path, &stream, &[]);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(
+        bytes
+            .windows(super::ASF_METADATA_HEADER.len())
+            .any(|w| w == super::ASF_METADATA_HEADER)
+    );
+    let input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.sample_aspect_ratio, Rational::new(16, 9));
+    drop(input);
+    let _ = std::fs::remove_file(&path);
+}
