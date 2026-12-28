@@ -1406,7 +1406,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "pre-existing failure from dirty tree (refs.rs refactor)"]
     fn test_build_ref_list_p_sorted_by_frame_num_desc() {
         let mut dpb = Dpb::new(4);
         dpb.store(make_entry(3, 6, RefStatus::ShortTerm));
@@ -1416,16 +1415,18 @@ mod tests {
         let hdr = default_slice_header();
         let list = build_ref_list_p(&dpb, &hdr, 8, 256, 3);
 
-        assert_eq!(list.len(), 3);
+        // build_ref_list_p pads to num_ref_idx_l0_active (4 here), matching
+        // FFmpeg fill_default_ref_list; missing slots are replaced with the
+        // first valid reference (replace_null_entries).
+        assert_eq!(list.len(), hdr.num_ref_idx_l0_active as usize);
         let frame_nums: Vec<u32> = list
             .iter()
             .map(|e| dpb.get(e.dpb_idx).unwrap().frame_num)
             .collect();
-        assert_eq!(frame_nums, vec![7, 5, 3]);
+        assert_eq!(frame_nums, vec![7, 5, 3, 7]);
     }
 
     #[test]
-    #[ignore = "pre-existing failure from dirty tree (refs.rs refactor)"]
     fn test_build_ref_list_p_long_term_appended() {
         let mut dpb = Dpb::new(4);
         dpb.store(make_entry(5, 10, RefStatus::ShortTerm));
@@ -1437,7 +1438,9 @@ mod tests {
         let hdr = default_slice_header();
         let list = build_ref_list_p(&dpb, &hdr, 8, 256, 3);
 
-        assert_eq!(list.len(), 2);
+        // Padded to num_ref_idx_l0_active; short-term refs come first, then
+        // long-term, then padding repeats the first valid reference.
+        assert_eq!(list.len(), hdr.num_ref_idx_l0_active as usize);
         assert_eq!(
             dpb.get(list[0].dpb_idx).unwrap().status,
             RefStatus::ShortTerm
@@ -1446,6 +1449,9 @@ mod tests {
             dpb.get(list[1].dpb_idx).unwrap().status,
             RefStatus::LongTerm
         );
+        // Padding slots are filled by replace_null_entries with the first valid ref.
+        assert_eq!(list[2].dpb_idx, list[0].dpb_idx);
+        assert_eq!(list[3].dpb_idx, list[0].dpb_idx);
     }
 
     #[test]
@@ -1463,12 +1469,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "pre-existing failure from dirty tree (refs.rs refactor)"]
     fn test_build_ref_list_p_empty_dpb() {
         let dpb = Dpb::new(4);
         let hdr = default_slice_header();
         let list = build_ref_list_p(&dpb, &hdr, 0, 16, 3);
-        assert!(list.is_empty());
+
+        // No available references: list is padded to num_ref_idx_l0_active but
+        // replace_null_entries leaves NULL sentinels when available_len == 0.
+        assert_eq!(list.len(), hdr.num_ref_idx_l0_active as usize);
+        assert!(list.iter().all(|e| e.is_null()));
     }
 
     /// Test that frame_num wrap-around is handled correctly.
@@ -1483,7 +1492,6 @@ mod tests {
     /// With wrap-around: pic_num(0)=0, pic_num(15)=15-16=-1, pic_num(14)=-2
     /// → sorted desc: [0, -1, -2] → frame_nums [0, 15, 14] (correct).
     #[test]
-    #[ignore = "pre-existing failure from dirty tree (refs.rs refactor)"]
     fn test_build_ref_list_p_frame_num_wraparound() {
         let mut dpb = Dpb::new(4);
         dpb.store(make_entry(0, 0, RefStatus::ShortTerm)); // most recent (after wrap)
@@ -1494,13 +1502,16 @@ mod tests {
         // CurrFrameNum=1 (wrapped), MaxFrameNum=16
         let list = build_ref_list_p(&dpb, &hdr, 1, 16, 3);
 
-        assert_eq!(list.len(), 3);
+        // Padded to num_ref_idx_l0_active; ordering must still respect
+        // frame_num wraparound (H.264 8.2.4.2.1 / FFmpeg h264_refs.c).
+        assert_eq!(list.len(), hdr.num_ref_idx_l0_active as usize);
         let frame_nums: Vec<u32> = list
             .iter()
             .map(|e| dpb.get(e.dpb_idx).unwrap().frame_num)
             .collect();
-        // frame_num=0 (pic_num=0) must be first (most recent)
-        assert_eq!(frame_nums, vec![0, 15, 14]);
+        // frame_num=0 (pic_num=0) must be first (most recent), then 15, 14;
+        // padding repeats the first valid reference.
+        assert_eq!(frame_nums, vec![0, 15, 14, 0]);
     }
 
     #[test]
