@@ -14,7 +14,17 @@
 
 ## ⚡ Install
 
-Release assets for Linux and Windows are on the
+**One-liner** (Linux and macOS, x86_64 / aarch64; no sudo needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hakergeniusz/oxmpeg/main/install.sh | sh
+```
+
+It downloads the latest release, verifies its `.sha256` companion and installs
+the binaries into `~/.local/bin`. Pin a tag with `OXMPEG_VERSION=v0.5.0`, choose
+another destination with `OXMPEG_INSTALL_DIR`, or preview with `--dry-run`.
+
+Release assets for Linux, macOS and Windows are on the
 [latest release](https://github.com/hakergeniusz/oxmpeg/releases/latest).
 
 **Linux** - `tar.gz` for x86_64 (glibc), x86_64 (musl) and aarch64:
@@ -31,8 +41,13 @@ tar xzf oxmpeg-0.5.0-linux-x86_64.tar.gz && install -m755 bin/oxmpeg-* ~/.local/
 ```sh
 git clone https://github.com/hakergeniusz/oxmpeg.git
 cd oxmpeg
-cargo build --release   # target/release/oxmpeg-cli, target/release/oxmpeg-play
+cargo build --release   # oxmpeg-cli and oxmpeg-play (headless default)
 ```
+
+The default workspace build excludes `oxmpeg-gui`. To build the GUI, install the
+system libraries it needs on Debian/Ubuntu
+(`libfontconfig1-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`)
+and run `cargo build -p oxmpeg-gui --release` (or `cargo build --workspace --release`).
 
 ## 🎬 Quick start
 
@@ -53,8 +68,10 @@ subtitles, chapters and seeking.
 
 ## ✨ Highlights
 
-- **Bit-exact decoders**: H.264 281/283, HEVC 222/227 and VP9 226/226 over their
-  full vector suites; AV1 FATE 4/4 through the rav1d adapter.
+- **Bit-exact decoders**: H.264 281/283, HEVC 221/227 (native,
+  `OXMPEG_DECODER=hevc`; default adapter 190/227,
+  [HEVC_GAPS.md](HEVC_GAPS.md)) and VP9 226/226 over their full vector suites;
+  AV1 FATE 4/4 through the rav1d adapter.
 - **Encoders**: native H.264, HEVC, VP9, AAC-LC, MP2 and lossless WebP, plus
   rav1e (AV1), rusty-opus (Opus) and vorbis-enc adapters.
 - **Containers**: 54 formats, from MP4/MOV, Matroska/WebM, MPEG-TS and WAV to
@@ -63,7 +80,8 @@ subtitles, chapters and seeking.
 - **Bitstream filters**: H.264/HEVC MP4 to Annex B, VP9 superframe merge/split,
   AAC ADTS to ASC.
 - **Filters**: a DAG graph with FFmpeg 8 style format negotiation, plus crop,
-  pad, fps, flip, transpose, setpts/asetpts and more.
+  copy, format, fps, flip (hflip/vflip), pad, scale, setpts/asetpts, transpose,
+  hue, fade and colorspace.
 - **Protocols**: file, HTTP, TCP and pipe/stdin/stdout input.
 - **Player**: `oxmpeg-play` renders with wgpu and follows ffplay-style A/V sync.
 
@@ -72,7 +90,7 @@ subtitles, chapters and seeking.
 | Area | Result | Notes |
 |---|---:|---|
 | H.264 (four suites) | **281/283** | 2 left are FMO vectors FFmpeg cannot decode; Oxmpeg matches the ITU/JM MD5s |
-| HEVC | **222/227** | 3 vectors the reference cannot decode, 2 damaged streams with thread-dependent output |
+| HEVC | **221/227** (native, `OXMPEG_DECODER=hevc`) | 6 remaining: 3 vectors the reference itself cannot decode, 1 truncated damaged stream with thread-dependent reference output, and 2 12-bit 4:4:4 vectors where FFmpeg's output changed after the pinned reference; default adapter measures 190/227 ([HEVC_GAPS.md](HEVC_GAPS.md)) |
 | VP9 | **226/226** | All bit-exact: 0 FAIL, 0 zero-frame, 0 error |
 | AV1 (FATE) | **4/4** | rav1d adapter; the 30-clip corpus pass is branch-only |
 

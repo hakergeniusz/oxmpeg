@@ -143,3 +143,53 @@ Work merged into `main` after the v0.3.0 tag.
 - Status and codec documents refreshed (#47, #82, #83); stale CLAUDE.md references replaced with AGENTS.md (#28)
 - AVI mux ffprobe allowlist entry retired (#89); TMPDIR kept on local disk (#90); required checks and known flakes documented (#56)
 - H.264 decode benchmark added to the README (#51); B-picture QP offset tradeoff recorded (#77); HEVC thread dependence of the two damaged streams recorded (#100)
+
+## v0.5.0 - 2026-12-23
+
+297 commits since v0.4.0. Release assets (each with a `.sha256` sidecar):
+Windows x86_64 installer (`-setup.exe`) and portable ZIP; Linux x86_64 AppImage,
+`.deb`, `.rpm`, Arch Linux `.pkg.tar.zst`, tar.gz (x86_64 and aarch64), and
+static musl tar.gz (x86_64). macOS, Windows ARM64, Flatpak and Snap builds were
+not included in this release.
+
+### Codecs / decoders
+
+- Theora: native decoder with the keyframe intra path
+- AAC: coupling channel elements (CCE), PNS state kept across flush, multichannel SBR (HE-AAC 5.1)
+- WavPack lossless decoder, TTA (True Audio), Speex narrowband, DVB subtitles and CEA-708 captions
+- PNG/WebP: animated PNG (APNG), adaptive row filters, EXIF/text metadata, ICC profiles and ALPH filtering
+- TIFF baseline decoder; BMP decoder; HDMV PGS stream mapping in MPEG-TS
+- H.264: wider SEI parsing, MBAFF B-picture implicit weights, undecoded-macroblock concealment, slice-boundary deblocking
+- HEVC: scaling lists, tile and slice coverage, CTB-row wavefront filtering, faster SAO
+- VP9 exact RD block search; VP8 GOLDEN/ALTREF references and keyframe scaling hints
+- FLAC: SEEKTABLE seeking, 33-bit side values, M1 LPC order cap removed
+
+### Codecs / encoders
+
+- H.264: rolling intra refresh, hierarchical B pictures (`b_pyramid`), B-picture weighted prediction, multi-reference P search, bounded `mb_qp_delta`
+- HEVC: slice segmentation, CABAC-context-priced RD decisions, half/quarter-pel SATD refinement
+- AV1: partition tree across all superblocks with CDF adaptation (M3)
+- Speex narrowband encoder; FLAC stereo channel assignment; MP3 joint stereo
+
+### Formats
+
+- ASF (WMV/WMA) demuxer and muxer; WavPack muxer; MPEG-PS demuxer
+- HLS input demuxer plus HLS muxer; MPEG-DASH muxer with MPEG-TS segments
+- Matroska: attachments, tags, laced blocks, live unknown-size output
+- MP4: `colr`, iTunes/QuickTime metadata, `sdtp`, `sidx`, fragmented edit lists, `ctts`/`stss` alignment
+- WAV: DISP and inst chunks, IMA/MS ADPCM, Wave64 size fields; AVI: `vprp`, OpenDML multi-RIFF in and out, audio frame regrouping
+- Concat demuxer, ffmetadata, MicroDVD/SCC/EBU STL subtitle demuxers
+- HTTP: cookies, custom headers, user agent, verified HTTPS with explicit opt-out
+
+### Filters / CLI
+
+- New `hue`, `eq`, `colorspace`, `fade` and `setpts`/`asetpts` filters
+- `-filter_complex_script` and `-filter_script` CLI support
+- ffprobe-style probe output, `-map_metadata`/`-map_chapters`, `-benchmark`, `-to`, `-ss` before input, `-f` format forcing, stream metadata specifiers
+- Bitmap subtitle frames written as PNG image sequences
+- Player: chapter navigation with titles and subtitle display options
+
+### Docs / infra
+
+- Architecture document, consolidated codec/format support index, per-crate READMEs, test coverage report
+- Security and review policies; rustdoc warning cleanup; FATE temp-dir isolation
