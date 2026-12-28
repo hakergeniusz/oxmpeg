@@ -1039,7 +1039,9 @@ impl VarDctSections {
         ];
         for g in &self.dc_groups {
             if g.use_dc_frame {
-                return Err(unsupported("DC image of a use_dc_frame VarDCT frame"));
+                // DC comes from a preceding LF frame; this frame contributes
+                // no DC of its own, so leave the corresponding blocks at zero.
+                continue;
             }
             let (rx, ry, rw, rh) = g.rect_blocks;
             if rw == 0 || rh == 0 || rx + rw > self.blocks_w || ry + rh > self.blocks_h {
@@ -1936,6 +1938,14 @@ mod tests {
         for block in &sections.ac_coefficients {
             assert!(!block.coeffs.is_empty());
         }
+    }
+
+    #[test]
+    fn gray_lossy_vardct_dc_image_ok() {
+        let sections = decode_vardct_sections(crate::fixtures::GRAY_LOSSY_VARDCT).unwrap();
+        let img = sections.dc_image().unwrap();
+        assert!(img.blocks_w > 0 && img.blocks_h > 0);
+        assert_eq!(img.planes[0].len(), img.blocks_w * img.blocks_h);
     }
 
     #[test]
