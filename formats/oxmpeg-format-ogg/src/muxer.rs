@@ -565,15 +565,20 @@ fn with_chapter_comments(
 }
 
 /// `CHAPTER%03d=%02d:%02d:%02d.%03d` for a chapter start, exactly like
-/// FFmpeg's writer: the seconds are rounded while the milliseconds are
-/// rescaled and taken modulo 1000 independently, so the two can disagree at a
-/// second boundary.
+/// FFmpeg's writer in `libavformat/vorbiscomment.c`: the start is rescaled
+/// directly to milliseconds once, then milliseconds are taken modulo 1000 and
+/// the quotient is divided down into seconds, minutes and hours. Rescaling to
+/// whole seconds first would discard the sub-second fraction and let the
+/// seconds and milliseconds disagree at a second boundary.
 fn format_chapter_time(chapter: &Chapter) -> String {
-    let seconds = rescale_q(chapter.start, chapter.time_base, Rational::new(1, 1));
-    let h = seconds / 3600;
-    let m = (seconds / 60) % 60;
-    let ms = rescale_q(chapter.start, chapter.time_base, Rational::new(1, 1000)) % 1000;
-    let s = seconds % 60;
+    let ms_total = rescale_q(chapter.start, chapter.time_base, Rational::new(1, 1000));
+    let ms = ms_total % 1000;
+    let mut pts = ms_total / 1000;
+    let s = pts % 60;
+    pts /= 60;
+    let m = pts % 60;
+    pts /= 60;
+    let h = pts;
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 

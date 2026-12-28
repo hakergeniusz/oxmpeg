@@ -76,6 +76,19 @@ only priming signal is FAAC's version string in the first frame's fill
 element; the decoder trims one AAC frame for it exactly like FFmpeg's
 `decode_fill` (`avci->skip_samples = 1024`).
 
+### CAF skip-samples side data
+
+**FFmpeg**: The CAF demuxer attaches `AV_PKT_DATA_SKIP_SAMPLES` for
+packet-table priming and remainder. It rescales skip/discard counts with
+`trim_samples()` (AAC implicit-SBR time base) and, for ALAC/FLAC/Opus,
+derives coded samples via `ff_mov_packet_samples()` when trimming the
+remainder.
+
+**Oxmpeg**: The CAF demuxer emits `SkipSamples` side data for constant-frame
+packets (the case LPCM uses) with raw frame counts. `trim_samples()` rescaling
+and ALAC/FLAC/Opus coded-sample remainder trimming are not implemented yet;
+the demuxer currently maps only `lpcm`/`alaw`/`ulaw` CAF tags to codec IDs.
+
 ## Decoder Implementation Differences
 
 ### Opus decoder quality
@@ -255,9 +268,14 @@ corrupted stream could panic instead of producing garbage.
 
 ### Bitexact status
 
-50/52 FATE CAVLC vectors are BITEXACT. Two FMO vectors (FM2_SVA_B and
-FM2_SVA_C) produce no frames in either decoder; FMO is out of scope.
-See `H264.md` and `H264_FMO_NOTES.md`.
+50/52 FATE CAVLC vectors are BITEXACT against the FFmpeg framecrc reference.
+The two remaining FATE CAVLC vectors (FM2_SVA_B and FM2_SVA_C) use FMO
+(Flexible Macroblock Ordering): Oxmpeg decodes them to bit-exact frames
+matching the JM 19.0 reference output (FM2_SVA_C matches its ITU golden hash;
+FM2_SVA_B has no ITU hash in the manifest). JVT vectors are 204/204 vs ITU
+(135/135 JVT-AVC_V1 + 69/69 JVT-FR-EXT); the H.264 four-suite combined score
+is 281/283 vs FFmpeg. The reference FFmpeg build does not support FMO and
+emits zero frames for those two. See `H264.md` and `H264_FMO_NOTES.md`.
 
 ### CAVLC level decoding
 
@@ -429,11 +447,29 @@ are unavailable) is implemented inline in the spatial direct code path.
 (`AV_NOPTS_VALUE`, e.g. one read from an MP4 `chpl` box) the result is an
 implementation-defined huge unsigned value in the `CHAP` frame.
 
-**Oxmpeg**: `Id3v2Writer::write_chapters()` writes the chapter start as the
-end time when `Chapter::end` is `NOPTS_VALUE`.
+**Oxmpeg**: `Id3v2Writer::write_chapter()` now rescales `Chapter::end`
+unconditionally like FFmpeg. When `Chapter::end` is `NOPTS_VALUE` the result is
+the same implementation-defined large unsigned value, written as u32 into the
+`CHAP` frame. Previously Oxmpeg fell back to the chapter start; that deviation
+is removed (`fix/id3v2-chapter-end`).
 
-**Impact**: Only affects remuxing chapter carriers that store no end time;
-chapters with a real end time are written identically.
+**Impact**: Chapters are now written identically to FFmpeg whether or not they
+carry an end time.
+
+## Matroska/WebM demuxer
+
+### Chapter language metadata
+
+**FFmpeg**: The Matroska demuxer parses `ChapLanguage` and `ChapCountry` as
+`EBML_NONE` and has no `ChapLanguageIETF` entry, so demuxed chapters carry no
+language metadata.
+
+**Oxmpeg**: The WebM demuxer stores `ChapLanguage` and `ChapLanguageIETF` on
+the chapter as `language` metadata, preferring the BCP 47 IETF tag when both
+are present.
+
+**Impact**: Chapters demuxed from MKV may expose a `language` metadata key that
+FFmpeg does not. Titles, times and IDs are unchanged.
 
 ## MJPEG/JPEG decoder (M1 scope, progressive added)
 
@@ -517,22 +553,15 @@ and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
 ## ASF (WMV/WMA) demuxer
 
-### Stream aspect ratio
-
-**FFmpeg**: Applies `AspectRatioX`/`AspectRatioY` metadata and payload
-extension `0x54` to `AVStream.sample_aspect_ratio`.
-
-**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so the values are
-parsed (to keep the object cursor in sync) and dropped. Pixel dimensions
-are unaffected.
-
 ### Language codes
 
 **FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
 `ff_convert_lang_to()` (e.g. `en` -> `eng`).
 
-**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
-metadata.
+**Oxmpeg**: Fixed (`fix/asf-language-iso639`): converts the RFC 1766 primary
+tag to ISO 639-2/B via `rfc1766_to_iso639_2` (e.g. `en` -> `eng`), and leaves
+`language` unset when no equivalent exists, matching FFmpeg's `if (iso6392)`
+guard.
 
 ### Attached pictures and ID3 tags in metadata
 
@@ -550,6 +579,16 @@ streams; `compute_pkt_fields()` in avformat fills in `pts = dts` afterwards.
 **Oxmpeg**: There is no post-processing layer, so the demuxer itself fills
 a missing pts from the dts before returning the packet. The packets a
 caller sees are the same.
+
+### Year metadata
+
+**FFmpeg**: `ff_asf_metadata_conv` in `libavformat/asf.c` keeps the native
+`Year` content-description key and does not map it to the generic `date`
+key (the `{ "Year", "date" }` mapping is a commented-out TODO).
+
+**Oxmpeg**: Copies `Year` verbatim to `date` in addition to keeping `Year`
+(`formats/oxmpeg-format-asf-demux/src/tags.rs`), so callers can read the
+year through the generic key. `WM/Year` is not mapped.
 
 ## ASF (WMV/WMA) muxer
 
@@ -590,7 +629,17 @@ pipe the placeholder sizes stay and the broadcast flag is set. The
 
 **FFmpeg**: Uses the `creation_time` metadata tag when present.
 
-**Oxmpeg**: Always writes the Unix epoch as the creation time.
+**Oxmpeg (ASF muxer)**: Matches FFmpeg for the common cases: ISO-8601 and Unix
+timestamp `creation_time` metadata are converted to Windows FILETIME; absent or
+unparseable values fall back to the Unix epoch.
+
+**Oxmpeg (MP4 demuxer/muxer)**: Reads `creation_time` from `mvhd`/`mdhd` and
+exposes it as ISO-8601 metadata (`TAG:creation_time=...`) like FFmpeg. The muxer
+writes `creation_time` metadata (ISO-8601 or Unix-seconds integer) into
+`mvhd`/`tkhd`/`mdhd` as 1904-epoch seconds (`QUICKTIME_EPOCH_OFFSET`,
+2,082,844,800). A missing or unparseable value falls back to zero. `tkhd`
+creation time is not surfaced as metadata on demux (matches FFmpeg, which reads
+it only from `mvhd`/`mdhd`).
 
 ## Theora decoder (keyframe milestone)
 
