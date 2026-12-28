@@ -1697,12 +1697,44 @@ impl Demuxer for AviDemuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
-        _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        // Load the index if it has not been loaded yet
+        if !self.index_loaded {
+            self.load_index(io)?;
+        }
+
+        // Bounds check
+        if stream_index >= self.streams_state.len() {
+            return Err(Error::InvalidData);
+        }
+
+        let ast = &mut self.streams_state[stream_index as usize];
+
+        // Scale timestamp by sample size, matching FFmpeg's avi_read_seek
+        let adjusted_ts = timestamp * i64::max(1, ast.sample_size as i64);
+
+        // Binary search for the index entry with the given timestamp
+        let idx = index_search_timestamp(&ast.index, adjusted_ts, flags.contains(SeekFlags::BACKWARD));
+        if idx < 0 {
+            return Err(Error::InvalidData);
+        }
+
+        let entry = ast.index[idx as usize].clone();
+
+        // Seek to the chunk position (entry.pos is the offset of the chunk data)
+        io.seek(entry.pos)?;
+
+        // Update stream state as in FFmpeg's ni_prepare_read / avi_read_seek
+        ast.packet_size = entry.size;
+        ast.remaining = entry.size;
+        self.stream_index = stream_index as i32;
+        ast.frame_offset = entry.timestamp;
+
+        Ok(())
     }
 }
 
