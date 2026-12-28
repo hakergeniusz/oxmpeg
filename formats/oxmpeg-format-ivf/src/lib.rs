@@ -437,15 +437,12 @@ mod tests {
         out
     }
 
-    fn seek_and_next(
-        data: Vec<u8>,
-        timestamp: i64,
-        flags: SeekFlags,
-    ) -> Result<Packet> {
+    fn seek_and_next(data: Vec<u8>, timestamp: i64, flags: SeekFlags) -> Result<Packet> {
         let mut io = BufferedIo::new(Box::new(MemIo { data, pos: 0 }));
         let mut dmx = IvfDemuxer::new();
         dmx.read_header(&mut io).expect("IVF header must parse");
-        dmx.seek(&mut io, 0, timestamp, flags).expect("seek must succeed");
+        dmx.seek(&mut io, 0, timestamp, flags)
+            .expect("seek must succeed");
         dmx.read_packet(&mut io)
     }
 
@@ -454,10 +451,7 @@ mod tests {
         let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
         let data = ivf_from_pts(30, 1, &pts);
         let pkt = seek_and_next(data, 50, SeekFlags::ANY).expect("seek");
-        assert_eq!(
-            pkt.pts, 50,
-            "forward seek to 50 should land on frame 50"
-        );
+        assert_eq!(pkt.pts, 50, "forward seek to 50 should land on frame 50");
     }
 
     #[test]
@@ -473,10 +467,7 @@ mod tests {
         let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
         let data = ivf_from_pts(30, 1, &pts);
         let pkt = seek_and_next(data, 50, SeekFlags::BACKWARD).expect("seek");
-        assert_eq!(
-            pkt.pts, 50,
-            "backward seek to 50 should land on frame 50"
-        );
+        assert_eq!(pkt.pts, 50, "backward seek to 50 should land on frame 50");
     }
 
     #[test]
@@ -496,7 +487,10 @@ mod tests {
         let data = ivf_from_pts(30, 1, &pts);
         // Baseline: a fresh demuxer that skips the first 100 frames.
         let mut dmx2 = IvfDemuxer::new();
-        let mut io2 = BufferedIo::new(Box::new(MemIo { data: data.clone(), pos: 0 }));
+        let mut io2 = BufferedIo::new(Box::new(MemIo {
+            data: data.clone(),
+            pos: 0,
+        }));
         dmx2.read_header(&mut io2).unwrap();
         for _ in 0..100 {
             dmx2.read_packet(&mut io2).unwrap();
@@ -514,4 +508,3 @@ mod tests {
         }
     }
 }
-
