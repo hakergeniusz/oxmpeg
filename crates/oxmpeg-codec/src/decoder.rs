@@ -41,6 +41,11 @@ pub struct CodecParameters {
     pub block_align: u32,
     pub bits_per_coded_sample: u32,
     pub bits_per_raw_sample: u32,
+    /// Number of priming frames to skip at the start of the stream
+    /// (FFmpeg's `AVCodecParameters.initial_padding`). Set by demuxers that
+    /// parse a priming/delay value from the container, e.g. the CAF `pakt`
+    /// chunk. Defaults to 0.
+    pub initial_padding: u32,
 
     /// Number of threads for decoding. 0 = auto (let the runtime decide).
     pub thread_count: u32,
@@ -72,6 +77,7 @@ impl CodecParameters {
             block_align: 0,
             bits_per_coded_sample: 0,
             bits_per_raw_sample: 0,
+            initial_padding: 0,
             thread_count: 0,
             codec_tag: 0,
             options: CodecOptions::new(),
