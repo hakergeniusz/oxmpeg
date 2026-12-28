@@ -304,6 +304,13 @@ impl BufferedIo {
         Ok(u32::from_be_bytes(buf))
     }
 
+    /// Read a big-endian i32 (FFmpeg's `avio_rb32`).
+    pub fn read_i32be(&mut self) -> Result<i32> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf)?;
+        Ok(i32::from_be_bytes(buf))
+    }
+
     /// Read a little-endian i32.
     pub fn read_i32le(&mut self) -> Result<i32> {
         let mut buf = [0u8; 4];

@@ -34,6 +34,11 @@ use tracing::debug;
 /// `AU_UNKNOWN_SIZE` from au.c: the data size field was not patched.
 pub const AU_UNKNOWN_SIZE: u32 = u32::MAX;
 
+/// `AU_UNKNOWN_SIZE` (0xFFFFFFFF) read as a signed 32-bit integer, i.e. `-1`.
+/// FFmpeg's `data_size` is `int`; only this "negative" value is accepted,
+/// every other negative data size is invalid data.
+const AU_UNKNOWN_SIZE_SIGNED: i32 = i32::from_be_bytes(AU_UNKNOWN_SIZE.to_be_bytes());
+
 /// `PCM_DEMUX_TARGET_FPS` from pcm.c.
 const PCM_DEMUX_TARGET_FPS: i64 = 10;
 
@@ -206,10 +211,17 @@ impl Demuxer for AuDemuxer {
             return Err(Error::InvalidData);
         }
         let data_offset = io.read_u32be()?;
-        let data_size = io.read_u32be()?;
+        let data_size = io.read_i32be()?; /* data size in bytes */
         let encoding = io.read_u32be()?;
         let sample_rate = io.read_u32be()?;
         let channels = io.read_u32be()?;
+
+        // FFmpeg reads `data_size` as a signed 32-bit integer and rejects every
+        // negative value except `AU_UNKNOWN_SIZE` (0xFFFFFFFF == -1 as signed).
+        if data_size < 0 && data_size != AU_UNKNOWN_SIZE_SIGNED {
+            return Err(Error::InvalidData);
+        }
+        let data_size = u32::try_from(data_size).unwrap_or(AU_UNKNOWN_SIZE);
 
         if data_offset < 24 {
             return Err(Error::InvalidData);

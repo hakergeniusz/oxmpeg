@@ -294,6 +294,31 @@ mod tests {
     }
 
     #[test]
+    fn demuxer_rejects_negative_data_size() {
+        // FFmpeg reads `data_size` as a signed 32-bit integer and rejects every
+        // negative value except `AU_UNKNOWN_SIZE` (0xFFFFFFFF == -1 as signed);
+        // values with the sign bit set must be invalid data, not a huge size.
+        for size in [0x80000000u32, 0xFFFF0000u32, 0xFFFFFFFEu32] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b".snd");
+            bytes.extend_from_slice(&24u32.to_be_bytes());
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(&3u32.to_be_bytes());
+            bytes.extend_from_slice(&8000u32.to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+
+            let shared = Arc::new(Mutex::new(bytes));
+            let mut io = BufferedIo::new(Box::new(MemoryIo::new(shared)));
+            let factory = find_demuxer_by_name("au").expect("au demuxer registered");
+            let mut demuxer = factory.create().unwrap();
+            assert!(
+                matches!(demuxer.read_header(&mut io), Err(Error::InvalidData)),
+                "size 0x{size:08X} should be rejected as invalid data"
+            );
+        }
+    }
+
+    #[test]
     fn demuxer_parses_annotations() {
         let annotation = b"title=Hello\0artist=World\0genre=Rock\0\0\0\0";
         let mut bytes = Vec::new();
