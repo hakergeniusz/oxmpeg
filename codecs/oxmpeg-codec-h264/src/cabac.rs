@@ -1763,8 +1763,21 @@ fn decode_cabac_residual(
     mb_field: bool,
     chroma422_dc: bool,
 ) -> usize {
-    // MBAFF field-mode MBs use separate context offset tables for the
-    // significance map. Reference: FFmpeg h264_cabac.c:1661-1664.
+    // Significance-map / last-coeff context base selection.
+    //
+    // `mb_field` here is the per-MB-pair `mb_field_decoding_flag`, which is
+    // exactly FFmpeg's `MB_FIELD(sl)` (h264dec.h: `sl->mb_field_decoding_flag`):
+    // it is 1 for field-coded MBs (PAFF field pictures, where
+    // `mb_field_decoding_flag = picture_structure != PICT_FRAME`, and MBAFF
+    // pairs, where it equals `IS_INTERLACED(mb_type)`) and 0 for frame-coded
+    // MBs. So the field table applies whenever `mb_field` is set — including
+    // pure PAFF field pictures (`mb_field = 1`, `frame_mbaff = 0`) — matching
+    // FFmpeg's `significant_coeff_flag_offset[MB_FIELD(sl)][cat]` /
+    // `last_coeff_flag_offset[MB_FIELD(sl)][cat]`.
+    //
+    // Do NOT gate on `frame_mbaff`: a PAFF field picture has `mb_field = 1`
+    // but `frame_mbaff = 0` and must still use the field table. Reference:
+    // FFmpeg h264_cabac.c:1597-1633, :1661-1664, h264_slice.c:1775.
     let sig_ctx_base = if mb_field {
         SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET[cat] as usize
     } else {
