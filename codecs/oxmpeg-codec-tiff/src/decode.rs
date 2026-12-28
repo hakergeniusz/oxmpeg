@@ -522,13 +522,7 @@ impl TiffContext {
             );
         }
         if self.is_tiled {
-            return Err(Error::PatchwelcomeNotImplemented.with_context(format!(
-                "tiff: tiled images (tile {}x{}, offsets at {}, counts at {})",
-                self.tile_width,
-                self.tile_length,
-                self.tile_offsets_offset,
-                self.tile_byte_counts_offset
-            )));
+            // Tile loop replaces the strip loop below.
         }
         if self.strippos == 0 && self.stripoff == 0 {
             return Err(invalid("image data is missing"));
@@ -559,6 +553,64 @@ impl TiffContext {
 
         let mut remaining = data.len();
         let mut i: u32 = 0;
+        if self.is_tiled {
+            let tw = self.tile_width;
+            let tl = self.tile_length;
+            let count_x = self.width.div_ceil(tw);
+            let count_y = self.height.div_ceil(tl);
+            let mut tile_idx: u32 = 0;
+            while tile_idx < count_x * count_y {
+                let tile_x = tile_idx % count_x;
+                let tile_y = tile_idx / count_x;
+                let tile_w = if tile_x == count_x - 1 && !self.width.is_multiple_of(tw) {
+                    self.width % tw
+                } else {
+                    tw
+                };
+                let tile_h = if tile_y == count_y - 1 && !self.height.is_multiple_of(tl) {
+                    self.height % tl
+                } else {
+                    tl
+                };
+                let off = tiff.read_value(
+                    crate::ifd::TYPE_LONG,
+                    self.tile_offsets_offset,
+                    tile_idx as usize,
+                )? as usize;
+                let cnt = tiff.read_value(
+                    crate::ifd::TYPE_LONG,
+                    self.tile_byte_counts_offset,
+                    tile_idx as usize,
+                )? as usize;
+                if off > data.len() || cnt > data.len().saturating_sub(off) {
+                    return Err(invalid("invalid tile offset/size"));
+                }
+                let src = &data[off..off + cnt];
+                let tile_stride = (tile_w as usize * self.bpp as usize).div_ceil(8);
+
+                let mut tile_plane = vec![0u8; tile_stride * tile_h as usize];
+                match self.unpack_strip(&mut tile_plane, tile_stride, src, 0, tile_h as usize, pal8)
+                {
+                    Ok(()) => {}
+                    Err(err) => {
+                        warn!(tile = tile_idx, error = %err, "tiff: tile decode failed");
+                    }
+                }
+                let x_byte_offset = (tile_x as usize * tw as usize * self.bpp as usize) / 8;
+                for r in 0..tile_h as usize {
+                    let dst_row = (tile_y as usize * tl as usize + r) * stride;
+                    let src_row = r * tile_stride;
+                    if dst_row + x_byte_offset + tile_stride <= plane.len()
+                        && src_row + tile_stride <= tile_plane.len()
+                    {
+                        plane[dst_row + x_byte_offset..dst_row + x_byte_offset + tile_stride]
+                            .copy_from_slice(&tile_plane[src_row..src_row + tile_stride]);
+                    }
+                }
+                tile_idx += 1;
+            }
+            i = self.height;
+        }
         while i < self.height {
             let strip = (i / self.rps) as usize;
             let ssize = if self.stripsizesoff != 0 {
