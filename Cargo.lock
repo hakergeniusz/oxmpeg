@@ -6311,6 +6311,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mpegps-mux"
+version = "0.5.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-mpegts-demux"
 version = "0.5.0"
 dependencies = [
