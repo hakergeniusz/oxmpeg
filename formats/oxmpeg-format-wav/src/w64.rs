@@ -123,6 +123,9 @@ impl Muxer for W64Muxer {
             block_align,
             bits_per_sample,
             big_endian: false,
+            // Wave64 keeps writing the bare 16-byte WAVEFORMATEX payload.
+            channel_mask: 0,
+            extensible: false,
         };
         self.codec_tag = format_tag;
         // wav_write_header() pins the stream time base to 1/sample_rate;

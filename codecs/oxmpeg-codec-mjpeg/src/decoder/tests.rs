@@ -354,6 +354,52 @@ fn yuv420_interleaved_geometry_and_format() {
 }
 
 #[test]
+fn rgb_jpeg_decoding_test() {
+    // Create a JPEG with RGB component IDs (R, G, B) and full sampling (1:1:1).
+    // This should decode to Gbrp pixel format with 3 full-res planes.
+    let comps = [
+        TestComp {
+            id: b'R',
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+        TestComp {
+            id: b'G',
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+        TestComp {
+            id: b'B',
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+    ];
+    let jpeg = make_jpeg(16, 16, &comps, &[16], 0, &|_, _, _| 0);
+    let frame = decode_one(&jpeg);
+    let video = frame.video().unwrap();
+    assert_eq!(video.format, PixelFormat::Gbrp);
+    assert_eq!(video.color_range, ColorRange::Jpeg);
+    assert_eq!(video.planes.len(), 3);
+    // Each plane should be the full resolution of the frame.
+    let w = 16;
+    let h = 16;
+    for plane in 0..3 {
+        let data = plane_bytes(&frame, plane);
+        assert_eq!(data.len(), w * h);
+        assert_eq!(data, vec![128u8; w * h]);
+    }
+}
+
+#[test]
 fn restart_markers_reset_dc_predictors() {
     // Two MCUs; the second repeats a +1 DC difference. With a restart
     // interval of 1 the predictor resets, so both MCUs land at 130;

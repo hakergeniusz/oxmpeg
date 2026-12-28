@@ -55,12 +55,13 @@ for the authoritative compact table and the evidence links.
 - Audio via symphonia: 28 decoders, 10 demuxers (counts predate the 0.6
   port; re-measure pending), SNR-verified lossy codecs
 - **Video player:** GPU-accelerated via wgpu+winit, 24fps 0-drop 1080p playback,
-  ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.3.0)
+  ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.5.0)
 
 Workspace gates pass: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, and the workspace test
-suite (the 1477 count predates the latest merges and was not re-run for this
-refresh). CI is green on PR #75. Running suites needs a `TMPDIR` on local disk
+suite (test count not re-measured at this HEAD; `rg '#\[test\]' --glob '*.rs'`
+finds ~5,176 occurrences as an upper bound, not a nextest pass count). CI is
+green on PR #75. Running suites needs a `TMPDIR` on local disk
 with room for large artifacts and a persistent `CARGO_TARGET_DIR`; see `AGENTS.md`.
 
 ## VP9 Decoder (historical snapshot, 2026-04-05)

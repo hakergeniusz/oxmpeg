@@ -135,6 +135,8 @@ pub enum PixelFormat {
     Xbgr = 120,
     /// packed BGR 8:8:8, 32bpp, BGRXBGRX... X=unused (`AV_PIX_FMT_BGR0`).
     Bgrx = 121,
+    Gbrp = 94,
+    Gbrap = 98,
 }
 
 impl PixelFormat {
@@ -205,6 +207,8 @@ impl PixelFormat {
             PixelFormat::Rgbx => "rgb0",
             PixelFormat::Xbgr => "0bgr",
             PixelFormat::Bgrx => "bgr0",
+            PixelFormat::Gbrp => "gbrp",
+            PixelFormat::Gbrap => "gbrap",
         }
     }
 
@@ -274,6 +278,8 @@ impl PixelFormat {
             "rgb444le" | "rgb444" => PixelFormat::Rgb444,
             "0rgb" => PixelFormat::Xrgb,
             "rgb0" => PixelFormat::Rgbx,
+            "gbrp" => PixelFormat::Gbrp,
+            "gbrap" => PixelFormat::Gbrap,
             "0bgr" => PixelFormat::Xbgr,
             "bgr0" => PixelFormat::Bgrx,
             _ => return None,
