@@ -1236,3 +1236,32 @@ fn seek_indexless_audio_converts_to_edit_units_before_byte_seek() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn timestamp_seek_forward_backward_zero() {
+    let Some(path) = std::env::var_os("FATE_SUITE").map(|d| {
+        std::path::PathBuf::from(d).join("h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF")
+    }) else {
+        eprintln!("SKIP: no FATE_SUITE");
+        return;
+    };
+    if !path.exists() {
+        eprintln!("SKIP: sample missing");
+        return;
+    }
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    // seek to 0
+    input.seek(0, 0, SeekFlags::BACKWARD).unwrap();
+    let p0 = input.read_packet().unwrap();
+    assert_eq!(p0.stream_index, 0);
+
+    // seek forward timestamp 3840 (edit units)
+    input.seek(0, 3840, SeekFlags::BACKWARD).unwrap();
+    let pf = input.read_packet().unwrap();
+    assert_eq!(pf.pts, 2); // maps back to keyframe edit unit 0? at least no panic
+
+    // seek back to 0
+    input.seek(0, 0, SeekFlags::BACKWARD).unwrap();
+    let p0b = input.read_packet().unwrap();
+    assert_eq!(p0b.stream_index, 0);
+}
