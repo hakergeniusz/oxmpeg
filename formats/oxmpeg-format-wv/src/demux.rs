@@ -102,6 +102,17 @@ fn wv_probe(buf: &[u8]) -> i32 {
     }
 }
 
+/// One entry of the block index: the byte offset of a block header and that
+/// block's index, which is the packet PTS in the `1/rate` time base (FFmpeg
+/// sets `pkt->pts = wc->header.block_idx`).
+#[derive(Clone, Copy)]
+struct BlockIndex {
+    /// Byte offset of the block header, usable with [`BufferedIo::seek`].
+    pos: u64,
+    /// Block index / packet PTS in the stream time base.
+    timestamp: i64,
+}
+
 /// WavPack demuxer state, equivalent to FFmpeg's `WVContext`.
 pub struct WvDemuxer {
     header: WvHeader,
@@ -117,6 +128,11 @@ pub struct WvDemuxer {
     pos: u64,
     apetag_start: Option<u64>,
     eof: bool,
+    /// Index of every block: byte offset -> block index (PTS). Built during
+    /// `read_header` by scanning the stream, mirroring FFmpeg's generic index
+    /// (`AVFMT_GENERIC_INDEX` in `wvdec.c` + `ff_index_search_timestamp` in
+    /// `utils.c`), which the WavPack demuxer relies on for timestamp seeking.
+    index: Vec<BlockIndex>,
 }
 
 impl WvDemuxer {
@@ -135,6 +151,7 @@ impl WvDemuxer {
             pos: 0,
             apetag_start: None,
             eof: false,
+            index: Vec::new(),
         }
     }
 
@@ -317,6 +334,41 @@ impl WvDemuxer {
 
         Ok(h)
     }
+
+    /// `ff_index_search_timestamp()` over the block index: binary search for
+    /// `wanted`, returning the last entry at or before it when seeking
+    /// backward and the first entry at or after it otherwise. Results are
+    /// clamped to the first/last block, so seeking before the first timestamp
+    /// or past the last one lands on the nearest block (like FFmpeg).
+    fn find_timestamp(&self, wanted: i64, flags: SeekFlags) -> Option<usize> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let mut a: i64 = -1;
+        let mut b: i64 = self.index.len() as i64;
+        while b - a > 1 {
+            let m = (a + b) >> 1;
+            let timestamp = self.index[m as usize].timestamp;
+            if timestamp >= wanted {
+                b = m;
+            }
+            if timestamp <= wanted {
+                a = m;
+            }
+        }
+        let mut m = if flags.contains(SeekFlags::BACKWARD) {
+            a
+        } else {
+            b
+        };
+        if m < 0 {
+            m = 0;
+        }
+        if m >= self.index.len() as i64 {
+            m = self.index.len() as i64 - 1;
+        }
+        Some(m as usize)
+    }
 }
 
 impl Default for WvDemuxer {
@@ -380,6 +432,46 @@ impl Demuxer for WvDemuxer {
             }
         }
 
+        // Position of the first block that carries audio: read_packet() starts
+        // here, so the index scan below ends by restoring this position.
+        let first_pos = self.pos;
+
+        // Locate the trailing APE tag so the index scan stops before tag data.
+        if io.is_seekable() {
+            let cur = io.tell()?;
+            self.apetag_start = find_ape_tag_start(io)?;
+            io.seek(cur)?;
+        }
+
+        // Build an index of every block: byte offset of its header and its
+        // block index, which is the packet PTS in the 1/rate time base. This
+        // mirrors FFmpeg's generic index (wvdec.c uses AVFMT_GENERIC_INDEX and
+        // libavformat/utils.c builds and searches it), which the WavPack
+        // demuxer relies on for timestamp seeking.
+        self.index.push(BlockIndex {
+            pos: first_pos,
+            timestamp: i64::from(self.header.block_idx),
+        });
+        loop {
+            io.skip(u64::from(self.header.blocksize))?;
+            match self.read_block_header(io) {
+                Ok(_) => self.index.push(BlockIndex {
+                    pos: self.pos,
+                    timestamp: i64::from(self.header.block_idx),
+                }),
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Reset the demuxer so read_packet() emits from the first block,
+        // exactly as if read_header() had stopped there.
+        io.seek(first_pos)?;
+        self.read_block_header(io)?;
+        self.block_parsed = false;
+        self.need_header = false;
+        self.eof = false;
+
         let mut params = CodecParameters::new(CodecId::WavPack, MediaType::Audio);
         params.extradata = vec![
             (self.header.version & 0xFF) as u8,
@@ -396,12 +488,6 @@ impl Demuxer for WvDemuxer {
             stream.duration = i64::from(self.header.total_samples);
         }
         let duration = stream.duration;
-
-        if io.is_seekable() {
-            let cur = io.tell()?;
-            self.apetag_start = find_ape_tag_start(io)?;
-            io.seek(cur)?;
-        }
 
         Ok(DemuxerHeader {
             streams: vec![stream],
@@ -484,8 +570,18 @@ impl Demuxer for WvDemuxer {
             return Ok(());
         }
         // FFmpeg's wv demuxer has no read_seek; it relies on the generic
-        // packet index, which oxmpeg does not keep yet.
-        Err(Error::PatchwelcomeNotImplemented)
+        // packet index (AVFMT_GENERIC_INDEX). oxmpeg keeps that index in
+        // `self.index`, built during read_header, and searches it by timestamp
+        // (the block index, in the 1/rate time base).
+        let index = self
+            .find_timestamp(timestamp, flags)
+            .ok_or(Error::InvalidArgument)?;
+        let entry = self.index[index];
+        io.seek(entry.pos)?;
+        self.block_parsed = false;
+        self.need_header = true;
+        self.eof = false;
+        Ok(())
     }
 
     fn supports_byte_seek(&self) -> bool {
@@ -678,5 +774,127 @@ mod tests {
         dmx.seek(&mut io, 0, 0, SeekFlags::BYTE).unwrap();
         let again = dmx.read_packet(&mut io).unwrap();
         assert_eq!(again.data.data(), first.data.data());
+    }
+
+    /// Build an in-memory WavPack stream of `count` one-block frames, each
+    /// holding `samples` samples and a distinct marker byte at payload offset
+    /// 0, so packets can be told apart and their PTS (block index) checked.
+    fn make_stream(count: u32, samples: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 0..count {
+            let marker = 0xA0u8.wrapping_add(i as u8);
+            let mut h = header_bytes(
+                32,
+                0x410,
+                samples,
+                WV_FLAG_INITIAL_BLOCK | WV_FLAG_FINAL_BLOCK,
+            );
+            h[16..20].copy_from_slice(&i.to_le_bytes()); // block index == PTS
+            data.extend_from_slice(&h);
+            data.extend_from_slice(&[marker; 8]);
+        }
+        data
+    }
+
+    /// Read every packet of `dmx`, returning their PTS values in order.
+    fn drain_pts(dmx: &mut WvDemuxer, io: &mut BufferedIo) -> Vec<i64> {
+        let mut pts = Vec::new();
+        loop {
+            match dmx.read_packet(io) {
+                Ok(pkt) => pts.push(pkt.pts),
+                Err(Error::Eof) => break,
+                Err(e) => panic!("unexpected read error: {e:?}"),
+            }
+        }
+        pts
+    }
+
+    #[test]
+    fn timestamp_seek_lands_on_requested_block() {
+        let data = make_stream(5, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+        // read_header scans the whole stream and indexes every block.
+        assert_eq!(dmx.index.len(), 5);
+        assert_eq!(
+            dmx.index.iter().map(|e| e.timestamp).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+
+        // Seek to block index 2: the next packet must be block 2 (marker 0xA2).
+        dmx.seek(&mut io, 0, 2, SeekFlags::empty()).unwrap();
+        let pkt = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 2);
+        assert_eq!(pkt.data.data()[32], 0xA2);
+
+        // Reading continues forward from there.
+        let pts = drain_pts(&mut dmx, &mut io);
+        assert_eq!(pts, [3, 4]);
+    }
+
+    #[test]
+    fn timestamp_seek_before_first_clamps_to_first_block() {
+        let data = make_stream(4, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+
+        dmx.seek(&mut io, 0, -5, SeekFlags::empty()).unwrap();
+        let pkt = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 0);
+        assert_eq!(pkt.data.data()[32], 0xA0);
+    }
+
+    #[test]
+    fn timestamp_seek_past_last_clamps_to_last_block() {
+        let data = make_stream(4, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+
+        dmx.seek(&mut io, 0, 1000, SeekFlags::empty()).unwrap();
+        let pkt = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 3);
+        assert_eq!(pkt.data.data()[32], 0xA3);
+    }
+
+    #[test]
+    fn timestamp_seek_backward_lands_at_or_before() {
+        let data = make_stream(6, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+
+        // BACKWARD to timestamp 3 lands on block 3 (<= 3).
+        dmx.seek(&mut io, 0, 3, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(dmx.read_packet(&mut io).unwrap().pts, 3);
+
+        // BACKWARD to timestamp 2 lands on block 2 (<= 2).
+        dmx.seek(&mut io, 0, 2, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(dmx.read_packet(&mut io).unwrap().pts, 2);
+    }
+
+    #[test]
+    fn timestamp_seek_without_header_is_rejected() {
+        let data = make_stream(3, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        assert!(dmx.seek(&mut io, 0, 0, SeekFlags::empty()).is_err());
+    }
+
+    #[test]
+    fn timestamp_seek_then_byte_seek_restart_roundtrips() {
+        let data = make_stream(3, 100);
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+
+        dmx.seek(&mut io, 0, 1, SeekFlags::empty()).unwrap();
+        assert_eq!(dmx.read_packet(&mut io).unwrap().pts, 1);
+
+        dmx.seek(&mut io, 0, 0, SeekFlags::BYTE).unwrap();
+        let pts = drain_pts(&mut dmx, &mut io);
+        assert_eq!(pts, [0, 1, 2]);
     }
 }
