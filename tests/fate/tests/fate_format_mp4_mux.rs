@@ -1022,11 +1022,49 @@ fn fragmented_mux_ffmpeg_roundtrip() {
         }
         out
     };
+    let probe_packets = |path: &str| -> Vec<(i64, i64, usize)> {
+        let output = std::process::Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts,dts,size",
+                "-of",
+                "csv=p=0",
+                path,
+            ])
+            .output()
+            .expect("run ffprobe packets");
+        assert!(output.status.success(), "ffprobe failed for {path}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.trim().split(',');
+                let pts = fields.next()?.parse::<i64>().ok()?;
+                let dts = fields.next()?.parse::<i64>().ok()?;
+                let size = fields.next()?.parse::<usize>().ok()?;
+                Some((pts, dts, size))
+            })
+            .collect()
+    };
+
+    // The plain file carries the encoder's edit list, so ffmpeg shifts its
+    // timeline to presentation time; the fragmented file (empty moov) has no
+    // edit list and ffmpeg disables advanced edit lists for fragmented MP4.
+    // The two files therefore demux to different timestamps, and each must
+    // match ffprobe's packet list for that same file.
     let plain_packets = read_packets(&ref_path);
     let ffmpeg_frag_packets = read_packets(&ffmpeg_frag_path);
     assert_eq!(
-        ffmpeg_frag_packets, plain_packets,
-        "demuxing ffmpeg's fragmented output must match the plain file"
+        plain_packets,
+        probe_packets(&ref_path),
+        "demuxing the plain file must match ffprobe"
+    );
+    assert_eq!(
+        ffmpeg_frag_packets,
+        probe_packets(&ffmpeg_frag_path),
+        "demuxing ffmpeg's fragmented output must match ffprobe"
     );
 }
 
