@@ -68,6 +68,7 @@ use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
 use oxmpeg_encoder_mp3 as _;
 use oxmpeg_ffv1_oxideav as _;
+use oxmpeg_filter as _;
 use oxmpeg_filter_colorspace as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
@@ -565,6 +566,12 @@ pub struct CliOptions {
     pub list_formats: bool,
     pub list_decoders: bool,
     pub list_encoders: bool,
+    pub list_filters: bool,
+    pub list_muxers: bool,
+    pub list_demuxers: bool,
+    pub list_pix_fmts: bool,
+    pub list_version: bool,
+    pub list_l: bool,
     pub help: bool,
     pub hide_banner: bool,
     pub stats: bool,
@@ -692,6 +699,12 @@ impl CliOptions {
             list_formats: false,
             list_decoders: false,
             list_encoders: false,
+            list_filters: false,
+            list_muxers: false,
+            list_demuxers: false,
+            list_pix_fmts: false,
+            list_version: false,
+            list_l: false,
             help: false,
             hide_banner: false,
             stats: false,
@@ -1543,6 +1556,31 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     "-decoders" => opts.list_decoders = true,
                     _ => opts.list_encoders = true,
                 }
+            }
+
+            "-filters" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_filters = true;
+            }
+            "-muxers" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_muxers = true;
+            }
+            "-demuxers" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_demuxers = true;
+            }
+            "-pix_fmts" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_pix_fmts = true;
+            }
+            "-version" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_version = true;
+            }
+            "-L" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.list_l = true;
             }
 
             "-h" | "-help" | "--help" => {
@@ -2520,6 +2558,30 @@ fn main() {
         cmd_encoders();
         return;
     }
+    if opts.list_filters {
+        cmd_filters();
+        return;
+    }
+    if opts.list_muxers {
+        cmd_muxers();
+        return;
+    }
+    if opts.list_demuxers {
+        cmd_demuxers();
+        return;
+    }
+    if opts.list_pix_fmts {
+        cmd_pix_fmts();
+        return;
+    }
+    if opts.list_version {
+        cmd_version();
+        return;
+    }
+    if opts.list_l {
+        cmd_l();
+        return;
+    }
 
     if opts.inputs.is_empty() {
         die("At least one input file is required. Use -i <file>.");
@@ -2618,6 +2680,7 @@ fn print_usage() {
     );
     println!("       (use - or pipe:0 for stdin, - or pipe:1 for stdout)");
     println!("       oxmpeg-cli -codecs | -formats | -decoders | -encoders");
+    println!("       oxmpeg-cli -filters | -muxers | -demuxers | -pix_fmts | -version | -L");
     println!();
     println!("Global options:");
     println!("  -y                     overwrite output files without asking");
@@ -6731,6 +6794,59 @@ fn cmd_formats() {
     }
 }
 
+fn cmd_filters() {
+    println!("Filters:");
+    let mut names: Vec<&str> = oxmpeg_filter::registry::filters()
+        .map(|f| f.descriptor().name)
+        .collect();
+    names.sort();
+    for name in names {
+        println!("  {name}");
+    }
+}
+
+fn cmd_muxers() {
+    println!("Muxers:");
+    let mut names: Vec<&str> = format_registry::muxers()
+        .map(|f| f.descriptor().name)
+        .collect();
+    names.sort();
+    for name in names {
+        println!("  {name}");
+    }
+}
+
+fn cmd_demuxers() {
+    println!("Demuxers:");
+    let mut names: Vec<&str> = format_registry::demuxers()
+        .map(|f| f.descriptor().name)
+        .collect();
+    names.sort();
+    for name in names {
+        println!("  {name}");
+    }
+}
+
+fn cmd_pix_fmts() {
+    println!("Pixel formats:");
+    let mut names: Vec<&str> = PixelFormat::ALL.iter().map(|f| f.name()).collect();
+    names.sort_unstable();
+    for name in names {
+        println!("  {name}");
+    }
+}
+
+fn cmd_version() {
+    println!("oxmpeg version {}", env!("CARGO_PKG_VERSION"));
+}
+
+fn cmd_l() {
+    println!(
+        "oxmpeg is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation; either version 2.1 of the License, or (at your option) any later version."
+    );
+    println!("License: LGPL-2.1-or-later");
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -7405,5 +7521,63 @@ mod map_channel_tests {
         let unspecified = default_channel_layout(9);
         assert_eq!(unspecified.order, ChannelOrder::Unspec);
         assert_eq!(unspecified.nb_channels, 9);
+    }
+}
+
+#[cfg(test)]
+mod capability_listing_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> CliOptions {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&args)
+    }
+
+    #[test]
+    fn capability_flags_set_modes() {
+        for (flag, get) in [
+            (
+                "-filters",
+                (|o: &CliOptions| o.list_filters) as fn(&CliOptions) -> bool,
+            ),
+            ("-muxers", |o| o.list_muxers),
+            ("-demuxers", |o| o.list_demuxers),
+            ("-pix_fmts", |o| o.list_pix_fmts),
+            ("-version", |o| o.list_version),
+            ("-L", |o| o.list_l),
+        ] {
+            let opts = parse(&[flag]);
+            assert!(opts.parse_error.is_none(), "{flag}: {:?}", opts.parse_error);
+            assert!(get(&opts), "{flag} did not set its flag");
+            assert!(!opts.list_filters || flag == "-filters");
+        }
+    }
+
+    #[test]
+    fn unknown_capability_flag_still_fails() {
+        let opts = parse(&["-not_a_real_listing"]);
+        assert!(opts.parse_error.is_some());
+    }
+
+    #[test]
+    fn filter_registry_has_expected_filters() {
+        let mut names: Vec<&str> = oxmpeg_filter::registry::filters()
+            .map(|f| f.descriptor().name)
+            .collect();
+        names.sort_unstable();
+        for expected in ["scale", "aresample", "crop"] {
+            assert!(names.contains(&expected), "missing filter {expected}");
+        }
+    }
+
+    #[test]
+    fn pixel_format_all_is_sorted_unique_and_contains_common_formats() {
+        let mut names: Vec<&str> = PixelFormat::ALL.iter().map(|f| f.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), PixelFormat::ALL.len());
+        for expected in ["yuv420p", "rgb24", "rgba"] {
+            assert!(names.contains(&expected), "missing pix fmt {expected}");
+        }
     }
 }

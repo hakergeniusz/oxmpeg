@@ -5122,6 +5122,7 @@ dependencies = [
  "oxmpeg-encoder-mp3",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter",
  "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
