@@ -87,6 +87,7 @@ pub struct OggDemuxer {
     /// first because `read_packet()` has no cross-stream DTS interleaving and
     /// the bitexact test compares each stream's packet sequence separately.
     pending_pictures: VecDeque<Packet>,
+    seek_target: Option<i64>,
 }
 
 impl Default for OggDemuxer {
@@ -109,6 +110,7 @@ impl OggDemuxer {
             chain_pending: Vec::new(),
             chain_offset: Vec::new(),
             pending_pictures: VecDeque::new(),
+            seek_target: None,
         }
     }
 
@@ -607,6 +609,7 @@ impl Demuxer for OggDemuxer {
         self.link_claimed = vec![false; self.streams.len()];
         self.chain_pending = vec![false; self.streams.len()];
         self.chain_offset = vec![0; self.streams.len()];
+        self.seek_target = None;
         let _ = OGG_FLAG_EOS;
         self.header_read = true;
         Ok(DemuxerHeader {
@@ -722,17 +725,27 @@ impl Demuxer for OggDemuxer {
                 data: extradata,
             });
         }
+        if let Some(target) = self.seek_target {
+            if pts != NOPTS && pts < target {
+                return self.read_packet(io);
+            }
+            self.seek_target = None;
+        }
         Ok(pkt)
     }
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
+        io: &mut BufferedIo,
         _stream_index: usize,
-        _timestamp: i64,
+        timestamp: i64,
         _flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        io.seek(0)?;
+        self.pending_pictures.clear();
+        let _ = self.read_header(io)?;
+        self.seek_target = Some(timestamp.max(0));
+        Ok(())
     }
 }
 
