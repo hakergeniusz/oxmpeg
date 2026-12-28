@@ -466,7 +466,11 @@ pub fn deblock_luma_edge_asm<P: Pixel>(
     index_a: usize,
     alpha: i32,
     beta: i32,
-) -> bool {
+) -> bool
+where
+    P: Pixel,
+    P::BITS == 8,
+{
     // The NEON loop filters operate on 8-bit samples only; high bit depths
     // fall back to the generic scalar kernel.
     let Some(plane) = P::as_u8_samples(plane) else {
@@ -544,7 +548,11 @@ pub fn deblock_chroma_edge_asm<P: Pixel>(
     index_a: usize,
     alpha: i32,
     beta: i32,
-) -> bool {
+) -> bool
+where
+    P: Pixel,
+    P::BITS == 8,
+{
     let Some(plane) = P::as_u8_samples(plane) else {
         return false;
     };
