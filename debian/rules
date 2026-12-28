@@ -1,0 +1,16 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_build:
+	# cargo-deb builds the .deb packages; we skip full workspace build
+	# and only build the CLI and play binaries
+	export CARGO_TARGET_DIR=$(CURDIR)/target
+	cargo build --release -p oxmpeg-cli -p oxmpeg-play
+
+override_dh_installdeb:
+	dh_installdeb
+
+override_dh_shlibdeps:
+	# No shared library dependencies for these binary-only packages
+	true

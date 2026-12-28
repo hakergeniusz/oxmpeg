@@ -1,0 +1,20 @@
+Package: oxmpeg-cli
+Section: utils
+Priority: optional
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Pure-Rust FFmpeg CLI converter and probe tool
+ oxmpeg-cli is a command-line media converter and probe tool
+ built from the pure-Rust FFmpeg rewrite oxmpeg.
+ It supports transcoding, remuxing, and format probing.
+ .
+
+Package: oxmpeg-play
+Section: utils
+Priority: optional
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Pure-Rust FFmpeg video player
+ oxmpeg-play is a wgpu-based video player with ffplay-style A/V sync,
+ subtitles, chapters and seeking.
+ .
