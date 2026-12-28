@@ -85,6 +85,7 @@ enum ChunkKind {
     Inst,
     Ixml,
     Bext,
+    Pad,
     Other,
 }
 
@@ -804,6 +805,7 @@ impl Demuxer for WavDemuxer {
                     b"inst" => ChunkKind::Inst,
                     b"iXML" => ChunkKind::Ixml,
                     b"bext" => ChunkKind::Bext,
+                    b"PAD " => ChunkKind::Pad,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -934,6 +936,11 @@ impl Demuxer for WavDemuxer {
                 if read_ixml(io, payload_size, &mut metadata).is_err() {
                     tracing::warn!("truncated iXML chunk, skipping");
                 }
+            } else if kind == ChunkKind::Pad {
+                // 'PAD ' is an alignment filler chunk with no metadata:
+                // FFmpeg skips it, and the generic seek below skips its
+                // payload and any odd-size pad byte.
+                debug!(size = payload_size, "WAV: skipping 'PAD ' filler chunk");
             } else if kind == ChunkKind::Bext {
                 // Broadcast Wave Extension. The fixed header is 602 bytes,
                 // the rest is the coding history (capped at 1 MiB by FFmpeg).
