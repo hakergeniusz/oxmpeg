@@ -213,7 +213,12 @@ fn write_moov_inner(
             .unwrap_or(0)
     };
 
-    let next_track_id = tracks.len() as u32 + 1;
+    // Track IDs are assigned only to tracks that get a trak: a cover-art
+    // track is written as a `covr` atom, not a track, and FFmpeg's
+    // mov_setup_track_ids() skips tracks with no entries, so the IDs of the
+    // real tracks stay contiguous (1..=n).
+    let nb_written_tracks = tracks.iter().filter(|t| !t.attached_pic).count() as u32;
+    let next_track_id = nb_written_tracks + 1;
     let creation_time = metadata
         .get("creation_time")
         .and_then(crate::boxes::parse_creation_time_unix)
@@ -230,13 +235,21 @@ fn write_moov_inner(
     // (FFmpeg's mov_write_track_aux() -> mov_add_tref_id()).
     let chapter_track_id = tracks
         .iter()
+        .filter(|t| !t.attached_pic)
         .position(|t| t.chapter_track)
         .map(|i| i as u32 + 1);
 
     let mut moov_content = Vec::new();
     moov_content.extend_from_slice(&mvhd);
+    let mut track_id = 0u32;
     for (i, track) in tracks.iter().enumerate() {
-        let track_id = i as u32 + 1;
+        // Cover-art tracks have no samples and never get a trak; their image
+        // goes into the `covr` atom of udta/meta/ilst instead
+        // (mov_write_moov_tag skips tracks with no entries).
+        if track.attached_pic {
+            continue;
+        }
+        track_id += 1;
         let track_duration_movie = if fragmented {
             0
         } else {
@@ -271,8 +284,17 @@ fn write_moov_inner(
     }
 
     // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
-    // It holds the iTunes metadata (meta/ilst) and the Nero chapter list.
-    let udta = write_udta(chapters, metadata, use_metadata_tags);
+    // It holds the iTunes metadata (meta/ilst, string tags and cover art) and
+    // the Nero chapter list.
+    let covers: Vec<(u32, &[u8])> = tracks
+        .iter()
+        .filter(|t| t.attached_pic)
+        .filter_map(|t| {
+            let data = t.cover_image.as_deref()?;
+            cover_data_type(t.codec_id).map(|data_type| (data_type, data))
+        })
+        .collect();
+    let udta = write_udta(chapters, metadata, use_metadata_tags, &covers);
     if !udta.is_empty() {
         moov_content.extend_from_slice(&udta);
     }
@@ -280,12 +302,27 @@ fn write_moov_inner(
     mp4_box(b"moov", &moov_content)
 }
 
-/// Build a udta box holding the metadata (`meta/ilst`) and/or the Nero
+/// iTunes `data` box type for a cover image codec, matching FFmpeg's
+/// `codec_cover_image_tags[]`: 0xd JPEG, 0xe PNG, 0x1b BMP.
+fn cover_data_type(codec_id: CodecId) -> Option<u32> {
+    match codec_id {
+        CodecId::Mjpeg => Some(0xd),
+        CodecId::Png => Some(0xe),
+        _ => None,
+    }
+}
+
+/// Build a udta box holding the iTunes metadata (`meta/ilst`) and/or the Nero
 /// chapter list (`chpl`), in movenc.c order. Returns an empty vector when
 /// there is nothing to write, so files without metadata stay byte-identical.
-fn write_udta(chapters: &[Chapter], metadata: &Metadata, use_metadata_tags: bool) -> Vec<u8> {
+fn write_udta(
+    chapters: &[Chapter],
+    metadata: &Metadata,
+    use_metadata_tags: bool,
+    covers: &[(u32, &[u8])],
+) -> Vec<u8> {
     let mut content = Vec::new();
-    content.extend_from_slice(&write_meta(metadata, use_metadata_tags));
+    content.extend_from_slice(&write_meta(metadata, use_metadata_tags, covers));
     if !chapters.is_empty() {
         content.extend_from_slice(&write_chpl(chapters));
     }
@@ -298,9 +335,13 @@ fn write_udta(chapters: &[Chapter], metadata: &Metadata, use_metadata_tags: bool
 /// Build the metadata box `meta`. With `use_metadata_tags` this is the
 /// QuickTime layout of `mov_write_meta_tag()`: an `mdta` handler, a `keys`
 /// table and an `ilst` indexed by number. Otherwise it is the iTunes layout
-/// with a `mdir` handler and 4CC `ilst` tags. Returns an empty vector when no
-/// tag maps to an atom.
-fn write_meta(metadata: &Metadata, use_metadata_tags: bool) -> Vec<u8> {
+/// with a `mdir` handler and 4CC `ilst` tags, including a `covr` atom for
+/// each cover image. Returns an empty vector when no tag maps to an atom.
+fn write_meta(
+    metadata: &Metadata,
+    use_metadata_tags: bool,
+    covers: &[(u32, &[u8])],
+) -> Vec<u8> {
     if use_metadata_tags {
         return write_meta_mdta(metadata);
     }
@@ -327,6 +368,19 @@ fn write_meta(metadata: &Metadata, use_metadata_tags: bool) -> Vec<u8> {
     }
     if let Some(value) = metadata.get("disc") {
         ilst.extend_from_slice(&write_ilst_trkn(b"disk", value));
+    }
+    // One `covr` atom holding a `data` box per cover image
+    // (mov_write_ilst_tag() -> mov_write_covr()).
+    if !covers.is_empty() {
+        let mut covr_content = Vec::new();
+        for (data_type, data) in covers {
+            let mut data_content = Vec::with_capacity(8 + data.len());
+            data_content.extend_from_slice(&data_type.to_be_bytes());
+            data_content.extend_from_slice(&0u32.to_be_bytes()); // locale
+            data_content.extend_from_slice(data);
+            covr_content.extend_from_slice(&mp4_box(b"data", &data_content));
+        }
+        ilst.extend_from_slice(&mp4_box(b"covr", &covr_content));
     }
 
     if ilst.is_empty() {
@@ -2237,6 +2291,8 @@ mod tests {
             start_dts: None,
             chapter_track: false,
             tmcd: None,
+            attached_pic: false,
+            cover_image: None,
         };
 
         let edts = write_edts(&track, 48_000, false);
@@ -2259,7 +2315,7 @@ mod tests {
     fn itunes_ilst_matches_ffmpeg_layout() {
         let mut metadata = Metadata::new();
         metadata.set("title", "T");
-        let udta = write_udta(&[], &metadata, false);
+        let udta = write_udta(&[], &metadata, false, &[]);
 
         assert_eq!(udta.len(), 86);
         assert_eq!(&udta[0..4], &86u32.to_be_bytes());
@@ -2290,7 +2346,7 @@ mod tests {
     fn mdta_meta_matches_ffmpeg_layout() {
         let mut metadata = Metadata::new();
         metadata.set("abc", "X");
-        let udta = write_udta(&[], &metadata, true);
+        let udta = write_udta(&[], &metadata, true, &[]);
 
         assert_eq!(udta.len(), 113);
         assert_eq!(&udta[0..4], &113u32.to_be_bytes());
@@ -2328,10 +2384,10 @@ mod tests {
     /// output stays byte-identical to the pre-metadata muxer.
     #[test]
     fn no_metadata_writes_no_udta() {
-        assert!(write_udta(&[], &Metadata::new(), false).is_empty());
+        assert!(write_udta(&[], &Metadata::new(), false, &[]).is_empty());
         let mut metadata = Metadata::new();
         metadata.set("encoder", "x"); // demux-only key, not written back
-        assert!(write_udta(&[], &metadata, false).is_empty());
+        assert!(write_udta(&[], &metadata, false, &[]).is_empty());
     }
 
     /// The fragmented edit list mirrors FFmpeg's `mov_write_edts_tag()` with
@@ -2383,6 +2439,8 @@ mod tests {
             start_dts: Some(0),
             chapter_track: false,
             tmcd: None,
+            attached_pic: false,
+            cover_image: None,
         };
 
         // Encoder priming, no start delay: one open-ended edit at media time
@@ -2485,6 +2543,8 @@ mod tests {
             start_dts: None,
             chapter_track: true,
             tmcd: None,
+            attached_pic: false,
+            cover_image: None,
         }
     }
 
@@ -2601,6 +2661,8 @@ mod tests {
             start_dts: None,
             chapter_track: false,
             tmcd: None,
+            attached_pic: false,
+            cover_image: None,
         };
 
         let tkhd = write_tkhd(&track, 1, 5000);
