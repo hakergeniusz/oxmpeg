@@ -765,6 +765,14 @@ impl HevcDecoder {
                 && let Some((states, stat_coeff)) = self.common_cabac
             {
                 cabac.load_states(states, stat_coeff);
+            } else if sps.ctb_width != 1 {
+                // Unconditional load for CTB row boundaries when ctb_width > 1
+                if let Some((states, stat_coeff)) = self.common_cabac {
+                    cabac.load_states(states, stat_coeff);
+                } else {
+                    // fallback: reinitialize state
+                    cabac.init_state_from_slice(sh);
+                }
             }
         }
 
