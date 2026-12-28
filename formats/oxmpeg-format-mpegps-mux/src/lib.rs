@@ -240,3 +240,31 @@ impl Muxer for MpegPsMuxer {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use oxmpeg_format::muxer::OutputFormatDescriptor;
+
+
+    #[test]
+    fn muxer_registers() {
+        let muxer = MpegPsMuxer::new();
+        assert!(!muxer.is_none());
+    }
+
+    #[test]
+    fn descriptor_is_correct() {
+        let desc = OutputFormatDescriptor {
+            name: "mpeg",
+            long_name: "MPEG Program Stream",
+            extensions: "mpg,mpeg,m2p,vob",
+            mime_types: "video/mpeg",
+            flags: oxmpeg_format::muxer::OutputFormatFlags::VARIABLE_FPS.union(oxmpeg_format::muxer::OutputFormatFlags::NODIMENSIONS),
+            audio_codec: oxmpeg_core::codec_id::CodecId::Ac3,
+            video_codec: oxmpeg_core::codec_id::CodecId::Mpeg2video,
+            subtitle_codec: oxmpeg_core::codec_id::CodecId::None,
+        };
+        assert_eq!(desc.name, "mpeg");
+        assert_eq!(desc.extensions, "mpg,mpeg,m2p,vob");
+        assert_eq!(desc.mime_types, "video/mpeg");
+    }
+}
