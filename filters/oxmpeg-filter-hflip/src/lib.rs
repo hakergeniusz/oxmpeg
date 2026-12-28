@@ -149,6 +149,7 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         // (log2_chroma_w != log2_chroma_h with all components on plane 0).
         // Keep their geometry here anyway for callers that ignore negotiation.
         PixelFormat::Yuyv422 | PixelFormat::Uyvy422 => FormatInfo::new([4, 0, 0, 0], 1, 0),
+        PixelFormat::Gbrp | PixelFormat::Gbrap => FormatInfo::new([3, 0, 0, 0], 0, 0),
         PixelFormat::None => FormatInfo::none(),
     }
 }
