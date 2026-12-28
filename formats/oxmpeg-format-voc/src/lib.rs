@@ -524,4 +524,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn demuxer_reads_zero_size_voice_data_to_eof() {
+        // A type-1 block with size 0 means "the rest of the file is the
+        // payload", matching ff_voc_get_packet() falling back to
+        // filesize - avio_tell(pb).
+        let payload = [0x11u8, 0x22, 0x33, 0x44];
+        let mut bytes = voc_header();
+        bytes.push(VocType::VoiceData as u8);
+        bytes.extend_from_slice(&0u32.to_le_bytes()[..3]); // size = 0
+        bytes.push(166); // time constant for ~11 kHz
+        bytes.push(0x04); // PCM_S16le
+        bytes.extend_from_slice(&payload);
+        // No EOF marker: the zero-size block runs to the end of the file.
+
+        let (data, stream) = demux(&bytes);
+        assert_eq!(data, payload);
+        assert_eq!(stream.codec_params.codec_id, CodecId::PcmS16le);
+    }
+
+    #[test]
+    fn demuxer_reads_zero_size_continuation_to_eof() {
+        // A zero-size VoiceDataCont continuation block reads to EOF.
+        let first = [0x10u8; 4];
+        let second = [0x20u8; 3];
+        let mut bytes = voc_header();
+        // First sound block establishes the stream, sized normally.
+        bytes.push(VocType::VoiceData as u8);
+        let size = (2u32 + first.len() as u32).to_le_bytes();
+        bytes.extend_from_slice(&size[..3]);
+        bytes.push(166);
+        bytes.push(0x04);
+        bytes.extend_from_slice(&first);
+        // Continuation block with size 0: the rest of the file is its payload.
+        bytes.push(VocType::VoiceDataCont as u8);
+        bytes.extend_from_slice(&0u32.to_le_bytes()[..3]); // size = 0
+        bytes.extend_from_slice(&second);
+
+        let (data, _) = demux(&bytes);
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        assert_eq!(data, expected);
+    }
 }
