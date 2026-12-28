@@ -1442,4 +1442,42 @@ mod tests {
         );
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn seek_0_timestamp_forwards_to_first_keyframe() {
+        let placeholder = meta_payload(2.0, &[0.0, 0.0], &[0.0, 1.0]);
+        let k1 = 13 + 15 + placeholder.len() as u64;
+        let k2 = k1
+            + avc_tag(0, true, &[0x65, 0x01]).len() as u64
+            + avc_tag(500, false, &[0x41, 0x02]).len() as u64;
+        let (bytes, _, _) = indexed_flv(Some((&[k1 as f64, k2 as f64], &[0.0, 1.0])));
+
+        let (mut d, mut io, path) = open_for_seek(&bytes, "zero_forward");
+        assert_eq!(d.keyframes.len(), 2);
+
+        // Forward 0 ms: first keyframe at or after is 0 ms.
+        d.seek(&mut io, 0, 0, SeekFlags::empty()).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn seek_0_timestamp_backwards_to_last_keyframe() {
+        let placeholder = meta_payload(2.0, &[0.0, 0.0], &[0.0, 1.0]);
+        let k1 = 13 + 15 + placeholder.len() as u64;
+        let k2 = k1
+            + avc_tag(0, true, &[0x65, 0x01]).len() as u64
+            + avc_tag(500, false, &[0x41, 0x02]).len() as u64;
+        let (bytes, _, _) = indexed_flv(Some((&[k1 as f64, k2 as f64], &[0.0, 1.0])));
+
+        let (mut d, mut io, path) = open_for_seek(&bytes, "zero_backward");
+        assert_eq!(d.keyframes.len(), 2);
+
+        // Backward 0 ms: last keyframe at or before is 0 ms.
+        d.seek(&mut io, 0, 0, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
 }
