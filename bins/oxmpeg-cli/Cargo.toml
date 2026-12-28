@@ -65,6 +65,7 @@ oxmpeg-format-subtitle-mux = { workspace = true }
 oxmpeg-format-ffmetadata = { workspace = true }
 oxmpeg-format-subtitle-demux = { workspace = true }
 oxmpeg-codec-vp9 = { workspace = true }
+oxmpeg-codec-theora = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
 tracing = { workspace = true }

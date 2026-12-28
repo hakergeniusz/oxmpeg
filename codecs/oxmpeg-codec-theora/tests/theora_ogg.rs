@@ -128,6 +128,28 @@ fn decodes_all_keyframes_matching_ffmpeg() {
     }
 }
 
+/// The native Theora decoder is registered in the codec registry for
+/// `CodecId::Theora` (and wins over any lower-priority provider).
+#[test]
+fn theora_decoder_is_registered() {
+    use oxmpeg_codec::descriptor::CodecCapabilities;
+    use oxmpeg_codec::registry::find_decoder;
+
+    let factory = find_decoder(CodecId::Theora)
+        .expect("Theora decoder must be registered for CodecId::Theora");
+    let descriptor = factory.descriptor();
+    assert_eq!(descriptor.codec_id, CodecId::Theora);
+    assert_eq!(descriptor.name, "theora");
+    assert_eq!(
+        descriptor.media_type,
+        oxmpeg_core::media_type::MediaType::Video
+    );
+    assert!(
+        descriptor.capabilities.contains(CodecCapabilities::DR1),
+        "Theora should support DP/D1 decoding"
+    );
+}
+
 /// PSNR of the Y, U and V planes of a packed 4:2:0 frame.
 fn plane_psnr(a: &[u8], b: &[u8], w: usize, h: usize) -> (f64, f64, f64) {
     let y_size = w * h;
