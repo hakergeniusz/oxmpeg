@@ -235,3 +235,13 @@ Framecrc is byte-identical before/after on `pir.hevc` and `food.hevc`, and
 `pir.hevc` equals the pinned reference FFmpeg. All 227 HEVC FATE vectors
 (39 in `hevc/`, 188 in `hevc-conformance/`) decode byte-identically
 before/after, so the reference PASS set cannot change.
+
+## 1080p benchmark status (issue #43)
+
+The `decode-bench-2026-12-15.svg` graph is load-contaminated (reported
+2.71 s vs FFmpeg 0.82 s single-thread under load) and is **not** to be used
+in the README until a clean re-run on an idle machine. A clean re-run was
+attempted on this branch but refused by the load gate (`/proc/loadavg` at
+~4.30 with 12 CPUs) and no 1080p clip / `oxmpeg-framecrc` binary was
+available in this environment, so no publishable numbers were produced.
+Track the re-run under issue #43.
