@@ -337,11 +337,7 @@ fn write_udta(
 /// table and an `ilst` indexed by number. Otherwise it is the iTunes layout
 /// with a `mdir` handler and 4CC `ilst` tags, including a `covr` atom for
 /// each cover image. Returns an empty vector when no tag maps to an atom.
-fn write_meta(
-    metadata: &Metadata,
-    use_metadata_tags: bool,
-    covers: &[(u32, &[u8])],
-) -> Vec<u8> {
+fn write_meta(metadata: &Metadata, use_metadata_tags: bool, covers: &[(u32, &[u8])]) -> Vec<u8> {
     if use_metadata_tags {
         return write_meta_mdta(metadata);
     }
