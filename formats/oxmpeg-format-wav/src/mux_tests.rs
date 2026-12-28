@@ -1611,7 +1611,7 @@ fn bext_demux_reads_broadcast_metadata() {
         header.metadata.get("coding_history"),
         Some("A=PCM,F=48000,W=24,M=stereo\r\n")
     );
-    assert_eq!(header.metadata.get("description"), None);
+    assert_eq!(header.metadata.get("description"), Some("field recording"));
 }
 
 #[test]

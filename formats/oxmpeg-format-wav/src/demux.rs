@@ -940,14 +940,19 @@ impl Demuxer for WavDemuxer {
                 if payload_size > BEXT_FIXED_SIZE + BEXT_MAX_CODING_HISTORY {
                     return Err(Error::InvalidData);
                 }
-                let blob = io.read_bytes((payload_size + 1) as usize)?;
-                let payload = &blob[..payload_size as usize];
+                let payload = io.read_bytes(payload_size as usize)?;
+                let pad = if payload_size & 1 == 1 {
+                    Some(io.read_u8()?)
+                } else {
+                    None
+                };
                 if payload_size >= BEXT_FIXED_SIZE {
-                    parse_bext(payload, &mut metadata);
+                    parse_bext(&payload, &mut metadata);
                 }
-                // Keep the chunk (id, size, payload and pad byte) in the
-                // container's endianness so the muxer can re-emit it losslessly.
-                let mut raw = Vec::with_capacity(8 + blob.len());
+                // Keep the chunk (id, size, payload and optional pad byte) in
+                // the container's endianness so the muxer can re-emit it
+                // losslessly.
+                let mut raw = Vec::with_capacity(8 + payload.len() + usize::from(pad.is_some()));
                 raw.extend_from_slice(b"bext");
                 let size_bytes = if self.big_endian {
                     (payload_size as u32).to_be_bytes()
@@ -955,7 +960,10 @@ impl Demuxer for WavDemuxer {
                     (payload_size as u32).to_le_bytes()
                 };
                 raw.extend_from_slice(&size_bytes);
-                raw.extend_from_slice(&blob);
+                raw.extend_from_slice(&payload);
+                if let Some(pad) = pad {
+                    raw.push(pad);
+                }
                 metadata.set(BEXT_RAW_KEY, encode_hex(&raw));
             }
 
