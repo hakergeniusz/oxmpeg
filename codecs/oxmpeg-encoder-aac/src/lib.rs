@@ -293,7 +293,7 @@ pub struct AacEncoder {
 impl AacEncoder {
     /// Create an encoder from a builder.
     pub fn new(b: &EncoderBuilder) -> Result<Self> {
-        if b.sample_rate != SUPPORTED_SAMPLE_RATE {
+        if layout::sample_rate_index(b.sample_rate).is_none() {
             return Err(Error::InvalidArgument);
         }
         let channels = b.channel_layout.nb_channels as usize;
