@@ -292,6 +292,7 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
             er_ref.as_ref(),
             er_ref_identity,
             &fw.last_hdr,
+            fw.error_concealment,
         );
     }
 

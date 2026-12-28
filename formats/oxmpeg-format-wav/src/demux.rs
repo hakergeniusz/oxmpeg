@@ -80,6 +80,7 @@ enum ChunkKind {
     Disp,
     Inst,
     Bext,
+    Pad,
     Other,
 }
 
@@ -786,6 +787,7 @@ impl Demuxer for WavDemuxer {
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
                     b"bext" => ChunkKind::Bext,
+                    b"PAD " => ChunkKind::Pad,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -905,6 +907,11 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(DISP_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::Pad {
+                // 'PAD ' is an alignment filler chunk with no metadata:
+                // FFmpeg skips it, and the generic seek below skips its
+                // payload and any odd-size pad byte.
+                debug!(size = payload_size, "WAV: skipping 'PAD ' filler chunk");
             } else if kind == ChunkKind::Bext {
                 // Broadcast Wave Extension. The fixed header is 602 bytes,
                 // the rest is the coding history (capped at 1 MiB by FFmpeg).
