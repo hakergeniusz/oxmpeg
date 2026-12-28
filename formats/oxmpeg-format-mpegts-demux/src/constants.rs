@@ -124,6 +124,7 @@ pub mod descriptor {
     /// DVB enhanced AC-3 descriptor (ETSI EN 300 468).
     pub const ENHANCED_AC3: u8 = 0x7a;
     pub const DTS: u8 = 0x7b;
+    pub const DVB_EXTENSION: u8 = 0x7f;
     /// `short_event_descriptor`: event name and short text.
     pub const SHORT_EVENT: u8 = 0x4d;
     /// `extended_event_descriptor`: numbered extended text.

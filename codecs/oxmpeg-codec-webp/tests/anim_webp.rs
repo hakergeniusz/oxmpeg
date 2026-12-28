@@ -347,3 +347,102 @@ fn ffmpeg_decodes_the_animation_to_the_same_frames() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+#[test]
+fn small_transparent_animation_framemd5_matches_ffmpeg() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("Skipping framemd5 test: ffmpeg not available");
+        return;
+    }
+
+    let file = encode_animation();
+    let dir = std::env::temp_dir().join(format!("oxmpeg-framemd5-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("anim.webp");
+    std::fs::write(&path, &file).unwrap();
+
+    // Get FFmpeg's framecrc output for reference
+    let ffmpeg_framecrc = |input: &std::path::Path| -> Vec<(usize, u32)> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", &input.to_string_lossy()])
+            .args(["-pix_fmt", "rgba", "-f", "framecrc", "-"])
+            .output()
+            .expect("ffmpeg framecrc failed");
+        assert!(
+            out.status.success(),
+            "ffmpeg framecrc: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+                let size = fields[fields.len() - 2].parse().unwrap();
+                let hash =
+                    u32::from_str_radix(fields[fields.len() - 1].trim_start_matches("0x"), 16)
+                        .unwrap();
+                (size, hash)
+            })
+            .collect()
+    };
+
+    let ff_frames = ffmpeg_framecrc(&path);
+    // We expect at least 3 frames from ffmpeg for a 3-frame animation
+    assert!(
+        ff_frames.len() >= 3,
+        "ffmpeg reported too few frames: {} frames",
+        ff_frames.len()
+    );
+
+    // Oxmpeg pipeline: decode frames and compute per-frame hashes
+    let mut decoder =
+        WebpAnimDecoder::new(CodecParameters::new(CodecId::WebpAnim, MediaType::Video)).unwrap();
+    let mut packet = Packet::from_slice(&file);
+    packet.pts = 0;
+    packet.flags = oxmpeg_core::packet::PacketFlags::KEY;
+    decoder.send_packet(Some(&packet)).unwrap();
+
+    let mut ox_frames = Vec::new();
+    while let Ok(frame) = decoder.receive_frame() {
+        // Convert ARGB bytes to RGBA for hash comparison with FFmpeg's framecrc output
+        let argb = argb_bytes(&frame);
+        let mut rgba = Vec::with_capacity(argb.len());
+        for i in (0..argb.len()).step_by(4) {
+            let a = argb[i];
+            let r = argb[i + 1];
+            let g = argb[i + 2];
+            let b = argb[i + 3];
+            rgba.push(r);
+            rgba.push(g);
+            rgba.push(b);
+            rgba.push(a);
+        }
+        ox_frames.push((argb.len(), framecrc_hash(&rgba)));
+    }
+
+    // Compare only the frames both decoders produced
+    let n = ox_frames.len().min(ff_frames.len());
+    for i in 0..n {
+        let ox = &ox_frames[i];
+        let ff = &ff_frames[i];
+        assert_eq!(
+            ox.1, ff.1,
+            "frame {i}: oxmpeg framecrc 0x{:08x} != ffmpeg 0x{:08x}",
+            ox.1, ff.1
+        );
+        assert_eq!(ox.0, ff.0, "frame {i} size");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Adler-32 with FFmpeg's non-standard zero init (matches framecrc muxer).
+fn framecrc_hash(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (0u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}

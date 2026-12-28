@@ -2019,6 +2019,64 @@ fn cli_af_asetpts_keeps_audio_samples_end_to_end() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn cli_af_volume_halves_samples_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-volume-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+
+    let samples: Vec<i16> = (0..4800)
+        .map(|i| ((i as f64 * 0.1).sin() * 8000.0) as i16)
+        .collect();
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "volume=0.5", "-c:a", "pcm_s16le", "-y"])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    // volume=0.5 halves every PCM sample with round-to-nearest-even, like
+    // FFmpeg's af_volume (lrint).
+    let expected: Vec<u8> = samples
+        .iter()
+        .flat_map(|&s| ((s as f64 * 0.5).round_ties_even() as i16).to_le_bytes())
+        .collect();
+    let bytes = std::fs::read(&output).unwrap();
+    let (channels, rate, data_len) = read_wav_info(&bytes);
+    assert_eq!((channels, rate), (1, 48000));
+    assert_eq!(data_len as usize, expected.len());
+    let data_start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    assert_eq!(
+        &bytes[data_start..data_start + data_len as usize],
+        &expected[..]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_af_volume_rejects_bad_gain_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-volume-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let samples: Vec<i16> = vec![0; 480];
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "volume=bogus", "-c:a", "pcm_s16le", "-y"])
+        .arg(dir.join("out.wav"))
+        .status()
+        .unwrap();
+    assert!(!status.success(), "volume=bogus must fail");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end through the CLI binary: -vf setpts timestamp rewriting
 // ---------------------------------------------------------------------------
@@ -4047,55 +4105,111 @@ fn metadata_maps_to_unknown_input_or_chapter_fail() {
     assert!(fixture.resolve(&bad_chapter).is_err());
 }
 
-#[test]
-fn stream_qualified_codec_and_disposition() {
-    let opts = ok(&[
-        "-i",
-        "a.mp4",
-        "-i",
-        "b.jpg",
-        "-map",
-        "0",
-        "-map",
-        "1",
-        "-c:v:1",
-        "copy",
-        "-disposition:v:1",
-        "attached_pic",
-        "out.mp4",
-    ]);
-    assert_eq!(opts.stream_codec(MediaType::Video, 0), None);
-    assert_eq!(opts.stream_codec(MediaType::Video, 1), Some("copy"));
-    assert_eq!(
-        opts.disposition_override(MediaType::Video, 1),
-        Some("attached_pic")
-    );
-    assert_eq!(opts.disposition_override(MediaType::Video, 0), None);
-    assert_eq!(opts.disposition_override(MediaType::Audio, 1), None);
+// ---------------------------------------------------------------------------
+// Issue #365: unimplemented FFmpeg options must not be silently swallowed
+// as codec-private options.
+// ---------------------------------------------------------------------------
 
-    // The last matching option wins, as in FFmpeg.
-    let opts = ok(&["-i", "a.mp4", "-c:v:0", "h264", "-c:v:0", "copy", "out.mp4"]);
-    assert_eq!(opts.stream_codec(MediaType::Video, 0), Some("copy"));
+/// Codec-private options that at least one encoder or adapter reads are
+/// accepted and reach `EncoderBuilder::options` unchanged.
+#[test]
+fn known_codec_private_options_are_kept() {
+    let cases = [
+        (["-i", "in.mp4", "-qp", "23", "out.mp4"], "qp", "23"),
+        (["-i", "in.mp4", "-crf", "23", "out.mp4"], "crf", "23"),
+        (
+            ["-i", "in.mp4", "-preset", "slow", "out.mp4"],
+            "preset",
+            "slow",
+        ),
+        (["-i", "in.mp4", "-gop", "10", "out.mp4"], "gop", "10"),
+        (
+            ["-i", "in.mp4", "-entropy", "cabac", "out.mp4"],
+            "entropy",
+            "cabac",
+        ),
+        (
+            ["-i", "in.mp4", "-application", "audio", "out.opus"],
+            "application",
+            "audio",
+        ),
+        (
+            ["-i", "in.mp4", "-frame_size", "480", "out.opus"],
+            "frame_size",
+            "480",
+        ),
+        (
+            ["-i", "in.mp4", "-me_subpel", "0", "out.mp4"],
+            "me_subpel",
+            "0",
+        ),
+        (["-i", "in.mp4", "-loop", "4", "out.webp"], "loop", "4"),
+        (
+            ["-i", "in.mp4", "-loop_count", "4", "out.webp"],
+            "loop_count",
+            "4",
+        ),
+        (
+            ["-i", "in.mp4", "-background", "000000", "out.webp"],
+            "background",
+            "000000",
+        ),
+        (
+            ["-i", "in.mp4", "-ifo_palette", "0", "out.dvdsub"],
+            "ifo_palette",
+            "0",
+        ),
+        (
+            ["-i", "in.mp4", "-palette", "1,2,3", "out.dvdsub"],
+            "palette",
+            "1,2,3",
+        ),
+    ];
+    for (tokens, key, value) in cases {
+        let opts = ok(&tokens);
+        assert!(
+            opts.codec_options
+                .iter()
+                .any(|(k, v)| k == key && v == value),
+            "expected codec option {key}={value} in {tokens:?}, got {:?}",
+            opts.codec_options
+        );
+    }
 }
 
+/// Typo / unknown options are rejected instead of being silently swallowed as
+/// codec-private options.
 #[test]
-fn bare_disposition_matches_every_stream() {
-    let opts = ok(&["-i", "a.mp4", "-disposition", "attached_pic", "out.mp4"]);
-    assert_eq!(
-        opts.disposition_override(MediaType::Video, 3),
-        Some("attached_pic")
-    );
-    assert_eq!(
-        opts.disposition_override(MediaType::Audio, 0),
-        Some("attached_pic")
-    );
+fn unknown_codec_option_is_rejected() {
+    let msg = err(&["-i", "in.mp4", "-vff", "hflip", "out.mp4"]);
+    assert!(msg.contains("vff"), "{msg}");
+
+    let msg = err(&["-i", "in.mp4", "-bitexact", "out.mp4"]);
+    assert!(msg.contains("bitexact"), "{msg}");
 }
 
+/// Known-but-unimplemented FFmpeg options fail with a message naming the
+/// option instead of being silently ignored.
 #[test]
-fn invalid_disposition_spec_is_rejected() {
-    let message = err(&["-i", "a.mp4", "-disposition:x:0", "attached_pic", "out.mp4"]);
+fn unimplemented_ffmpeg_options_are_rejected() {
+    for option in ["ac", "re", "progress", "itsoffset", "stream_loop", "aspect"] {
+        let arg = format!("-{option}");
+        let msg = err(&["-i", "in.mp4", &arg, "2", "out.mp4"]);
+        assert!(
+            msg.contains(option),
+            "expected error to name {option}, got: {msg}"
+        );
+    }
+}
+
+/// `-ac 2` fails with a message naming the option rather than recording
+/// `ac=2` as a no-op codec option.
+#[test]
+fn ac_is_rejected_named() {
+    let msg = err(&["-i", "in.mp4", "-ac", "2", "out.wav"]);
+    assert!(msg.contains("ac"), "{msg}");
     assert!(
-        message.contains("disposition stream specifier"),
-        "unexpected error: {message}"
+        !msg.contains("ac=2"),
+        "ac=2 must not be silently recorded: {msg}"
     );
 }

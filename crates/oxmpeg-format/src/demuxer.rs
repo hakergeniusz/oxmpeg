@@ -291,6 +291,13 @@ pub trait Demuxer: Send {
     /// Read the next packet from the file.
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet>;
 
+    /// Current stream parameters, which may be updated during packet reading
+    /// (for example ASF payload extension 0x54 updates sample aspect ratio).
+    /// Returns `None` when the demuxer does not expose post-header updates.
+    fn updated_streams(&self) -> Option<&[Stream]> {
+        None
+    }
+
     /// Seek to a timestamp.
     fn seek(
         &mut self,

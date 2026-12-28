@@ -30,7 +30,7 @@ use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::context::OutputContext;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
@@ -195,19 +195,25 @@ fn bitexact_against_ffmpeg_h264() {
     stream.time_base = Rational::new(1, 5);
     stream.duration = 2; // 2 frames @ 1/5 s -> initial duration guess 0.4
 
+    // The reference tags carry FLV millisecond timestamps, but packets are
+    // handed to the muxer in the stream time base above (the muxer rescales
+    // them to FLV's 1/1000), so convert the reference values first.
+    let ms = Rational::new(1, 1000);
+    let tb = stream.time_base;
     let mut packets = Vec::new();
     let frames = &tags[2..tags.len() - 1];
     for (i, tag) in frames.iter().enumerate() {
         let mut p = Packet::from_slice(&tag.data[5..]);
         let cts = be24(&tag.data, 2) as i32;
-        p.pts = tag.ts + cts as i64;
-        p.dts = tag.ts;
+        p.pts = rescale_q(tag.ts + cts as i64, ms, tb);
+        p.dts = rescale_q(tag.ts, ms, tb);
         // FFmpeg counts packet duration in the 1/1000 FLV time base.
-        p.duration = if i + 1 < frames.len() {
+        let duration = if i + 1 < frames.len() {
             frames[i + 1].ts - tag.ts
         } else {
             tag.ts - frames[i - 1].ts
         };
+        p.duration = rescale_q(duration, ms, tb);
         if tag.data[0] >> 4 == 1 {
             p.flags = PacketFlags::KEY;
         }

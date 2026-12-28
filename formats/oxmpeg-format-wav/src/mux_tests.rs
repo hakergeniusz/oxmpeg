@@ -7,6 +7,7 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -19,7 +20,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{BEXT_RAW_KEY, DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -620,6 +621,44 @@ fn rifx_rejects_rf64_option() {
     let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
     assert!(muxer.write_header(&mut io, &[stream]).is_err());
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rifx_stays_waveformatex_for_multichannel_and_deep_pcm() {
+    // RIFX keeps WAVEFORMATEX even for streams that are
+    // WAVEFORMATEXTENSIBLE in RIFF. parse_waveformatex() reads the SubFormat
+    // GUID's first two bytes big-endian for RIFX, so a standard little-endian
+    // GUID comes back as codec tag 0x0100 and CodecId::None.
+    let cases = [
+        (CodecId::PcmS24be, 24, ChannelLayout::stereo(), 48000),
+        (CodecId::PcmS16be, 16, ChannelLayout::surround_5_1(), 48000),
+        (CodecId::PcmS16be, 16, ChannelLayout::stereo(), 96000),
+    ];
+    for (codec_id, bits, layout, sample_rate) in cases {
+        let block_align = layout.nb_channels as usize * bits as usize / 8;
+        let pcm: Vec<u8> = (0..block_align * 8).map(|i| (i % 251) as u8).collect();
+        let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+        params.sample_rate = sample_rate;
+        params.block_align = block_align as u32;
+        params.channel_layout = layout.clone();
+        params.bits_per_coded_sample = bits;
+
+        let path = temp_path("rifx-ext");
+        mux_to_file_params(&mut WavMuxer::new(), &path, params, &pcm);
+        let bytes = std::fs::read(&path).unwrap();
+        let (header, demuxed) = demux_file(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let case = format!("{codec_id:?} {bits}-bit {sample_rate} Hz");
+        assert_eq!(&bytes[0..4], b"RIFX", "{case}");
+        // 16 bytes of WAVEFORMATEX, not the 40-byte WAVEFORMATEXTENSIBLE.
+        assert_eq!(u32_at_be(&bytes, 16), 16, "{case}");
+        assert_eq!(u16_at_be(&bytes, 20), 1, "{case}: WAVE_FORMAT_PCM");
+        let demuxed_params = &header.streams[0].codec_params;
+        assert_eq!(demuxed_params.codec_id, codec_id, "{case}");
+        assert_eq!(demuxed_params.channel_layout, layout, "{case}");
+        assert_eq!(demuxed, pcm, "{case}: pcm round trip");
+    }
 }
 
 #[test]
@@ -1259,6 +1298,57 @@ fn inst_chunk_round_trips_through_demux_and_mux() {
 }
 
 #[test]
+fn bext_roundtrip_is_byte_identical() {
+    use crate::test_util::{bext_payload, find_bext_chunk, riff_wav_with_chunk_pad};
+
+    let payload = bext_payload();
+    // An odd payload exercises the RIFF pad byte.
+    assert!(!payload.len().is_multiple_of(2));
+    let pcm = test_pcm();
+    // A non-zero pad byte proves the chunk is copied verbatim.
+    let src = riff_wav_with_chunk_pad(b"bext", &payload, &pcm, 0xAB);
+
+    let in_path = temp_path("bext-in");
+    std::fs::write(&in_path, &src).unwrap();
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.metadata.get("description"), Some("Broadcast test"));
+    assert_eq!(header.metadata.get("time_reference"), Some("123456789"));
+
+    let out_path = temp_path("bext-out");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &out_path, &demuxed);
+
+    let out = std::fs::read(&out_path).unwrap();
+    let src_chunk = find_bext_chunk(&src).unwrap();
+    let out_chunk = find_bext_chunk(&out).unwrap();
+    assert_eq!(out_chunk, src_chunk);
+    assert_eq!(*out_chunk.last().unwrap(), 0xAB);
+
+    // The re-emitted file still yields the same metadata and PCM.
+    let (header2, pcm2) = demux_file(&out_path);
+    assert_eq!(pcm2, pcm);
+    for key in [
+        "description",
+        "originator",
+        "originator_reference",
+        "origination_date",
+        "origination_time",
+        "time_reference",
+        "umid",
+        "coding_history",
+    ] {
+        assert_eq!(header2.metadata.get(key), header.metadata.get(key), "{key}");
+    }
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
 fn no_inst_output_is_byte_identical() {
     let pcm = test_pcm();
     let first_path = temp_path("no-inst-first");
@@ -1292,4 +1382,264 @@ fn inst_metadata_must_be_hex() {
     assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
+}
+
+// --- WAVEFORMATEXTENSIBLE channel masks -------------------------------------
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn layout_params(layout: ChannelLayout, sample_rate: u32) -> CodecParameters {
+    let mut params = CodecParameters::new(CodecId::PcmS16le, MediaType::Audio);
+    params.sample_rate = sample_rate;
+    params.sample_format = SampleFormat::S16;
+    params.block_align = layout.nb_channels as u32 * 2;
+    params.channel_layout = layout;
+    params.bits_per_coded_sample = 16;
+    params
+}
+
+/// Mux one packet, then demux the file back. Returns the raw file, the
+/// demuxed layout and the demuxed PCM.
+fn mux_params_round_trip(params: CodecParameters, pcm: &[u8]) -> (Vec<u8>, ChannelLayout, Vec<u8>) {
+    let path = temp_path("layout");
+    let stream = Stream::new(0, params);
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    let mut muxer = WavMuxer::new();
+    muxer.write_header(&mut io, &[stream]).unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let (header, demuxed) = demux_file(&path);
+    let _ = std::fs::remove_file(&path);
+    (
+        bytes,
+        header.streams[0].codec_params.channel_layout.clone(),
+        demuxed,
+    )
+}
+
+#[test]
+fn extensible_channel_masks_round_trip() {
+    for layout in [
+        ChannelLayout::surround_5_1(),
+        ChannelLayout::from_wav_channel_mask(0x60F), // 5.1(side)
+        ChannelLayout::surround_7_1(),
+        ChannelLayout::from_wav_channel_mask(0x33), // quad
+        ChannelLayout::from_wav_channel_mask(0xF),  // 3.1, non-standard mask
+    ] {
+        let block_align = layout.nb_channels as usize * 2;
+        let pcm = vec![0u8; block_align * 16];
+        let params = layout_params(layout.clone(), 48000);
+        let (_, demuxed_layout, demuxed) = mux_params_round_trip(params, &pcm);
+        assert_eq!(demuxed_layout, layout, "layout round trip of {layout}");
+        assert_eq!(demuxed, pcm, "pcm round trip of {layout}");
+    }
+}
+
+#[test]
+fn extensible_fmt_writes_channel_mask() {
+    let pcm = vec![0u8; 12 * 10];
+
+    // 5.1 (back) writes mask 0x3F.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::surround_5_1(), 48000), &pcm);
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(u32_at(&bytes, 16), 40); // WAVEFORMATEXTENSIBLE chunk size
+    assert_eq!(u16_at(&bytes, 20), 0xFFFE); // wFormatTag
+    assert_eq!(u16_at(&bytes, 36), 22); // cbSize
+    assert_eq!(u32_at(&bytes, 40), 0x3F); // dwChannelMask
+    assert_eq!(layout, ChannelLayout::surround_5_1());
+
+    // 5.1(side) writes its own mask and demuxes back to it.
+    let (bytes, layout, _) = mux_params_round_trip(
+        layout_params(ChannelLayout::from_wav_channel_mask(0x60F), 48000),
+        &pcm,
+    );
+    assert_eq!(u32_at(&bytes, 40), 0x60F);
+    assert_eq!(layout.to_string(), "5.1(side)");
+
+    // 7.1 writes mask 0x63F.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::surround_7_1(), 48000), &pcm);
+    assert_eq!(u32_at(&bytes, 40), 0x63F);
+    assert_eq!(layout, ChannelLayout::surround_7_1());
+}
+
+#[test]
+fn extensible_is_used_for_high_sample_rate_and_deep_pcm() {
+    // 96 kHz stereo: ff_put_wav_header() switches to WAVEFORMATEXTENSIBLE.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::stereo(), 96000), &[0u8; 32]);
+    assert_eq!(u32_at(&bytes, 16), 40);
+    assert_eq!(u32_at(&bytes, 40), 0x3); // stereo mask
+    assert_eq!(layout, ChannelLayout::stereo());
+
+    // 24-bit stereo PCM at 48 kHz is extensible too.
+    let mut params = layout_params(ChannelLayout::stereo(), 48000);
+    params.codec_id = CodecId::PcmS24le;
+    params.bits_per_coded_sample = 24;
+    let (bytes, layout, _) = mux_params_round_trip(params, &[0u8; 60]);
+    assert_eq!(u32_at(&bytes, 16), 40);
+    assert_eq!(layout, ChannelLayout::stereo());
+
+    // IEEE float keeps WAVEFORMATEX even at 32 bits, with the zero cbSize
+    // ff_put_wav_header() writes for every non-PCM codec.
+    let mut params = layout_params(ChannelLayout::stereo(), 48000);
+    params.codec_id = CodecId::PcmF32le;
+    params.sample_format = SampleFormat::Flt;
+    params.bits_per_coded_sample = 32;
+    let (bytes, _, _) = mux_params_round_trip(params, &[0u8; 64]);
+    assert_eq!(u32_at(&bytes, 16), 18);
+}
+#[test]
+fn mux_without_bext_metadata_writes_no_bext() {
+    use crate::test_util::find_bext_chunk;
+
+    let pcm = test_pcm();
+    let plain_path = temp_path("plain-cmp");
+    mux_to_file(&mut WavMuxer::new(), &plain_path, &pcm);
+
+    let meta_path = temp_path("meta-only");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata("title", "Example").unwrap();
+    mux_to_file(&mut muxer, &meta_path, &pcm);
+
+    let plain = std::fs::read(&plain_path).unwrap();
+    let with_meta = std::fs::read(&meta_path).unwrap();
+    assert!(find_bext_chunk(&with_meta).is_none());
+    // Metadata that is not a raw bext leaves the output untouched.
+    assert_eq!(plain, with_meta);
+
+    let _ = std::fs::remove_file(&plain_path);
+    let _ = std::fs::remove_file(&meta_path);
+}
+
+#[test]
+fn malformed_bext_raw_is_rejected() {
+    let path = temp_path("bad-bext");
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+
+    for value in ["zz", "00", "bext00000001"] {
+        let stream = Stream::new(0, test_params());
+        let mut muxer = WavMuxer::new();
+        muxer.set_metadata(BEXT_RAW_KEY, value).unwrap();
+        assert_eq!(
+            muxer.write_header(&mut io, &[stream]).unwrap_err(),
+            Error::InvalidData,
+            "{value}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bext_roundtrip_rifx_is_byte_identical() {
+    use crate::test_util::bext_payload;
+
+    fn be_u16(v: u16) -> [u8; 2] {
+        v.to_be_bytes()
+    }
+    fn be_u32(v: u32) -> [u8; 4] {
+        v.to_be_bytes()
+    }
+    fn riff_chunk_be(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&be_u32(payload.len() as u32));
+        out.extend_from_slice(payload);
+        if !payload.len().is_multiple_of(2) {
+            out.push(0);
+        }
+        out
+    }
+    fn find_bext_chunk_be(bytes: &[u8]) -> Option<Vec<u8>> {
+        let pos = bytes.windows(4).position(|w| w == b"bext")?;
+        let size = u32::from_be_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
+        let end = pos + 8 + size + (size & 1);
+        bytes.get(pos..end).map(|s| s.to_vec())
+    }
+
+    let payload = bext_payload();
+    assert!(!payload.len().is_multiple_of(2));
+
+    // Build a RIFX (big-endian) WAV with a bext chunk.
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&be_u16(1)); // PCM
+    fmt.extend_from_slice(&be_u16(2)); // channels
+    fmt.extend_from_slice(&be_u32(48000));
+    fmt.extend_from_slice(&be_u32(192_000));
+    fmt.extend_from_slice(&be_u16(4)); // block align
+    fmt.extend_from_slice(&be_u16(16)); // bits per sample
+
+    let pcm: Vec<u8> = (0..4096u16)
+        .flat_map(|i| {
+            let s = i as i16;
+            let neg = -s;
+            [s.to_be_bytes(), neg.to_be_bytes()].into_iter().flatten()
+        })
+        .collect();
+
+    let fmt_chunk = riff_chunk_be(b"fmt ", &fmt);
+    let mut bext_chunk = riff_chunk_be(b"bext", &payload);
+    // use a non-zero pad byte to prove verbatim preservation (payload is odd)
+    if !payload.len().is_multiple_of(2) {
+        *bext_chunk.last_mut().unwrap() = 0xAB;
+    }
+    let data_chunk = riff_chunk_be(b"data", &pcm);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&fmt_chunk);
+    body.extend_from_slice(&bext_chunk);
+    body.extend_from_slice(&data_chunk);
+
+    let mut src = Vec::new();
+    src.extend_from_slice(b"RIFX");
+    src.extend_from_slice(&be_u32((4 + body.len()) as u32));
+    src.extend_from_slice(b"WAVE");
+    src.extend_from_slice(&body);
+
+    let in_path = temp_path("bext-rifx-in");
+    std::fs::write(&in_path, &src).unwrap();
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.metadata.get("description"), Some("Broadcast test"));
+
+    // The stored raw chunk must be a valid RIFX chunk (BE size field).
+    let raw = crate::decode_hex(header.metadata.get(BEXT_RAW_KEY).unwrap()).unwrap();
+    let raw_size = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    assert_eq!(&raw[..4], b"bext");
+    assert_eq!(raw_size, payload.len());
+    assert_eq!(raw.len(), 8 + raw_size + (raw_size & 1));
+
+    let out_path = temp_path("bext-rifx-out");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file_params(&mut muxer, &out_path, test_params_be(), &demuxed);
+
+    let out = std::fs::read(&out_path).unwrap();
+    let src_bext = find_bext_chunk_be(&src).unwrap();
+    let out_bext = find_bext_chunk_be(&out).unwrap();
+    assert_eq!(out_bext, src_bext);
+    assert_eq!(*out_bext.last().unwrap(), 0xAB);
+
+    // Size field in the output must be big-endian for RIFX.
+    let out_size =
+        u32::from_be_bytes([out_bext[4], out_bext[5], out_bext[6], out_bext[7]]) as usize;
+    assert_eq!(out_size, payload.len());
+
+    let (header2, pcm2) = demux_file(&out_path);
+    assert_eq!(pcm2, pcm);
+    assert_eq!(header2.metadata.get("time_reference"), Some("123456789"));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
 }
