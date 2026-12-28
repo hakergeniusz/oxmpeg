@@ -40,9 +40,11 @@ struct Component {
 /// Sampling/geometry information needed before allocating a picture.
 #[derive(Clone, Copy)]
 struct SofInfo {
+    #[allow(dead_code)]
     width: usize,
     height: usize,
     components: [Option<Component>; 4],
+    #[allow(dead_code)]
     nb_components: usize,
     h_max: usize,
     v_max: usize,
@@ -174,29 +176,45 @@ fn parse_sof(payload: &[u8], cs_itu601: bool, progressive: bool) -> PResult<SofI
         v_max = v_max.max(comp.v);
         components[i] = Some(comp);
     }
-    // RGB component IDs (and Adobe transform 0) decode to GBRP in FFmpeg;
-    // M1 only handles YUV and grayscale.
+    // RGB component IDs decode to GBRP in FFmpeg; Adobe transform 0 is
+    // handled at SOS time (decode_sos_header).
     if nb_components == 3
         && components[0].map(|c| c.id) == Some(b'R')
         && components[1].map(|c| c.id) == Some(b'G')
         && components[2].map(|c| c.id) == Some(b'B')
     {
-        warn!("mjpeg: RGB component IDs are not supported yet");
-        return invalid();
+        let color_range = if cs_itu601 {
+            ColorRange::Mpeg
+        } else {
+            ColorRange::Jpeg
+        };
+        Ok(SofInfo {
+            width,
+            height,
+            components,
+            nb_components,
+            h_max,
+            v_max,
+            pixel_format: PixelFormat::Gbrp,
+            color_range,
+            progressive,
+        })
+    } else {
+        let present: Vec<Component> = components.iter().filter_map(|c| *c).collect();
+        let (pixel_format, color_range) =
+            pixel_format_for(&present, cs_itu601).ok_or(PErr::Invalid)?;
+        Ok(SofInfo {
+            width,
+            height,
+            components,
+            nb_components,
+            h_max,
+            v_max,
+            pixel_format,
+            color_range,
+            progressive,
+        })
     }
-    let present: Vec<Component> = components.iter().filter_map(|c| *c).collect();
-    let (pixel_format, color_range) = pixel_format_for(&present, cs_itu601).ok_or(PErr::Invalid)?;
-    Ok(SofInfo {
-        width,
-        height,
-        components,
-        nb_components,
-        h_max,
-        v_max,
-        pixel_format,
-        color_range,
-        progressive,
-    })
 }
 
 /// Extract (width, height, pixel format) from the first SOF0/SOF1 segment
@@ -585,12 +603,6 @@ impl MjpegDecoder {
 
     fn decode_sos_header(&self, payload: &[u8]) -> PResult<(Vec<ScanComponent>, SosProg)> {
         let sof = self.sof.ok_or(PErr::Invalid)?;
-        if self.adobe_transform == 0 && sof.nb_components == 3 {
-            // Adobe transform 0 marks RGB data, which FFmpeg outputs as
-            // GBRP; M1 handles YUV only.
-            warn!("mjpeg: Adobe transform 0 (RGB) is not supported yet");
-            return invalid();
-        }
         if payload.is_empty() {
             return invalid();
         }
