@@ -13,6 +13,7 @@
 ///
 /// The muxer implements the `Muxer` trait from `oxmpeg-format`.
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
 use oxmpeg_core::error::Result;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
@@ -20,7 +21,6 @@ use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
-use oxmpeg_core::error::Error;
 use oxmpeg_format::registry::MuxerFactory;
 
 /// Output format descriptor for the MPEG-PS muxer.
@@ -65,8 +65,12 @@ pub struct StreamInfo {
 pub struct MpegPsMuxer {
     /// Stream information stored for PSM and packet routing.
     streams: Vec<StreamInfo>,
-    /// Counter for pack header insertion.
-    pack_counter: u32,
+}
+
+impl Default for MpegPsMuxer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MpegPsMuxer {
@@ -74,7 +78,6 @@ impl MpegPsMuxer {
     pub fn new() -> Self {
         Self {
             streams: Vec::new(),
-            pack_counter: 0,
         }
     }
 
@@ -96,18 +99,16 @@ impl MpegPsMuxer {
             }
         }
 
-        let mut buf = Vec::new();
-        buf.push(0xBB);
-        buf.push(0x0C);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0xBC);
+        let mut buf = vec![0xBB, 0x0C, 0x00, 0x00, 0x00, 0xBC];
         let psm_len_pos = buf.len();
         buf.push(0x00);
         buf.push(0x00);
         for info in &self.streams {
-            let t = if info.media_type == MediaType::Video { 0x01 } else { 0x81 };
+            let t = if info.media_type == MediaType::Video {
+                0x01
+            } else {
+                0x81
+            };
             buf.push(t);
             buf.push(info.start_code);
             buf.push(0x00);
@@ -124,25 +125,11 @@ impl MpegPsMuxer {
     }
 
     fn write_pack_header(&mut self, io: &mut BufferedIo) -> Result<()> {
-        let mut buf = Vec::new();
-        buf.push(0xBA);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x01);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x00);
-        buf.push(0x01);
-        buf.push(0x00);
-        buf.push(0x7A);
-        buf.push(0x01);
-        buf.push(0x00);
+        let buf = vec![
+            0xBA, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x7A,
+            0x01, 0x00,
+        ];
         io.write_all(&buf)?;
-        self.pack_counter += 1;
         Ok(())
     }
 }
@@ -153,14 +140,12 @@ impl Muxer for MpegPsMuxer {
     }
 
     fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
-        if self.pack_counter % 1 == 0 {
-            self.write_pack_header(io)?;
-        }
-        self.pack_counter += 1;
+        self.write_pack_header(io)?;
 
-        let info = self.streams.get(packet.stream_index as usize).ok_or_else(|| {
-            Error::Other("stream index out of range in MPEG-PS muxer".into())
-        })?;
+        let info = self
+            .streams
+            .get(packet.stream_index)
+            .ok_or_else(|| Error::Other("stream index out of range in MPEG-PS muxer".into()))?;
 
         let mut buf = Vec::new();
         buf.extend_from_slice(&[0x00, 0x00, 0x01]);
@@ -235,7 +220,9 @@ impl Muxer for MpegPsMuxer {
         &[]
     }
 
-    fn bitstream_filter_specs(&self) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+    fn bitstream_filter_specs(
+        &self,
+    ) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
         &[]
     }
 }
@@ -243,12 +230,11 @@ impl Muxer for MpegPsMuxer {
 #[cfg(test)]
 mod tests {
     use oxmpeg_format::muxer::OutputFormatDescriptor;
-
+    use oxmpeg_format::registry::find_muxer_by_name;
 
     #[test]
     fn muxer_registers() {
-        let muxer = MpegPsMuxer::new();
-        assert!(!muxer.is_none());
+        assert!(find_muxer_by_name("mpeg").is_some());
     }
 
     #[test]
@@ -258,7 +244,8 @@ mod tests {
             long_name: "MPEG Program Stream",
             extensions: "mpg,mpeg,m2p,vob",
             mime_types: "video/mpeg",
-            flags: oxmpeg_format::muxer::OutputFormatFlags::VARIABLE_FPS.union(oxmpeg_format::muxer::OutputFormatFlags::NODIMENSIONS),
+            flags: oxmpeg_format::muxer::OutputFormatFlags::VARIABLE_FPS
+                .union(oxmpeg_format::muxer::OutputFormatFlags::NODIMENSIONS),
             audio_codec: oxmpeg_core::codec_id::CodecId::Ac3,
             video_codec: oxmpeg_core::codec_id::CodecId::Mpeg2video,
             subtitle_codec: oxmpeg_core::codec_id::CodecId::None,
