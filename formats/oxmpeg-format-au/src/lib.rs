@@ -351,4 +351,54 @@ mod tests {
         };
         assert_eq!(factory.probe(&probe_data), 0);
     }
+
+    #[test]
+    fn au_tag_to_codec_maps_g726le_and_g722() {
+        // G.726LE encodings 23, 25, 26
+        assert_eq!(au_tag_to_codec(23), Some(CodecId::AdpcmG726Le));
+        assert_eq!(au_tag_to_codec(25), Some(CodecId::AdpcmG726Le));
+        assert_eq!(au_tag_to_codec(26), Some(CodecId::AdpcmG726Le));
+        // G.722 encoding 24
+        assert_eq!(au_tag_to_codec(24), Some(CodecId::AdpcmG722));
+        // Unknown encoding returns None
+        assert_eq!(au_tag_to_codec(0), None);
+        assert_eq!(au_tag_to_codec(100), None);
+    }
+
+    #[test]
+    fn codec_to_au_tag_maps_g726le_and_g722() {
+        // G.726Le maps back to encoding 23 (default)
+        assert_eq!(codec_to_au_tag(CodecId::AdpcmG726Le), Some(23));
+        // G.722 maps back to encoding 24
+        assert_eq!(codec_to_au_tag(CodecId::AdpcmG722), Some(24));
+        // Known PCM codecs also map back (these are the original mappings)
+        assert_eq!(codec_to_au_tag(CodecId::PcmS16be), Some(3));
+        assert_eq!(codec_to_au_tag(CodecId::PcmMulaw), Some(1));
+        // Unknown codecs return None
+        assert_eq!(codec_to_au_tag(CodecId::None), None);
+    }
+
+    #[test]
+    fn bits_per_sample_includes_adpcm_g726le_and_g722() {
+        // G.726LE default is 4 bits per sample
+        assert_eq!(bits_per_sample(CodecId::AdpcmG726Le), 4);
+        // G.722 is 16 bits per sample
+        assert_eq!(bits_per_sample(CodecId::AdpcmG722), 16);
+        // Other codecs unchanged
+        assert_eq!(bits_per_sample(CodecId::PcmS16be), 16);
+        assert_eq!(bits_per_sample(CodecId::PcmMulaw), 8);
+    }
+
+    #[test]
+    fn name_and_from_name_round_trip_for_g726le_and_g722() {
+        // Test name() round-trip
+        assert_eq!(CodecId::AdpcmG726Le.name(), "adpcm_g726le");
+        assert_eq!(CodecId::AdpcmG722.name(), "adpcm_g722");
+        // Test from_name() round-trip
+        assert_eq!(
+            CodecId::from_name("adpcm_g726le"),
+            Some(CodecId::AdpcmG726Le)
+        );
+        assert_eq!(CodecId::from_name("adpcm_g722"), Some(CodecId::AdpcmG722));
+    }
 }

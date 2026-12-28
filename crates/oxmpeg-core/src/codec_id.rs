@@ -63,6 +63,8 @@ pub enum CodecId {
     // ADPCM codecs — start at 0x11000 per FFmpeg
     AdpcmImaWav = 0x11001,
     AdpcmMs = 0x11006,
+    AdpcmG726Le = 0x11007, // AV_CODEC_ID_ADPCM_G726LE
+    AdpcmG722 = 0x11008,   // AV_CODEC_ID_ADPCM_G722
     AdpcmCt = 0x1100C,
     AdpcmSbpro4 = 0x1100F,
     AdpcmSbpro3 = 0x11010,
@@ -162,6 +164,8 @@ impl CodecId {
             CodecId::PcmDvda => "pcm_dvda",
             CodecId::AdpcmImaWav => "adpcm_ima_wav",
             CodecId::AdpcmMs => "adpcm_ms",
+            CodecId::AdpcmG726Le => "adpcm_g726le",
+            CodecId::AdpcmG722 => "adpcm_g722",
             CodecId::AdpcmCt => "adpcm_ct",
             CodecId::AdpcmSbpro4 => "adpcm_sbpro_4",
             CodecId::AdpcmSbpro3 => "adpcm_sbpro_3",
@@ -259,6 +263,8 @@ impl CodecId {
             "pcm_dvda" => Self::PcmDvda,
             "adpcm_ima_wav" => Self::AdpcmImaWav,
             "adpcm_ms" => Self::AdpcmMs,
+            "adpcm_g726le" => Self::AdpcmG726Le,
+            "adpcm_g722" => Self::AdpcmG722,
             "adpcm_ct" => Self::AdpcmCt,
             "adpcm_sbpro_4" => Self::AdpcmSbpro4,
             "adpcm_sbpro_3" => Self::AdpcmSbpro3,
