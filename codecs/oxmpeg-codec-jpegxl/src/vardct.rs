@@ -1930,6 +1930,17 @@ mod tests {
     use crate::bitstream::BitWriter;
 
     #[test]
+    fn gray_lossy_vardct_dc_image_is_block_sized() {
+        let sections = decode_vardct_sections(crate::fixtures::GRAY_LOSSY_VARDCT).unwrap();
+        let dc = sections.dc_image().unwrap();
+        // 32x24 image -> 4x3 blocks of 8x8.
+        assert_eq!((dc.blocks_w, dc.blocks_h), (4, 3));
+        for plane in &dc.planes {
+            assert_eq!(plane.len(), 4 * 3);
+        }
+    }
+
+    #[test]
     fn ceil_log2_nonzero_values() {
         for (x, want) in [
             (0, 0),
