@@ -1930,6 +1930,15 @@ mod tests {
     use crate::bitstream::BitWriter;
 
     #[test]
+    fn gray_lossy_vardct_has_ac_coefficients() {
+        let sections = decode_vardct_sections(crate::fixtures::GRAY_LOSSY_VARDCT).unwrap();
+        assert!(!sections.ac_coefficients.is_empty());
+        for block in &sections.ac_coefficients {
+            assert!(!block.coeffs.is_empty());
+        }
+    }
+
+    #[test]
     fn ceil_log2_nonzero_values() {
         for (x, want) in [
             (0, 0),
