@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.hakergeniusz.Oxmpeg</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LGPL-2.1-or-later</project_license>
+  <name>Oxmpeg</name>
+  <summary>Pure-Rust FFmpeg rewrite with FATE-verified codecs and a desktop UI</summary>
+  <description>
+    <p>Oxmpeg is a pure-Rust rewrite of FFmpeg focused on bit-exact parity with
+    the FATE test suite. It provides a command-line converter and probe tool,
+    a wgpu video player, and a simple GPUI-based desktop UI.</p>
+    <p>It is not a drop-in replacement for C FFmpeg; feature coverage and
+    performance differ. See the project documentation for measured conformance.</p>
+  </description>
+  <launchable type="desktop-id">io.github.hakergeniusz.Oxmpeg.desktop</launchable>
+  <provides>
+    <binary>oxmpeg-gui</binary>
+    <binary>oxmpeg-cli</binary>
+    <binary>oxmpeg-play</binary>
+  </provides>
+  <url type="homepage">https://github.com/hakergeniusz/oxmpeg</url>
+  <url type="bugtracker">https://github.com/hakergeniusz/oxmpeg/issues</url>
+  <url type="vcs-browser">https://github.com/hakergeniusz/oxmpeg</url>
+  <developer id="io.github.hakergeniusz">
+    <name>hakergeniusz</name>
+    <url>https://github.com/hakergeniusz</url>
+  </developer>
+  <releases>
+    <release version="0.5.0" date="2026-12-25">
+      <description>
+        <p>CLI, player and GPUI desktop UI packaged for Flatpak.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

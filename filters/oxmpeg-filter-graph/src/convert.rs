@@ -21,7 +21,7 @@
 
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::{AudioFrameData, Frame, FrameData, FramePlane};
+use oxmpeg_core::frame::{AudioFrameData, Frame, FrameData, FramePlane, VideoFrameData};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
@@ -93,6 +93,14 @@ const ALL_SAMPLE_FORMATS: &[SampleFormat] = &[
 /// preference order.
 const CONVERTIBLE_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv420p,
+    // Full-range JPEG YUV shares the I420/I422/I444 layout with its limited
+    // counterpart; the range lives in `VideoFrameData::color_range` and is
+    // applied by `oxmpeg-scale`'s dcp color space selection.
+    PixelFormat::Yuvj420p,
+    PixelFormat::Yuv422p,
+    PixelFormat::Yuvj422p,
+    PixelFormat::Yuv444p,
+    PixelFormat::Yuvj444p,
     PixelFormat::Nv12,
     PixelFormat::Rgb24,
     PixelFormat::Bgr24,
@@ -100,6 +108,15 @@ const CONVERTIBLE_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Bgra,
     PixelFormat::Argb,
 ];
+
+/// Whether the graph's `scale` converter can turn `src` into `dst`.
+///
+/// Used by callers that need to pick a downstream pixel format the conversion
+/// backend can actually produce (dcp has no YUV -> ARGB converter, for
+/// example, even when a decoder or encoder lists ARGB).
+pub fn can_convert_pixel_format(src: PixelFormat, dst: PixelFormat) -> bool {
+    oxmpeg_scale::conversion_path(src, dst).is_some()
+}
 
 pub(crate) fn supported_pixel_formats() -> Vec<PixelFormat> {
     CONVERTIBLE_PIXEL_FORMATS
@@ -311,7 +328,9 @@ impl Filter for ScaleFilter {
         };
 
         // Resize first, in yuv420p (the only format the swscale port scales),
-        // then convert to the negotiated format.
+        // then convert to the negotiated format. Packed formats that cannot
+        // reach yuv420p (e.g. RGBA coming out of a format-converting scale)
+        // use the packed bilinear fallback instead of failing negotiation.
         let target = match (self.dst_width, self.dst_height) {
             (None, None) => None,
             (width, height) => Some((width.unwrap_or(in_w), height.unwrap_or(in_h))),
@@ -320,13 +339,62 @@ impl Filter for ScaleFilter {
             && (target_w, target_h) != (in_w, in_h)
         {
             let source_format = frame.video().ok_or(Error::InvalidData)?.format;
-            if source_format != PixelFormat::Yuv420p {
+            let odd_dims = !in_w.is_multiple_of(2)
+                || !in_h.is_multiple_of(2)
+                || !target_w.is_multiple_of(2)
+                || !target_h.is_multiple_of(2);
+            let can_use_420 =
+                !odd_dims && can_convert_pixel_format(source_format, PixelFormat::Yuv420p);
+            if matches!(source_format, PixelFormat::Yuvj422p | PixelFormat::Yuv422p) {
+                // Scale all 4:2:2 frames directly, not just odd dimensions.
+                // The 4:2:0 intermediate rejects odd dimensions, subsamples
+                // vertical chroma on even dimensions, and loses chroma on the
+                // way back. Scaling the 4:2:2 planes directly (clamping the
+                // unpaired chroma column on odd widths) keeps 4:2:2 chroma
+                // intact before converting to `back`.
+                frame = scale_planar_422_bilinear(&frame, target_w, target_h)?;
+                let back = self.dst_format.unwrap_or(source_format);
+                if back != source_format {
+                    frame = oxmpeg_scale::convert_frame(&frame, back)?;
+                }
+            } else if matches!(source_format, PixelFormat::Yuvj444p | PixelFormat::Yuv444p) {
+                // Scale 4:4:4 frames directly. The 4:2:0 intermediate subsamples
+                // full-resolution chroma and loses chroma on the way back, so
+                // even-dimension 4:4:4 resizes must stay in 4:4:4.
+                frame = scale_planar_444_bilinear(&frame, target_w, target_h)?;
+                let back = self.dst_format.unwrap_or(source_format);
+                if back != source_format {
+                    frame = oxmpeg_scale::convert_frame(&frame, back)?;
+                }
+            } else if source_format != PixelFormat::Yuv420p && can_use_420 {
                 frame = oxmpeg_scale::convert_frame(&frame, PixelFormat::Yuv420p)?;
-            }
-            frame = oxmpeg_filter_scale::scale_frame(&frame, target_w, target_h)?;
-            if source_format != PixelFormat::Yuv420p {
+                frame = oxmpeg_filter_scale::scale_frame(&frame, target_w, target_h)?;
                 let back = self.dst_format.unwrap_or(source_format);
                 frame = oxmpeg_scale::convert_frame(&frame, back)?;
+            } else if source_format != PixelFormat::Yuv420p {
+                let packed = matches!(
+                    source_format,
+                    PixelFormat::Rgb24
+                        | PixelFormat::Bgr24
+                        | PixelFormat::Rgba
+                        | PixelFormat::Bgra
+                        | PixelFormat::Argb
+                );
+                if packed {
+                    frame = scale_packed_bilinear(&frame, target_w, target_h)?;
+                } else {
+                    // Planar YUV with no 4:2:0 route: convert to a packed RGB
+                    // hub, resize there, then convert to the negotiated output.
+                    let back = self.dst_format.unwrap_or(source_format);
+                    let hub = pick_packed_hub(source_format, back)?;
+                    frame = oxmpeg_scale::convert_frame(&frame, hub)?;
+                    frame = scale_packed_bilinear(&frame, target_w, target_h)?;
+                    if back != hub {
+                        frame = oxmpeg_scale::convert_frame(&frame, back)?;
+                    }
+                }
+            } else {
+                frame = oxmpeg_filter_scale::scale_frame(&frame, target_w, target_h)?;
             }
         }
 
@@ -360,6 +428,339 @@ impl Filter for ScaleFilter {
         }
         Ok(vec![frame])
     }
+}
+
+/// Pick a packed RGB format that can be resized by [`scale_packed_bilinear`]
+/// and that bridges `src -> hub -> dst`.
+fn pick_packed_hub(src: PixelFormat, dst: PixelFormat) -> Result<PixelFormat> {
+    const HUBS: [PixelFormat; 5] = [
+        PixelFormat::Rgba,
+        PixelFormat::Bgra,
+        PixelFormat::Argb,
+        PixelFormat::Rgb24,
+        PixelFormat::Bgr24,
+    ];
+    if HUBS.contains(&dst) && oxmpeg_scale::conversion_path(src, dst).is_some() {
+        return Ok(dst);
+    }
+    for hub in HUBS {
+        if oxmpeg_scale::conversion_path(src, hub).is_some()
+            && (hub == dst || oxmpeg_scale::conversion_path(hub, dst).is_some())
+        {
+            return Ok(hub);
+        }
+    }
+    Err(Error::InvalidArgument)
+}
+
+/// Bilinear resize for planar 4:2:2 YUV (full-range JPEG or limited-range).
+///
+/// The swscale port in `oxmpeg-filter-scale` only handles planar 8-bit
+/// yuv420p, and the 4:2:0 intermediate rejects odd dimensions. 4:2:2 frames
+/// (notably odd-width JPEG decodes) are resized per plane here so the frame
+/// stays in 4:2:2 without a lossy 4:2:0 round trip.
+fn scale_planar_422_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame> {
+    let video = frame.video().ok_or(Error::InvalidData)?;
+    if !matches!(video.format, PixelFormat::Yuvj422p | PixelFormat::Yuv422p)
+        || video.planes.len() < 3
+    {
+        return Err(Error::InvalidArgument);
+    }
+    let src_w = video.width as usize;
+    let src_h = video.height as usize;
+    let out_w = dst_w as usize;
+    let out_h = dst_h as usize;
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return Err(Error::InvalidData);
+    }
+    let src_cw = src_w.div_ceil(2);
+    let dst_cw = out_w.div_ceil(2);
+
+    let read_plane = |plane: &FramePlane, w: usize, h: usize| -> Result<Vec<u8>> {
+        let data = plane.buffer.data();
+        let offset = plane.offset;
+        if offset > data.len() {
+            return Err(Error::InvalidData);
+        }
+        let src = &data[offset..];
+        let stride = plane.linesize;
+        let min_len = (h - 1) * stride + w;
+        if stride < w || src.len() < min_len {
+            return Err(Error::InvalidData);
+        }
+        let mut out = Vec::with_capacity(w * h);
+        for row in 0..h {
+            out.extend_from_slice(&src[row * stride..row * stride + w]);
+        }
+        Ok(out)
+    };
+
+    let scale_plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
+        let mut out = vec![0u8; dw * dh];
+        let x_scale = sw as f64 / dw as f64;
+        let y_scale = sh as f64 / dh as f64;
+        for dy in 0..dh {
+            let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = sy - y0 as f64;
+            for dx in 0..dw {
+                let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = sx - x0 as f64;
+                let p00 = src[y0 * sw + x0] as f64;
+                let p01 = src[y0 * sw + x1] as f64;
+                let p10 = src[y1 * sw + x0] as f64;
+                let p11 = src[y1 * sw + x1] as f64;
+                let top = p00 * (1.0 - wx) + p01 * wx;
+                let bottom = p10 * (1.0 - wx) + p11 * wx;
+                out[dy * dw + dx] =
+                    (top * (1.0 - wy) + bottom * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    };
+
+    let y = read_plane(&video.planes[0], src_w, src_h)?;
+    let u = read_plane(&video.planes[1], src_cw, src_h)?;
+    let v = read_plane(&video.planes[2], src_cw, src_h)?;
+    let dy = scale_plane(&y, src_w, src_h, out_w, out_h);
+    let du = scale_plane(&u, src_cw, src_h, dst_cw, out_h);
+    let dv = scale_plane(&v, src_cw, src_h, dst_cw, out_h);
+
+    let dst_video = VideoFrameData {
+        planes: vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&dy),
+                offset: 0,
+                linesize: out_w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&du),
+                offset: 0,
+                linesize: dst_cw,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&dv),
+                offset: 0,
+                linesize: dst_cw,
+            },
+        ],
+        width: dst_w,
+        height: dst_h,
+        format: video.format,
+        picture_type: video.picture_type,
+        color_range: video.color_range,
+        color_space: video.color_space,
+        color_primaries: video.color_primaries,
+        color_trc: video.color_trc,
+        chroma_location: video.chroma_location,
+        sample_aspect_ratio: video.sample_aspect_ratio,
+        crop_top: video.crop_top,
+        crop_bottom: video.crop_bottom,
+        crop_left: video.crop_left,
+        crop_right: video.crop_right,
+    };
+    let mut result = frame.clone();
+    result.data = FrameData::Video(dst_video);
+    Ok(result)
+}
+
+/// Bilinear resize for planar 4:4:4 YUV (full-range JPEG or limited-range).
+///
+/// Same bilinear kernel as [`scale_planar_422_bilinear`], but chroma is
+/// full-resolution (same dimensions as luma). Scaling stays in 4:4:4 to
+/// avoid the 4:2:0 intermediate, which would both lose vertical chroma
+/// resolution and fail to convert back.
+fn scale_planar_444_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame> {
+    let video = frame.video().ok_or(Error::InvalidData)?;
+    if !matches!(video.format, PixelFormat::Yuvj444p | PixelFormat::Yuv444p)
+        || video.planes.len() < 3
+    {
+        return Err(Error::InvalidArgument);
+    }
+    let src_w = video.width as usize;
+    let src_h = video.height as usize;
+    let out_w = dst_w as usize;
+    let out_h = dst_h as usize;
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return Err(Error::InvalidData);
+    }
+
+    let read_plane = |plane: &FramePlane, w: usize, h: usize| -> Result<Vec<u8>> {
+        let data = plane.buffer.data();
+        let offset = plane.offset;
+        if offset > data.len() {
+            return Err(Error::InvalidData);
+        }
+        let src = &data[offset..];
+        let stride = plane.linesize;
+        let min_len = (h - 1) * stride + w;
+        if stride < w || src.len() < min_len {
+            return Err(Error::InvalidData);
+        }
+        let mut out = Vec::with_capacity(w * h);
+        for row in 0..h {
+            out.extend_from_slice(&src[row * stride..row * stride + w]);
+        }
+        Ok(out)
+    };
+
+    let scale_plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
+        let mut out = vec![0u8; dw * dh];
+        let x_scale = sw as f64 / dw as f64;
+        let y_scale = sh as f64 / dh as f64;
+        for dy in 0..dh {
+            let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = sy - y0 as f64;
+            for dx in 0..dw {
+                let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = sx - x0 as f64;
+                let p00 = src[y0 * sw + x0] as f64;
+                let p01 = src[y0 * sw + x1] as f64;
+                let p10 = src[y1 * sw + x0] as f64;
+                let p11 = src[y1 * sw + x1] as f64;
+                let top = p00 * (1.0 - wx) + p01 * wx;
+                let bottom = p10 * (1.0 - wx) + p11 * wx;
+                out[dy * dw + dx] =
+                    (top * (1.0 - wy) + bottom * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    };
+
+    let y = read_plane(&video.planes[0], src_w, src_h)?;
+    let u = read_plane(&video.planes[1], src_w, src_h)?;
+    let v = read_plane(&video.planes[2], src_w, src_h)?;
+    let dy = scale_plane(&y, src_w, src_h, out_w, out_h);
+    let du = scale_plane(&u, src_w, src_h, out_w, out_h);
+    let dv = scale_plane(&v, src_w, src_h, out_w, out_h);
+
+    let dst_video = VideoFrameData {
+        planes: vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&dy),
+                offset: 0,
+                linesize: out_w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&du),
+                offset: 0,
+                linesize: out_w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&dv),
+                offset: 0,
+                linesize: out_w,
+            },
+        ],
+        width: dst_w,
+        height: dst_h,
+        format: video.format,
+        picture_type: video.picture_type,
+        color_range: video.color_range,
+        color_space: video.color_space,
+        color_primaries: video.color_primaries,
+        color_trc: video.color_trc,
+        chroma_location: video.chroma_location,
+        sample_aspect_ratio: video.sample_aspect_ratio,
+        crop_top: video.crop_top,
+        crop_bottom: video.crop_bottom,
+        crop_left: video.crop_left,
+        crop_right: video.crop_right,
+    };
+    let mut result = frame.clone();
+    result.data = FrameData::Video(dst_video);
+    Ok(result)
+}
+
+/// Bilinear resize fallback for packed 3/4-byte pixel formats.
+///
+/// The swscale port in `oxmpeg-filter-scale` only handles planar 8-bit
+/// yuv420p. Frames already converted to packed RGB(A) (for instance by an
+/// explicit `scale=format=rgba` feeding an auto-inserted scaler) cannot reach
+/// yuv420p through `oxmpeg-scale`, so they are resized directly here.
+/// Pixel values are interpolated per channel with edge clamping; this path is
+/// not intended to be bit-exact with swscale's bicubic RGB path.
+fn scale_packed_bilinear(frame: &Frame, dst_w: u32, dst_h: u32) -> Result<Frame> {
+    let video = frame.video().ok_or(Error::InvalidData)?;
+    let bytes_per_pixel = match video.format {
+        PixelFormat::Rgb24 | PixelFormat::Bgr24 => 3usize,
+        PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Argb => 4usize,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let src_w = video.width as usize;
+    let src_h = video.height as usize;
+    let out_w = dst_w as usize;
+    let out_h = dst_h as usize;
+    if video.planes.is_empty() || src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return Err(Error::InvalidData);
+    }
+    let data = video.planes[0].buffer.data();
+    let offset = video.planes[0].offset;
+    if offset >= data.len() {
+        return Err(Error::InvalidData);
+    }
+    let src = &data[offset..];
+    let stride = video.planes[0].linesize;
+    let min_len = (src_h - 1) * stride + src_w * bytes_per_pixel;
+    if stride < src_w * bytes_per_pixel || src.len() < min_len {
+        return Err(Error::InvalidData);
+    }
+    let mut out = vec![0u8; out_w * out_h * bytes_per_pixel];
+    let x_scale = src_w as f64 / out_w as f64;
+    let y_scale = src_h as f64 / out_h as f64;
+    for dy in 0..out_h {
+        let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = sy - y0 as f64;
+        for dx in 0..out_w {
+            let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (src_w - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = sx - x0 as f64;
+            for ch in 0..bytes_per_pixel {
+                let p00 = src[y0 * stride + x0 * bytes_per_pixel + ch] as f64;
+                let p01 = src[y0 * stride + x1 * bytes_per_pixel + ch] as f64;
+                let p10 = src[y1 * stride + x0 * bytes_per_pixel + ch] as f64;
+                let p11 = src[y1 * stride + x1 * bytes_per_pixel + ch] as f64;
+                let top = p00 * (1.0 - wx) + p01 * wx;
+                let bottom = p10 * (1.0 - wx) + p11 * wx;
+                out[(dy * out_w + dx) * bytes_per_pixel + ch] =
+                    (top * (1.0 - wy) + bottom * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let dst_video = VideoFrameData {
+        planes: vec![FramePlane {
+            buffer: Buffer::from_slice(&out),
+            offset: 0,
+            linesize: out_w * bytes_per_pixel,
+        }],
+        width: dst_w,
+        height: dst_h,
+        format: video.format,
+        picture_type: video.picture_type,
+        color_range: video.color_range,
+        color_space: video.color_space,
+        color_primaries: video.color_primaries,
+        color_trc: video.color_trc,
+        chroma_location: video.chroma_location,
+        sample_aspect_ratio: video.sample_aspect_ratio,
+        crop_top: video.crop_top,
+        crop_bottom: video.crop_bottom,
+        crop_left: video.crop_left,
+        crop_right: video.crop_right,
+    };
+    let mut result = frame.clone();
+    result.data = FrameData::Video(dst_video);
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -14,6 +15,8 @@ mod w64;
 
 #[cfg(test)]
 mod mux_tests;
+#[cfg(test)]
+mod test_util;
 
 /// WAVE format codes
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -36,11 +39,13 @@ pub(crate) const DISP_KEY: &str = "DISP";
 /// definition survives a demux/mux round trip byte for byte.
 pub(crate) const INST_KEY: &str = "inst";
 
-/// Metadata key carrying the raw payload of a `smpl` sampler chunk as
-/// lowercase hex. FFmpeg's WAV demuxer ignores `smpl` entirely, so oxmpeg keeps
-/// the bytes verbatim and re-emits them on mux: sample loop points survive a
-/// demux/mux round trip byte for byte.
-pub(crate) const SMPL_KEY: &str = "smpl";
+/// Metadata key holding the raw `bext` chunk (hex encoded, including the
+/// chunk id, the little-endian size field, the payload and any pad byte).
+///
+/// The demuxer sets it and the muxer re-emits it verbatim, so a Broadcast
+/// Wave file survives a demux/mux cycle without losing fields the parser
+/// does not model (loudness, reserved bytes, non-UTF-8 text).
+pub const BEXT_RAW_KEY: &str = "bext_raw";
 
 /// Lowercase hex encoding, used to carry binary chunk payloads through the
 /// string-typed [`oxmpeg_core::metadata::Metadata`] container.
@@ -109,7 +114,7 @@ enum Rf64Mode {
 
 /// The `fmt ` payload, shared by the header writer and the RF64 conversion in
 /// [`WavMuxer::write_trailer`].
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct WavFmt {
     format_tag: u16,
     channels: u16,
@@ -119,20 +124,21 @@ struct WavFmt {
     bits_per_sample: u16,
     /// RIFX: every integer in the header is big-endian.
     big_endian: bool,
-    /// Bytes following the 16-byte WAVEFORMAT: the WAVEFORMATEX `cbSize`
-    /// extension. `Some(vec![])` is a bare WAVEFORMATEX (`cbSize` = 0),
-    /// `None` keeps the 16-byte PCMWAVEFORMAT (PCM only).
-    extension: Option<Vec<u8>>,
+    /// `dwChannelMask` of a WAVEFORMATEXTENSIBLE fmt chunk (0 when the
+    /// stream layout has no WAV speaker mask).
+    channel_mask: u32,
+    /// Write a 40-byte WAVEFORMATEXTENSIBLE fmt chunk, like
+    /// `ff_put_wav_header()`.
+    extensible: bool,
 }
 
 impl WavFmt {
-    /// The WAVEFORMAT payload shared by RIFF and Wave64, plus the optional
-    /// WAVEFORMATEX extension. FFmpeg's `ff_put_wav_header()` appends a zero
-    /// `cbSize` for every non-PCM codec (a plain PCMWAVEFORMAT has no cbSize
-    /// field); Wave64 keeps that historical shape by leaving `extension` unset.
-    /// RIFX stores every field big-endian.
+    /// The complete `fmt ` chunk payload: the 16-byte base fields, the
+    /// WAVEFORMATEX `cbSize` for non-PCM codecs, and the WAVEFORMATEXTENSIBLE
+    /// extension bytes for extensible formats. RIFX stores every integer
+    /// big-endian.
     fn payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(18);
+        let mut out = Vec::with_capacity(40);
         let field16 = |v: u16| {
             if self.big_endian {
                 v.to_be_bytes()
@@ -147,21 +153,42 @@ impl WavFmt {
                 v.to_le_bytes()
             }
         };
-        out.extend_from_slice(&field16(self.format_tag));
+        // The base fields carry the extensible format tag when the fmt
+        // chunk is a WAVEFORMATEXTENSIBLE.
+        let base_tag = if self.extensible {
+            WAVE_FORMAT_EXTENSIBLE
+        } else {
+            self.format_tag
+        };
+        out.extend_from_slice(&field16(base_tag));
         out.extend_from_slice(&field16(self.channels));
         out.extend_from_slice(&field32(self.sample_rate));
         out.extend_from_slice(&field32(self.byte_rate));
         out.extend_from_slice(&field16(self.block_align));
         out.extend_from_slice(&field16(self.bits_per_sample));
-        match &self.extension {
-            Some(extension) => {
-                out.extend_from_slice(&field16(extension.len() as u16)); // cbSize
-                out.extend_from_slice(extension);
-            }
-            None if self.format_tag != WAVE_FORMAT_PCM => {
+        if self.format_tag != WAVE_FORMAT_PCM || self.extensible {
+            // ff_put_wav_header() appends a zero cbSize for every non-PCM
+            // codec (a plain PCMWAVEFORMAT has no cbSize field).
+            if self.extensible {
+                out.extend_from_slice(&field16(22)); // cbSize
+            } else {
                 out.extend_from_slice(&field16(0)); // cbSize
             }
-            None => {}
+        }
+        if self.extensible {
+            // WAVEFORMATEXTENSIBLE: wValidBitsPerSample, dwChannelMask and
+            // the SubFormat GUID, in the header byte order.
+            out.extend_from_slice(&field16(self.bits_per_sample)); // wValidBitsPerSample
+            out.extend_from_slice(&field32(self.channel_mask)); // dwChannelMask
+            // KSDATAFORMAT_SUBTYPE_<format_tag>, in the header byte order.
+            for word in [
+                u32::from(self.format_tag),
+                0x0010_0000,
+                0xAA00_0080,
+                0x719B_3800,
+            ] {
+                out.extend_from_slice(&field32(word));
+            }
         }
         out
     }
@@ -244,7 +271,23 @@ fn build_wav_fmt(
     } else {
         (params.bit_rate / 8) as u32
     };
-    let base = WavFmt {
+    // The WAVEFORMATEXTENSIBLE `dwChannelMask`: one bit per channel, using
+    // FFmpeg's AVChannel bit positions. ff_put_wav_header() zeroes masks at
+    // or above 0x40000 at normal strictness; the 64-bit mask is only ever
+    // written as 32 bits.
+    let mask = layout_channel_mask(&params.channel_layout);
+    let channel_mask = if mask < 0x40000 { mask as u32 } else { 0 };
+
+    // ff_put_wav_header()'s `waveformatextensible` condition. RIFX keeps
+    // WAVEFORMATATEX: parse_waveformatex() reads the SubFormat GUID's first
+    // two bytes big-endian for RIFX, so a standard little-endian GUID would
+    // demux as codec tag 0x0100.
+    let extensible = !big_endian
+        && (native_layout_needs_extension(&params.channel_layout)
+            || sample_rate > 48000
+            || (bits_per_sample > 16 && codec_tag != WAVE_FORMAT_IEEE_FLOAT));
+
+    WavFmt {
         format_tag: codec_tag,
         channels,
         sample_rate,
@@ -252,61 +295,8 @@ fn build_wav_fmt(
         block_align,
         bits_per_sample,
         big_endian,
-        extension: None,
-    };
-
-    if codec_tag == WAVE_FORMAT_PCM {
-        return base;
-    }
-
-    // ff_put_wav_header()'s `waveformatextensible` condition.
-    let extensible = native_layout_needs_extension(&params.channel_layout)
-        || sample_rate > 48000
-        || (bits_per_sample > 16 && codec_tag != WAVE_FORMAT_IEEE_FLOAT);
-
-    if !extensible {
-        // WAVEFORMATEX with an empty cbSize extension.
-        return WavFmt {
-            extension: Some(Vec::new()),
-            ..base
-        };
-    }
-
-    let mask = layout_channel_mask(&params.channel_layout);
-    // ff_put_wav_header() zeroes masks at or above 0x40000 at normal
-    // strictness; the 64-bit mask is only ever written as 32 bits.
-    let mask = if mask < 0x40000 { mask as u32 } else { 0 };
-    let mut extension = Vec::with_capacity(22);
-    if big_endian {
-        // RIFX: the demuxer reads every WAVEFORMATEXTENSIBLE field
-        // big-endian, so the extension follows the rest of the header.
-        extension.extend_from_slice(&bits_per_sample.to_be_bytes()); // wValidBitsPerSample
-        extension.extend_from_slice(&mask.to_be_bytes()); // dwChannelMask
-        // SubFormat GUID. parse_waveformatex() matches the 12-byte base GUID
-        // tail byte for byte and reads the codec tag with AV_RB16() in RIFX,
-        // so the tag sits big-endian in the first two bytes and the standard
-        // tail follows at offset 4.
-        extension.extend_from_slice(&codec_tag.to_be_bytes());
-        extension.extend_from_slice(&0u16.to_be_bytes());
-        extension.extend_from_slice(&[
-            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-        ]);
-    } else {
-        extension.extend_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
-        // dwChannelMask, zeroed for masks FFmpeg does not write at normal
-        // strictness.
-        extension.extend_from_slice(&mask.to_le_bytes());
-        // SubFormat GUID, built from the codec tag like riffenc.c.
-        extension.extend_from_slice(&u32::from(codec_tag).to_le_bytes());
-        extension.extend_from_slice(&0x0010_0000u32.to_le_bytes());
-        extension.extend_from_slice(&0xAA00_0080u32.to_le_bytes());
-        extension.extend_from_slice(&0x719B_3800u32.to_le_bytes());
-    }
-
-    WavFmt {
-        format_tag: WAVE_FORMAT_EXTENSIBLE,
-        extension: Some(extension),
-        ..base
+        channel_mask,
+        extensible,
     }
 }
 
@@ -334,6 +324,8 @@ struct WavMuxer {
     /// Raw payload of a `DISP` chunk (displayable text/artwork), re-emitted
     /// verbatim before the data chunk when set.
     disp: Option<Vec<u8>>,
+    /// Container metadata collected through `set_metadata`.
+    metadata: Metadata,
     /// Base WAV format tag (never 0xFFFE): decides whether a `fact` chunk is
     /// needed, like wavenc.c's `codec_tag != 0x01` check.
     codec_tag: u16,
@@ -347,9 +339,6 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
-    /// Raw payload of a `smpl` sampler chunk (loop points), re-emitted
-    /// verbatim before the data chunk when set.
-    smpl: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -367,12 +356,12 @@ impl WavMuxer {
             big_endian: false,
             fmt: None,
             disp: None,
+            metadata: Metadata::new(),
             codec_tag: 0,
             fact_pos: None,
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
-            smpl: None,
             options: Vec::new(),
         }
     }
@@ -402,7 +391,7 @@ impl Muxer for WavMuxer {
 
         let fmt = build_wav_fmt(params, codec_tag, bits_per_sample, big_endian);
         self.codec_tag = codec_tag;
-        self.fmt = Some(fmt.clone());
+        self.fmt = Some(fmt);
 
         // RIFX has no 64-bit size extension: the RF64 machinery is RIFF-only.
         if big_endian && self.rf64 != Rf64Mode::Never {
@@ -498,12 +487,24 @@ impl Muxer for WavMuxer {
             write_chunk(io, b"inst", inst)?;
         }
 
-        // Sampler chunk (loop points), captured from the input and kept
-        // verbatim. FFmpeg's WAV muxer has no equivalent, so this is an
-        // oxmpeg-only passthrough; it goes before data like other header
-        // chunks and never overlaps the RF64 auto-mode rewrite region.
-        if let Some(smpl) = &self.smpl {
-            write_chunk(io, b"smpl", smpl)?;
+        // Broadcast Wave Extension: re-emit the chunk captured by the
+        // demuxer verbatim (wavenc.c writes it after fmt/fact, before data).
+        if let Some(raw) = self.metadata.get(BEXT_RAW_KEY) {
+            let chunk = decode_hex(raw).ok_or(Error::InvalidData)?;
+            let size = chunk
+                .get(4..8)
+                .map(|b| {
+                    if self.big_endian {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    } else {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    }
+                })
+                .ok_or(Error::InvalidData)?;
+            if chunk.len() < 8 || &chunk[..4] != b"bext" || chunk.len() != 8 + size + (size & 1) {
+                return Err(Error::InvalidData);
+            }
+            io.write_bytes(&chunk)?;
         }
 
         // data chunk header
@@ -659,11 +660,7 @@ impl Muxer for WavMuxer {
             // is rejected rather than silently muxing garbage.
             self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
-        if key.eq_ignore_ascii_case(SMPL_KEY) {
-            // The demuxer stores the raw chunk payload as hex; anything else
-            // is rejected rather than silently muxing garbage.
-            self.smpl = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
-        }
+        self.metadata.set(key, value);
         Ok(())
     }
 

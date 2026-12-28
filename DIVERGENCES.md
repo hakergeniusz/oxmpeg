@@ -456,6 +456,21 @@ is removed (`fix/id3v2-chapter-end`).
 **Impact**: Chapters are now written identically to FFmpeg whether or not they
 carry an end time.
 
+## Matroska/WebM demuxer
+
+### Chapter language metadata
+
+**FFmpeg**: The Matroska demuxer parses `ChapLanguage` and `ChapCountry` as
+`EBML_NONE` and has no `ChapLanguageIETF` entry, so demuxed chapters carry no
+language metadata.
+
+**Oxmpeg**: The WebM demuxer stores `ChapLanguage` and `ChapLanguageIETF` on
+the chapter as `language` metadata, preferring the BCP 47 IETF tag when both
+are present.
+
+**Impact**: Chapters demuxed from MKV may expose a `language` metadata key that
+FFmpeg does not. Titles, times and IDs are unchanged.
+
 ## MJPEG/JPEG decoder (M1 scope, progressive added)
 
 ### Unsupported coding types
@@ -485,12 +500,12 @@ pixel format and chroma-upscales (`upscale_h`/`upscale_v` in
 transform 0) as planar RGB.
 
 **Oxmpeg**: Only power-of-two chroma subsampling relative to a maximally
-sampled first component is accepted; RGB component IDs are rejected.
+sampled first component is accepted; RGB component IDs are accepted.
 Chroma planes are kept subsampled for the standard formats, exactly like
 FFmpeg.
 
 **Impact**: Cameras writing non-standard sampling grids (e.g. 2x2 luma
-with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
+with 2x1 chroma) are rejected instead of upscaled. RGB component IDs and Adobe transform 0 are accepted as planar RGB. 4:1:1 and 4:4:0 use the
 repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
 variant in `PixelFormat`); the JPEG color range is still reported.
 
