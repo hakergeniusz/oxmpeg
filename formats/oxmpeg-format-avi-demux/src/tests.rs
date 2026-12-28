@@ -867,7 +867,6 @@ fn opendml_must_use_index_reads_by_index() {
 }
 
 mod seek_tests {
-    use super::*;
     use crate::Result;
     use oxmpeg_core::error::Error;
     use oxmpeg_format::demuxer::{Demuxer, SeekFlags};
