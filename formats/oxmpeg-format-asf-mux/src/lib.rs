@@ -835,12 +835,70 @@ impl AsfMuxer {
         })?;
         end_header(io, hpos)?;
 
-        // Header Extension Object (empty; no language list or aspect ratios).
-        let hpos = put_header(io, &ASF_HEAD1_GUID)?;
-        io.write_bytes(&ASF_HEAD2_GUID)?;
-        io.write_u16le(6)?; // reserved
-        io.write_u32le(0)?; // extension data length
-        end_header(io, hpos)?;
+        // Header Extension Object
+        if self.nb_languages > 0 {
+            // Language list
+            let hpos = put_header(io, &ff_asf_language_guid)?;
+            avio_wl16(io, self.nb_languages as u16);
+            for i in 0..self.nb_languages {
+                avio_w8(io, 6);
+                avio_put_str16le(io, &self.languages[i]);
+            }
+            end_header(io, hpos)?;
+        }
+
+        // Extended stream properties
+        for (n, stream) in self.header_streams.iter().enumerate() {
+            if stream.stream_language_index > 127 {
+                let es_pos = put_header(io, &ff_asf_extended_stream_properties_object)?;
+                avio_wl64(io, 0); // start time
+                avio_wl64(io, 0); // end time
+                avio_wl32(io, stream.codec_params.bit_rate); // data bitrate bps
+                avio_wl32(io, 5000); // buffer size ms
+                avio_wl32(io, 0); // initial buffer fullness
+                avio_wl32(io, stream.codec_params.bit_rate); // peak data bitrate
+                avio_wl32(io, 5000); // maximum buffer size ms
+                avio_wl32(io, 0); // max initial buffer fullness
+                avio_wl32(io, 0); // max object size
+                avio_wl32(io, ((!self.is_streamed && io.is_seekable()) << 1)); // flags
+                avio_wl16(io, n as u16 + 1); // stream number
+                avio_wl16(io, stream.stream_language_index); // language id index
+                avio_wl64(io, 0); // avg time per frame
+                avio_wl16(io, 0); // stream name count
+                avio_wl16(io, 0); // payload extension system count
+                end_header(io, es_pos)?;
+            }
+        }
+
+        // Aspect ratio
+        if self.video_aspect_ratio > 0 {
+            let hpos = put_header(io, &ff_asf_metadata_header)?;
+            avio_wl16(io, 2 * self.video_aspect_ratio);
+            for (n, stream) in self.header_streams.iter().enumerate() {
+                if stream.codec_params.media_type == MediaType::Video
+                    && stream.codec_params.sample_aspect_ratio.num > 0
+                    && stream.codec_params.sample_aspect_ratio.den > 0 {
+                    // AspectRatioX
+                    avio_wl16(io, 0);
+                    avio_wl16(io, n as u16 + 1);
+                    avio_wl16(io, 26); // name_len
+                    avio_wl16(io, 3); // value_type
+                    avio_wl32(io, 4); // value_len
+                    avio_put_str16le(io, "AspectRatioX");
+                    avio_wl32(io, stream.codec_params.sample_aspect_ratio.num);
+                    avio_wl16(io, 0);
+                    // AspectRatioY
+                    avio_wl16(io, 0);
+                    avio_wl16(io, n as u16 + 1);
+                    avio_wl16(io, 26); // name_len
+                    avio_wl16(io, 3); // value_type
+                    avio_wl32(io, 4); // value_len
+                    avio_put_str16le(io, "AspectRatioY");
+                    avio_wl32(io, stream.codec_params.sample_aspect_ratio.den);
+                }
+            }
+            end_header(io, hpos)?;
+        }
 
         if has_title {
             write_content_description(io, &self.metadata)?;
