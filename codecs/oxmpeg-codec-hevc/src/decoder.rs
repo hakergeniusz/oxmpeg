@@ -1789,14 +1789,10 @@ impl CtuDecoder<'_, '_> {
         if self.intra_split && trafo_depth == 1 {
             let i = (blk_idx & 3) as usize;
             self.intra.mode = self.intra.modes[i];
-            self.intra.mode_c = if self.sps.chroma_format_idc == 3 {
-                self.intra.modes_c[i]
-            } else {
-                self.intra.modes_c[0]
-            };
-        } else if !self.intra_split {
+            self.intra.mode_c = self.intra.chroma_modes[i];
+        } else {
             self.intra.mode = self.intra.modes[0];
-            self.intra.mode_c = self.intra.modes_c[0];
+            self.intra.mode_c = self.intra.chroma_modes[0];
         }
 
         let split = if log2_trafo_size <= self.sps.log2_max_trafo_size
