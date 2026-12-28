@@ -1325,7 +1325,11 @@ pub const COEFF_ABS_LEVEL_TRANSITION: [[u8; 8]; 2] =
 
 #[cfg(test)]
 mod tests {
-    use super::init_cabac_states;
+    use super::{
+        LAST_COEFF_FLAG_FIELD_OFFSET, LAST_COEFF_FLAG_OFFSET, SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET,
+        SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET_8X8, SIGNIFICANT_COEFF_FLAG_OFFSET,
+        SIGNIFICANT_COEFF_FLAG_OFFSET_8X8, init_cabac_states,
+    };
 
     /// FNV-1a 32-bit hash, used to pin all 1024 init states per grid cell.
     fn fnv1a(bytes: &[u8]) -> u32 {
@@ -1398,5 +1402,83 @@ mod tests {
             assert_eq!(state[..16], prefix, "first 16 states differ: {ctx}");
             assert_eq!(fnv1a(&state), checksum, "state checksum differs: {ctx}");
         }
+    }
+
+    // Regression tests: pin the MBAFF field-mode significance-map and
+    // last-coeff context offset tables to FFmpeg's ground truth.
+    //
+    // FFmpeg selects them by `significant_coeff_flag_offset[MB_FIELD(sl)][cat]`
+    // / `last_coeff_flag_offset[MB_FIELD(sl)][cat]` where `MB_FIELD(sl) =
+    // mb_field_decoding_flag` (h264_cabac.c:1597-1633, :1661-1664), so index [0]
+    // is frame mode and index [1] is field mode. The selection in
+    // `decode_cabac_residual` uses `mb_field` (== `mb_field_decoding_flag`) as
+    // that index, so a PAFF field picture (`mb_field = 1`, `frame_mbaff = 0`)
+    // correctly uses the field table — do not gate on `frame_mbaff`.
+
+    #[test]
+    fn mbaff_significant_coeff_flag_offset_matches_ffmpeg() {
+        // FFmpeg significant_coeff_flag_offset[0][14] (frame mode, h264_cabac.c:1597)
+        const FF_FRAME: [u16; 14] = [
+            105, 120, 134, 149, 152, 402, 484, 499, 513, 660, 528, 543, 557, 718,
+        ];
+        assert_eq!(
+            SIGNIFICANT_COEFF_FLAG_OFFSET, FF_FRAME,
+            "frame significant_coeff_flag_offset table diverged from FFmpeg offset[0]"
+        );
+
+        // FFmpeg significant_coeff_flag_offset[1][14] (field mode / MBAFF, h264_cabac.c:1599)
+        const FF_FIELD: [u16; 14] = [
+            277, 292, 306, 321, 324, 436, 776, 791, 805, 675, 820, 835, 849, 733,
+        ];
+        assert_eq!(
+            SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET, FF_FIELD,
+            "field significant_coeff_flag_offset table diverged from FFmpeg offset[1]"
+        );
+    }
+
+    #[test]
+    fn mbaff_last_coeff_flag_offset_matches_ffmpeg() {
+        // FFmpeg last_coeff_flag_offset[0][14] (frame mode, h264_cabac.c:1601)
+        const FF_FRAME: [u16; 14] = [
+            166, 181, 195, 210, 213, 417, 572, 587, 601, 690, 616, 631, 645, 748,
+        ];
+        assert_eq!(
+            LAST_COEFF_FLAG_OFFSET, FF_FRAME,
+            "frame last_coeff_flag_offset table diverged from FFmpeg offset[0]"
+        );
+
+        // FFmpeg last_coeff_flag_offset[1][14] (field mode / MBAFF, h264_cabac.c:1603)
+        const FF_FIELD: [u16; 14] = [
+            338, 353, 367, 382, 385, 451, 864, 879, 893, 699, 908, 923, 937, 757,
+        ];
+        assert_eq!(
+            LAST_COEFF_FLAG_FIELD_OFFSET, FF_FIELD,
+            "field last_coeff_flag_offset table diverged from FFmpeg offset[1]"
+        );
+    }
+
+    #[test]
+    fn mbaff_significant_coeff_flag_offset_8x8_matches_ffmpeg() {
+        // FFmpeg significant_coeff_flag_offset_8x8[0][63] (frame mode, h264_cabac.c:1608)
+        const FF_FRAME: [u8; 63] = [
+            0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10,
+            9, 8, 7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14,
+            10, 9, 11, 12, 13, 11, 14, 10, 12,
+        ];
+        assert_eq!(
+            SIGNIFICANT_COEFF_FLAG_OFFSET_8X8, FF_FRAME,
+            "frame significant_coeff_flag_offset_8x8 table diverged from FFmpeg offset_8x8[0]"
+        );
+
+        // FFmpeg significant_coeff_flag_offset_8x8[1][63] (field mode / MBAFF, h264_cabac.c:1613)
+        const FF_FIELD: [u8; 63] = [
+            0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10,
+            10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10,
+            8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14,
+        ];
+        assert_eq!(
+            SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET_8X8, FF_FIELD,
+            "field significant_coeff_flag_offset_8x8 table diverged from FFmpeg offset_8x8[1]"
+        );
     }
 }
