@@ -1,9 +1,9 @@
 use super::*;
-use oxmpeg_format::demuxer::SeekFlags;
-use oxmpeg_format::io::{BufferedIo, IoContext, Interrupt};
-use std::sync::{Arc, Mutex};
-use std::io::SeekFrom;
 use oxmpeg_core::error::Error;
+use oxmpeg_format::demuxer::SeekFlags;
+use oxmpeg_format::io::{BufferedIo, Interrupt, IoContext};
+use std::io::SeekFrom;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct MockSeekState {

@@ -1712,13 +1712,14 @@ impl Demuxer for AviDemuxer {
             return Err(Error::InvalidData);
         }
 
-        let ast = &mut self.streams_state[stream_index as usize];
+        let ast = &mut self.streams_state[stream_index];
 
         // Scale timestamp by sample size, matching FFmpeg's avi_read_seek
         let adjusted_ts = timestamp * i64::max(1, ast.sample_size as i64);
 
         // Binary search for the index entry with the given timestamp
-        let idx = index_search_timestamp(&ast.index, adjusted_ts, flags.contains(SeekFlags::BACKWARD));
+        let idx =
+            index_search_timestamp(&ast.index, adjusted_ts, flags.contains(SeekFlags::BACKWARD));
         if idx < 0 {
             return Err(Error::InvalidData);
         }
