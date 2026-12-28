@@ -1041,3 +1041,160 @@ fn find_program(name: &str) -> Option<String> {
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if path.is_empty() { None } else { Some(path) }
 }
+
+// ---------------------------------------------------------------------------
+// Cover art (attached pictures)
+// ---------------------------------------------------------------------------
+
+/// A JPEG-looking payload; the muxer stores it verbatim and never decodes it.
+fn fake_jpeg() -> Vec<u8> {
+    vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+    ]
+}
+
+fn cover_stream() -> Stream {
+    let mut params = CodecParameters::new(CodecId::Mjpeg, MediaType::Video);
+    params.time_base = Rational::new(1, 90_000);
+    let mut stream = Stream::new(1, params);
+    stream.disposition = oxmpeg_core::disposition::Disposition::ATTACHED_PIC;
+    stream
+}
+
+/// Payload of the first box named `name`, or `None`.
+fn box_payload<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let pos = data.windows(4).position(|w| w == name)?;
+    let start = pos.checked_sub(4)?;
+    let size = u32::from_be_bytes(data[start..pos].try_into().unwrap()) as usize;
+    if start + size > data.len() || size < 8 {
+        return None;
+    }
+    Some(&data[pos + 4..start + size])
+}
+
+#[test]
+fn cover_art_covr_roundtrip() {
+    let tmp = TempDir::new("mp4_cover_art");
+    let path = tmp.path("oxmpeg_mp4_cover.mp4");
+    let cover = fake_jpeg();
+    let mut out = OutputContext::create(
+        &path,
+        "mp4",
+        &[video_stream(CodecId::H264, &avcc()), cover_stream()],
+    )
+    .unwrap();
+    let mut pkt = Packet::from_slice(&[0x11u8; 80]);
+    pkt.stream_index = 0;
+    pkt.pts = 0;
+    pkt.dts = 0;
+    pkt.duration = 1;
+    pkt.flags = PacketFlags::KEY;
+    out.write_packet(&pkt).unwrap();
+    let mut pkt = Packet::from_slice(&cover);
+    pkt.stream_index = 1;
+    pkt.flags = PacketFlags::KEY;
+    out.write_packet(&pkt).unwrap();
+    out.finish().unwrap();
+
+    let data = std::fs::read(&path).unwrap();
+    // The cover track never gets a trak of its own.
+    assert_eq!(
+        data.windows(4).filter(|w| *w == b"trak").count(),
+        1,
+        "cover track must not add a trak"
+    );
+    let covr = box_payload(&data, b"covr").expect("covr atom");
+    let data_box = box_payload(covr, b"data").expect("covr data box");
+    assert_eq!(
+        u32::from_be_bytes(data_box[..4].try_into().unwrap()),
+        0xd,
+        "JPEG cover data type"
+    );
+    assert_eq!(
+        &data_box[8..],
+        &cover[..],
+        "covr stores the picture verbatim"
+    );
+
+    // Demux with oxmpeg's own MP4 demuxer: the cover becomes stream 1 with
+    // the attached-picture disposition and is delivered as a packet.
+    let mut demuxer = oxmpeg_format_mp4::demuxer::Mp4Demuxer::new();
+    let io = FileIo::open(&path).unwrap();
+    let mut io = BufferedIo::new(Box::new(io));
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams.len(), 2);
+    assert!(header.streams[1].is_attached_pic());
+    assert_eq!(header.streams[1].codec_params.codec_id, CodecId::Mjpeg);
+
+    let pkt = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(pkt.stream_index, 1);
+    assert_eq!(pkt.data.data(), &cover[..]);
+    assert!(pkt.flags.contains(PacketFlags::KEY));
+    // Then the regular video sample.
+    let pkt = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(pkt.stream_index, 0);
+
+    // ffprobe agrees the stream is cover art, when available.
+    if let Some(ffprobe) = find_program("ffprobe") {
+        let probe = std::process::Command::new(ffprobe)
+            .args(["-v", "error", "-show_streams", "-of", "json", &path])
+            .output()
+            .expect("run ffprobe");
+        assert!(probe.status.success(), "ffprobe failed");
+        let text = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            text.contains("\"attached_pic\": 1"),
+            "ffprobe must report attached_pic: {text}"
+        );
+    }
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn cover_stream_without_picture_keeps_output_identical() {
+    let tmp = TempDir::new("mp4_cover_empty");
+    let plain_path = tmp.path("plain.mp4");
+    let with_cover_path = tmp.path("with_cover.mp4");
+
+    let payloads: Vec<Vec<u8>> = (0..3usize)
+        .map(|i| vec![0x40u8 + i as u8; 50 + i * 9])
+        .collect();
+    let mux = |path: &str, cover: Option<Stream>| {
+        let mut streams = vec![video_stream(CodecId::H264, &avcc())];
+        streams.extend(cover);
+        let mut out = OutputContext::create(path, "mp4", &streams).unwrap();
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut pkt = Packet::from_slice(payload);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64;
+            pkt.dts = i as i64;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            out.write_packet(&pkt).unwrap();
+        }
+        out.finish().unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let plain = mux(&plain_path, None);
+    let with_cover = mux(&with_cover_path, Some(cover_stream()));
+    assert_eq!(
+        plain, with_cover,
+        "an attached-pic stream with no picture must not change the output"
+    );
+
+    // A plain output carries no iTunes metadata boxes.
+    for name in [b"udta", b"meta", b"covr"] {
+        assert!(
+            !has_box(&plain, name),
+            "unexpected {} box in a cover-less file",
+            String::from_utf8_lossy(name)
+        );
+    }
+
+    std::fs::remove_file(&plain_path).ok();
+    std::fs::remove_file(&with_cover_path).ok();
+}
