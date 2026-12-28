@@ -262,6 +262,10 @@ fn validate_asc(extradata: &[u8]) -> Result<()> {
         // More entries than ff_mpeg4audio_channels[].
         return Err(Error::InvalidData);
     }
+    // Ensure we did not read past the end of the extradata.
+    if gb.bits_count() > extradata.len() * 8 {
+        return Err(Error::InvalidData);
+    }
 
     // The SBR/PS branch re-reads the object type after the extension sampling
     // frequency; keep the same condition as ff_mpeg4audio_get_config_gb().
@@ -269,7 +273,13 @@ fn validate_asc(extradata: &[u8]) -> Result<()> {
         object_type == 29 && !((gb.show_bits(3) & 0x03 != 0) && (gb.show_bits(9) & 0x3f == 0));
     if object_type == 5 || ps_condition {
         let _ext_sample_rate = get_sample_rate(&mut gb);
+        if gb.bits_count() > extradata.len() * 8 {
+            return Err(Error::InvalidData);
+        }
         object_type = get_object_type(&mut gb);
+        if gb.bits_count() > extradata.len() * 8 {
+            return Err(Error::InvalidData);
+        }
         if object_type == 22 {
             // AOT_ER_BSAC
             let _ext_chan_config = gb.get_bits(4);
@@ -845,5 +855,24 @@ mod tests {
         assert!(filter.flush().unwrap().is_empty());
         // FFmpeg has no flush callback: no NEW_EXTRADATA on later packets.
         assert!(new_extradata(&filter.filter(&pkt).unwrap()).is_none());
+    }
+
+    #[test]
+    fn validate_asc_rejects_truncated_extradata() {
+        // A single byte should be rejected as truncated AudioSpecificConfig.
+        assert_eq!(
+            validate_asc(&[0x12]).err(),
+            Some(Error::InvalidData)
+        );
+        // Two bytes with chan_config = 15 is invalid.
+        assert_eq!(
+            validate_asc(&[0x12, 0x78]).err(),
+            Some(Error::InvalidData)
+        );
+        // Valid LC config should still pass.
+        assert_eq!(
+            validate_asc(&[0x12, 0x10]).err(),
+            None
+        );
     }
 }
