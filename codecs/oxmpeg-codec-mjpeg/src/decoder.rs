@@ -1279,7 +1279,7 @@ impl MjpegDecoder {
                         0xDA => {
                             let (scans, prog) = self.decode_sos_header(payload)?;
                             let mut reader = EntropyReader::new(data, pos + seglen);
-                            if self.sof.ok_or(PErr::Invalid)?.progressive && prog.ss > 0 {
+                            if self.sof.ok_or(PErr::Invalid)?.progressive {
                                 // FFmpeg mjpeg_decode_scan_progressive_ac.
                                 if prog.se < prog.ss || prog.se > 63 {
                                     return invalid();
