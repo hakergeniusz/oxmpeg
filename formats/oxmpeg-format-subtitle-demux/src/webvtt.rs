@@ -22,12 +22,16 @@ use crate::text::{chunks, decode_file, has_extension, parse_vtt_timestamp, read_
 /// WebVTT demuxer, a port of FFmpeg's `WebVTTContext`.
 pub struct WebVttDemuxer {
     queue: SubtitleQueue,
+    /// `STYLE` block contents, exposed as `webvtt_style` stream metadata so
+    /// a WebVTT to WebVTT remux keeps the styling. FFmpeg drops them.
+    styles: Vec<String>,
 }
 
 impl WebVttDemuxer {
     pub fn new() -> Self {
         Self {
             queue: SubtitleQueue::from_events(Vec::new(), false),
+            styles: Vec::new(),
         }
     }
 
@@ -56,7 +60,16 @@ impl WebVttDemuxer {
             {
                 continue;
             }
-            if cue.starts_with("STYLE") || cue.starts_with("REGION") || cue.starts_with("NOTE") {
+            if cue.starts_with("STYLE") {
+                // Keep the CSS after the "STYLE" keyword line.
+                if let Some(style) = cue.split_once('\n').map(|(_, rest)| rest.trim())
+                    && !style.is_empty()
+                {
+                    self.styles.push(style.to_string());
+                }
+                continue;
+            }
+            if cue.starts_with("REGION") || cue.starts_with("NOTE") {
                 continue;
             }
 
@@ -159,6 +172,11 @@ impl Demuxer for WebVttDemuxer {
         let params = CodecParameters::new(CodecId::SubWebvtt, MediaType::Subtitle);
         let mut stream = Stream::new(0, params);
         stream.time_base = MS_TIME_BASE;
+        if !self.styles.is_empty() {
+            stream
+                .metadata
+                .set("webvtt_style", self.styles.join("\n\n"));
+        }
 
         Ok(DemuxerHeader {
             streams: vec![stream],
@@ -329,12 +347,16 @@ mod tests {
     }
 
     #[test]
-    fn style_region_and_header_chunks_are_skipped() {
+    fn style_blocks_become_metadata_and_region_chunks_are_skipped() {
         let data = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
                      REGION\nid:r1\n\n00:01.000 --> 00:02.000\nx\n";
-        let (_, packets) = demux(data);
+        let (streams, packets) = demux(data);
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(
+            streams[0].metadata.get("webvtt_style"),
+            Some("::cue { color: red }")
+        );
     }
 
     #[test]
