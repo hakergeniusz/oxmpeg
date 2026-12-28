@@ -15,6 +15,7 @@ oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 md-5 = "0.10.6"
