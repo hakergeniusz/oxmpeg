@@ -1,6 +1,7 @@
 use bitflags::bitflags;
 
 use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::disposition::Disposition;
 use oxmpeg_core::error::Result;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
@@ -69,6 +70,9 @@ pub struct Stream {
     /// Sample aspect ratio (FFmpeg's `AVStream::sample_aspect_ratio`).
     /// `0/1` means unknown, matching FFmpeg's default.
     pub sample_aspect_ratio: Rational,
+    /// Stream disposition flags (FFmpeg's `AVStream::disposition`), e.g.
+    /// [`Disposition::ATTACHED_PIC`] for cover art.
+    pub disposition: Disposition,
 }
 
 impl Stream {
@@ -82,7 +86,14 @@ impl Stream {
             metadata: Metadata::new(),
             discard: Discard::Default,
             sample_aspect_ratio: Rational::new(0, 1),
+            disposition: Disposition::empty(),
         }
+    }
+
+    /// Whether this stream carries cover art: a still picture attached to
+    /// the file rather than timed video (FFmpeg's attached-picture check).
+    pub fn is_attached_pic(&self) -> bool {
+        self.disposition.contains(Disposition::ATTACHED_PIC)
     }
 }
 

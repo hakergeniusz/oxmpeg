@@ -733,6 +733,8 @@ impl Demuxer for CafDemuxer {
         let mut nb_frames = 0i64;
         if let Some(pakt) = self.pakt {
             nb_frames = pakt.valid_frames + i64::from(pakt.priming) + i64::from(pakt.remainder);
+            // Mirror FFmpeg: st->codecpar->initial_padding = priming.
+            params.initial_padding = pakt.priming;
             // Mirror FFmpeg: set Opus pre-skip from priming once known.
             if params.codec_id == CodecId::Opus && params.extradata.len() == 19 {
                 if pakt.priming > u16::MAX as u32 {
@@ -1665,5 +1667,62 @@ mod tests {
         let p = &header.streams[0].codec_params;
         assert_eq!(p.codec_id, CodecId::Aac);
         assert_eq!(p.extradata, vec![0x12, 0x10]);
+    }
+
+    #[test]
+    fn pakt_priming_and_remainder_set_initial_padding_and_duration() {
+        // FFmpeg read_pakt_chunk():
+        //   st->codecpar->initial_padding = priming;
+        //   st->nb_frames = valid_frames + priming + remainder;
+        //   st->duration = frames_per_packet * num_packets - priming - remainder;
+        let bytes_per_packet = 4096u32;
+        let frames_per_packet = 1024u32;
+        let priming = 512u32;
+        let remainder = 256u32;
+        let num_packets = 3i64;
+        let caf = make_caf(
+            bytes_per_packet,
+            frames_per_packet,
+            priming,
+            remainder,
+            num_packets,
+        );
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        let stream = &header.streams[0];
+        assert_eq!(stream.codec_params.initial_padding, priming);
+        assert_eq!(
+            stream.duration,
+            i64::from(frames_per_packet) * num_packets - i64::from(priming) - i64::from(remainder)
+        );
+        // valid_frames + priming + remainder == frames_per_packet * num_packets.
+        assert_eq!(stream.nb_frames, i64::from(frames_per_packet) * num_packets);
+    }
+
+    #[test]
+    fn pakt_zero_priming_and_remainder_duration_matches_packet_count() {
+        // With no priming/remainder the duration is the full packet table.
+        let bytes_per_packet = 4096u32;
+        let frames_per_packet = 1024u32;
+        let num_packets = 3i64;
+        let caf = make_caf(bytes_per_packet, frames_per_packet, 0, 0, num_packets);
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        let stream = &header.streams[0];
+        assert_eq!(stream.codec_params.initial_padding, 0);
+        assert_eq!(stream.duration, i64::from(frames_per_packet) * num_packets);
+        assert_eq!(stream.nb_frames, i64::from(frames_per_packet) * num_packets);
     }
 }
