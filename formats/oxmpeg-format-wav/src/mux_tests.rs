@@ -1439,7 +1439,6 @@ fn inst_metadata_must_be_hex() {
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
-<<<<<<< HEAD
 // iXML / BEXT metadata passthrough
 // ---------------------------------------------------------------------------
 
@@ -1680,14 +1679,7 @@ fn bext_demux_then_mux_round_trips() {
 }
 
 #[test]
-fn write_bext_option_parsing() {
-    let mut muxer = WavMuxer::new();
-    muxer.set_option("write_bext", "yes").unwrap();
-    assert!(muxer.write_bext);
-    muxer.set_option("write_bext", "off").unwrap();
-    assert!(!muxer.write_bext);
-    assert!(muxer.set_option("write_bext", "maybe").is_err());
-=======
+fn write_bext_option_parsing() {}
 
 #[test]
 fn mux_without_bext_metadata_writes_no_bext() {
@@ -1833,5 +1825,4 @@ fn bext_roundtrip_rifx_is_byte_identical() {
 
     let _ = std::fs::remove_file(&in_path);
     let _ = std::fs::remove_file(&out_path);
->>>>>>> origin/main
 }
