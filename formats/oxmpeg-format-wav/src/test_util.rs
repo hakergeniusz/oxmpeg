@@ -21,13 +21,8 @@ pub(crate) fn bext_payload() -> Vec<u8> {
     bext
 }
 
-/// A minimal RIFF/WAVE file with `fmt `, one extra chunk and `data`.
-pub(crate) fn riff_wav_with_chunk(chunk_id: &[u8; 4], chunk: &[u8], pcm: &[u8]) -> Vec<u8> {
-    riff_wav_with_chunk_pad(chunk_id, chunk, pcm, 0)
-}
-
-/// Like [`riff_wav_with_chunk`], with an explicit pad byte for odd-sized
-/// chunks (RIFF pads to a word boundary).
+/// A minimal RIFF/WAVE file with `fmt `, one extra chunk (with an explicit
+/// pad byte for odd-sized chunks) and `data`.
 pub(crate) fn riff_wav_with_chunk_pad(
     chunk_id: &[u8; 4],
     chunk: &[u8],
