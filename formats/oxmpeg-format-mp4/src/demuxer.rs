@@ -3430,6 +3430,8 @@ mod tests {
             sample_sizes: &sizes,
             chunk_offsets: &chunks,
             sync_samples: &[],
+            stss_present: false,
+            partial_sync_samples: &[],
             ctts: &ctts,
             sdtp: &[],
         });
