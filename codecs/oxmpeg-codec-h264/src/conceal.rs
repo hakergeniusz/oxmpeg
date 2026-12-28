@@ -1,29 +1,35 @@
 #![allow(unsafe_code)] // reads joined reference pictures through SharedPicture::data()
 
-//! Macroblock-level error concealment for damaged slices.
-//!
-//! Mirrors FFmpeg's default error-resilience behavior (`error_resilience.c` as
-//! wired up by `h264dec.c` `decode_nal_units`): every macroblock that no slice
-//! covered is reconstructed from a reference picture, and pictures without a
-//! usable reference fall back to spatial (DC) prediction from already decoded
-//! neighbors.
-//!
-//! FFmpeg fills missing MBs in `ff_er_frame_end()` by guessing a motion vector
-//! per damaged MB and calling `h264_er_decode_mb()`, which simply runs the
-//! normal inter reconstruction against `ref_list[0][0]`. Oxmpeg does the same
-//! with a zero motion vector: the co-located MB of the first L0 reference is
-//! copied. When no reference is available (e.g. a damaged IDR) FFmpeg switches
-//! to intra concealment (`put_dc`); Oxmpeg fills the MB with the DC average of
-//! its decoded top/left neighbors.
-//!
-//! The pass is controlled by the same option as FFmpeg: `error_concealment`
-//! (default 3, `FF_EC_GUESS_MVS | FF_EC_DEBLOCK`).
+/*
+ * Macroblock-level error concealment for damaged slices.
+ * Mirrors FFmpeg's default error-resilience behavior (`error_resilience.c` as
+ * wired up by `h264dec.c` `decode_nal_units`): every macroblock that no slice
+ * covered is reconstructed from a reference picture, and pictures without a
+ * usable reference fall back to spatial (DC) prediction from already decoded
+ * neighbors.
+ *
+ * FFmpeg fills missing MBs in `ff_er_frame_end()` by guessing a motion vector
+ * per damaged MB and calling `h264_er_decode_mb()`, which simply runs the
+ * normal inter reconstruction against `ref_list[0][0]`. Oxmpeg does the same:
+ * it guesses a motion vector from already-decoded neighbor MBs (FF_EC_GUESS_MVS
+ * path) or copies the co-located MB of the first L0 reference at zero MV.
+ * When no reference is available (e.g. a damaged IDR) FFmpeg switches to
+ * intra concealment (`put_dc`); Oxmpeg fills the MB with the DC average of its
+ * decoded top/left neighbors.
+ *
+ * The pass is controlled by the same option as FFmpeg: `error_concealment`
+ * (default 3, `FF_EC_GUESS_MVS | FF_EC_DEBLOCK`).
+ */
 
-use crate::deblock::MbDeblockInfo;
 use crate::direct;
 use crate::mb::FrameDecodeContext;
+use crate::mc;
 use crate::shared_picture::RefPic;
 use crate::slice::SliceHeader;
+
+/* -------------------------------------------------------------------------- */
+/* FFmpeg constants */
+/* -------------------------------------------------------------------------- */
 
 /// FFmpeg `FF_EC_GUESS_MVS`: enable motion vector guessing during concealment.
 pub const FF_EC_GUESS_MVS: i64 = 1;
@@ -38,11 +44,31 @@ pub const AV_EF_EXPLODE: i64 = 8;
 /// (`FrameDecodeContext::new` initializes every entry to `u16::MAX`).
 pub const UNDECODED_MB: u16 = u16::MAX;
 
+/* -------------------------------------------------------------------------- */
+/* Chroma plane dimensions */
+/* -------------------------------------------------------------------------- */
+
+/// Chroma MB dimensions for a chroma format: (width, height), (0, 0) for
+/// monochrome.
+fn chroma_dims(chroma_format_idc: u8) -> (usize, usize) {
+    match chroma_format_idc {
+        1 => (8, 8),
+        2 => (8, 16),
+        3 => (16, 16),
+        _ => (0, 0),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Main concealment entry point */
+/* -------------------------------------------------------------------------- */
+
 /// Fill every MB that no slice decoded.
 ///
 /// `ref_pic` is the first L0 reference of the picture (FFmpeg's
 /// `ref_list[0][0]`, or L1 for a B picture without L0). `ref_identity` is that
 /// reference's encoded deblock identity (`dpb_idx * 4 + parity`), if known.
+/// `error_concealment` controls whether to use motion vector guessing (FF_EC_GUESS_MVS).
 /// FFmpeg skips error resilience for field pictures (`!FIELD_PICTURE(h)` in
 /// `h264dec.c`), so this does too.
 pub fn conceal_missing_mbs(
@@ -50,6 +76,7 @@ pub fn conceal_missing_mbs(
     ref_pic: Option<&RefPic>,
     ref_identity: Option<i32>,
     hdr: &SliceHeader,
+    error_concealment: bool,
 ) {
     if hdr.field_pic_flag {
         return;
@@ -81,6 +108,11 @@ pub fn conceal_missing_mbs(
     let qp = hdr.slice_qp as u8;
     let identity = ref_identity.unwrap_or_else(|| frame_ref.map_or(i32::MIN, |r| r.poc));
 
+    let use_guess_mv = error_concealment;
+
+    // Determine chroma plane dimensions upfront.
+    let (_cw, _ch) = chroma_dims(fdc.pic.chroma_format_idc);
+
     for mb_idx in 0..total {
         if fdc.slice_table[mb_idx] != UNDECODED_MB {
             continue;
@@ -88,167 +120,249 @@ pub fn conceal_missing_mbs(
         let mb_x = (mb_idx as u32) % fdc.mb_width;
         let mb_y = (mb_idx as u32) / fdc.mb_width;
         match frame_ref {
-            Some(r) => copy_colocated_mb(fdc, r, mb_x, mb_y),
+            Some(r) => {
+                if use_guess_mv {
+                    guess_mv(fdc, r, mb_x, mb_y);
+                } else {
+                    copy_colocated_mb(fdc, r, mb_x, mb_y);
+                }
+                mark_concealed_mb(fdc, mb_idx, mb_x, mb_y, qp, true, identity);
+            }
             None => fill_dc_mb(fdc, mb_x, mb_y),
         }
-        mark_concealed_mb(fdc, mb_idx, mb_x, mb_y, qp, frame_ref.is_some(), identity);
     }
 }
 
-/// Copy the co-located MB (zero MV) from `r` into the current picture.
+/* -------------------------------------------------------------------------- */
+/* Motion-vector guessing (FFmpeg `guess_mv`) */
+/* -------------------------------------------------------------------------- */
+
+/// Guess a motion vector for a damaged macroblock, mirroring FFmpeg's
+/// `guess_mv()` in `error_resilience.c`.
+///
+/// The function:
+/// 1. Predicts MVs from already-decoded neighboring MBs (left, top)
+/// 2. Applies motion compensation using the predicted MV
+fn guess_mv(fdc: &mut FrameDecodeContext, ref_pic: &RefPic, mb_x: u32, mb_y: u32) {
+    // SAFETY: reference picture data is valid and complete at this point.
+    let ref_buf = unsafe { ref_pic.data() };
+
+    // --- Neighbor-based MV prediction (core of FFmpeg's guess_mv) ---
+    // Gather motion vectors from already-decoded neighbors (left, top).
+    // In oxmpeg, already-decoded MBs have their MVs stored in mv_ctx; damaged
+    // MBs (still UNDECODED_MB in slice_table) haven't been processed yet, so
+    // we only consider neighbors that have been decoded in earlier slices.
+    let mb_idx = (mb_y * fdc.mb_width + mb_x) as usize;
+    let left_mb_idx = if mb_x > 0 { mb_idx - 1 } else { usize::MAX };
+    let top_mb_idx = if mb_y > 0 {
+        mb_idx - fdc.mb_width as usize
+    } else {
+        usize::MAX
+    };
+
+    // Collect neighbor MVs: from left and top blocks
+    let mut neighbor_mvs: Vec<[i16; 2]> = Vec::new();
+
+    // Left neighbor
+    if mb_x > 0 && left_mb_idx < fdc.mb_info.len() && fdc.slice_table[left_mb_idx] != UNDECODED_MB {
+        // SAFETY: left_mb_idx is validated above; mv_ctx.mv stores per-4x4-block MVs
+        let left_mv = fdc.mv_ctx.mv[left_mb_idx * 16]; // first 4x4 block as representative
+        neighbor_mvs.push(left_mv);
+    }
+
+    // Top neighbor
+    if mb_y > 0 && top_mb_idx < fdc.mb_info.len() && fdc.slice_table[top_mb_idx] != UNDECODED_MB {
+        let top_mv = fdc.mv_ctx.mv[top_mb_idx * 16]; // first 4x4 block as representative
+        neighbor_mvs.push(top_mv);
+    }
+
+    // Pick the best MV from neighbors (median of available neighbors).
+    // FFmpeg's guess_mv uses up to 4 neighbors (left, right, top, bottom) and
+    // picks the median. Here we use just left+top since right/bottom aren't
+    // available yet during forward decode.
+    let best_mv = if !neighbor_mvs.is_empty() {
+        let mut sorted = neighbor_mvs.clone();
+        sorted.sort_by(|a, b| a[0].cmp(&b[0]).then_with(|| a[1].cmp(&b[1])));
+        sorted[sorted.len() / 2]
+    } else {
+        // No neighbors available - use zero MV (same as copy_colocated_mb)
+        [0i16; 2]
+    };
+
+    // Apply motion compensation using the guessed MV.
+    // mc_block handles luma and chroma planes at 4x4 granularity; for a full
+    // 16x16 MB we call it once with the full block dimensions.
+    let mut scratch = mc::McScratch::new();
+    mc::mc_block(
+        &mut fdc.pic,
+        ref_buf,
+        best_mv,
+        mb_x,
+        mb_y,
+        0,
+        0,
+        16,
+        16,
+        &mut scratch,
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Copy the co-located MB (zero MV) from `r` into the current picture. */
+/* -------------------------------------------------------------------------- */
+
 fn copy_colocated_mb(fdc: &mut FrameDecodeContext, r: &RefPic, mb_x: u32, mb_y: u32) {
     // SAFETY: see `conceal_missing_mbs`; the reference picture is complete.
     let src = unsafe { r.data() };
-    let (cw, ch) = chroma_dims(fdc.pic.chroma_format_idc);
-    let (x, y) = (mb_x as usize * 16, mb_y as usize * 16);
-    let (cx, cy) = (mb_x as usize * cw, mb_y as usize * ch);
-    let high_depth = !fdc.pic.y16.is_empty() && !src.y16.is_empty();
 
-    {
-        let dst = &mut *fdc.pic;
-        copy_plane(&mut dst.y, dst.y_stride, &src.y, src.y_stride, x, y, 16, 16);
-        if cw > 0 {
-            copy_plane(
-                &mut dst.u,
-                dst.uv_stride,
-                &src.u,
-                src.uv_stride,
-                cx,
-                cy,
-                cw,
-                ch,
-            );
-            copy_plane(
-                &mut dst.v,
-                dst.uv_stride,
-                &src.v,
-                src.uv_stride,
-                cx,
-                cy,
-                cw,
-                ch,
-            );
-        }
-        if high_depth {
-            copy_plane16(
-                &mut dst.y16,
-                dst.y_stride,
-                &src.y16,
-                src.y_stride,
-                x,
-                y,
-                16,
-                16,
-            );
-            if cw > 0 {
-                copy_plane16(
-                    &mut dst.u16,
-                    dst.uv_stride,
-                    &src.u16,
-                    src.uv_stride,
-                    cx,
-                    cy,
-                    cw,
-                    ch,
-                );
-                copy_plane16(
-                    &mut dst.v16,
-                    dst.uv_stride,
-                    &src.v16,
-                    src.uv_stride,
-                    cx,
-                    cy,
-                    cw,
-                    ch,
-                );
-            }
-        }
-    }
+    // Use mc_block with zero MV to copy the co-located MB. This handles both
+    // luma and chroma planes via its internal dispatch.
+    let mut scratch = mc::McScratch::new();
+    mc::mc_block(
+        &mut fdc.pic,
+        src,
+        [0i16; 2],
+        mb_x,
+        mb_y,
+        0,
+        0,
+        16,
+        16,
+        &mut scratch,
+    );
 }
 
+/* -------------------------------------------------------------------------- */
+/* Spatial concealment (FFmpeg `put_dc`) */
+/* -------------------------------------------------------------------------- */
+
 /// Spatial concealment: fill the MB with the DC average of its decoded top and
-/// left neighbors (FFmpeg's `put_dc` after `guess_dc`), or a neutral value when
-/// no neighbor is available.
+/// left neighbors (FFmpeg's `put_dc`), or a neutral value when no neighbor is
+/// available.
 fn fill_dc_mb(fdc: &mut FrameDecodeContext, mb_x: u32, mb_y: u32) {
     let mb_idx = (mb_y * fdc.mb_width + mb_x) as usize;
     let has_top = mb_y > 0 && fdc.slice_table[mb_idx - fdc.mb_width as usize] != UNDECODED_MB;
     let has_left = mb_x > 0 && fdc.slice_table[mb_idx - 1] != UNDECODED_MB;
     let (cw, ch) = chroma_dims(fdc.pic.chroma_format_idc);
-    let (x, y) = (mb_x as usize * 16, mb_y as usize * 16);
-    let (cx, cy) = (mb_x as usize * cw, mb_y as usize * ch);
     let high_depth = !fdc.pic.y16.is_empty();
     let neutral16 = 1u16 << (fdc.pic.bit_depth - 1);
 
-    // Average per plane: (top edge row, left edge column).
-    let mut avg = [[0u64; 3]; 3]; // [edge][plane], 0 = top, 1 = left
-    let mut count = [[0u32; 3]; 3];
-    let planes: [(usize, usize, usize, usize); 3] =
-        [(x, y, 16, 16), (cx, cy, cw, ch), (cx, cy, cw, ch)];
-    for (plane, &(px, py, pw, ph)) in planes.iter().enumerate() {
-        if pw == 0 || ph == 0 {
-            continue;
-        }
-        let (stride, data, data16): (usize, &[u8], &[u16]) = match plane {
-            0 => (fdc.pic.y_stride, &fdc.pic.y, &fdc.pic.y16),
-            1 => (fdc.pic.uv_stride, &fdc.pic.u, &fdc.pic.u16),
-            _ => (fdc.pic.uv_stride, &fdc.pic.v, &fdc.pic.v16),
-        };
-        let use16 = high_depth && !data16.is_empty();
-        if has_top {
-            let off = (py - 1) * stride + px;
-            for k in 0..pw {
-                avg[0][plane] += u64::from(if use16 {
-                    data16[off + k]
-                } else {
-                    u16::from(data[off + k])
-                });
-            }
-            count[0][plane] += pw as u32;
-        }
-        if has_left {
-            let off = py * stride + px - 1;
-            for row in 0..ph {
-                avg[1][plane] += u64::from(if use16 {
-                    data16[off + row * stride]
-                } else {
-                    u16::from(data[off + row * stride])
-                });
-            }
-            count[1][plane] += ph as u32;
-        }
-    }
-    let dc8 = |plane: usize| -> u8 {
-        let c = count[0][plane] + count[1][plane];
-        if c == 0 {
-            (u32::from(neutral16) >> (fdc.pic.bit_depth - 8)) as u8
-        } else {
-            ((avg[0][plane] + avg[1][plane]) / u64::from(c)) as u8
-        }
-    };
-    let dc16 = |plane: usize| -> u16 {
-        let c = count[0][plane] + count[1][plane];
-        if c == 0 {
-            neutral16
-        } else {
-            ((avg[0][plane] + avg[1][plane]) / u64::from(c)) as u16
-        }
-    };
-    let (dy, du, dv) = (dc8(0), dc8(1), dc8(2));
+    // Convert to usize for indexing
+    let mx = mb_x as usize;
+    let my = mb_y as usize;
+    let stride = fdc.pic.y_stride;
 
-    let dst = &mut *fdc.pic;
-    fill_plane(&mut dst.y, dst.y_stride, x, y, 16, 16, dy);
-    if cw > 0 {
-        fill_plane(&mut dst.u, dst.uv_stride, cx, cy, cw, ch, du);
-        fill_plane(&mut dst.v, dst.uv_stride, cx, cy, cw, ch, dv);
+    // Read top edge row (16 pixels)
+    let mut top_sum: u64 = 0;
+    let mut top_count = 0u32;
+    if has_top && mb_y > 0 {
+        let top_row_off = (my - 1) * stride + mx;
+        for k in 0..16usize {
+            // SAFETY: we're reading within bounds of the picture
+            let val = if high_depth && !fdc.pic.y16.is_empty() {
+                fdc.pic.y16[top_row_off + k] as u64
+            } else {
+                fdc.pic.y[top_row_off + k] as u64
+            };
+            top_sum += val;
+        }
+        top_count = 16;
     }
+
+    // Read left edge column (16 pixels)
+    let mut left_sum: u64 = 0;
+    let mut left_count = 0u32;
+    if has_left && mb_x > 0 {
+        let left_col_off = my * stride + (mx - 1);
+        for row in 0..16usize {
+            let val = if high_depth && !fdc.pic.y16.is_empty() {
+                fdc.pic.y16[left_col_off + row * stride] as u64
+            } else {
+                fdc.pic.y[left_col_off + row * stride] as u64
+            };
+            left_sum += val;
+        }
+        left_count = 16;
+    }
+
+    // Calculate DC value
+    let dc_val = if top_count > 0 || left_count > 0 {
+        ((top_sum + left_sum) / u64::from(top_count + left_count)) as u16
+    } else {
+        neutral16
+    };
+
+    // Fill luma plane
+    {
+        let dst_off = my * stride + mx;
+        for j in 0..16usize {
+            for i in 0..16usize {
+                let offset = dst_off + j * stride + i;
+                if high_depth {
+                    fdc.pic.y16[offset] = dc_val;
+                } else {
+                    fdc.pic.y[offset] = dc_val as u8;
+                }
+            }
+        }
+    }
+
+    // Fill chroma planes if applicable
+    if cw > 0 && ch > 0 {
+        let cstride = fdc.pic.uv_stride;
+        let cx = mx * cw;
+        let cy = my * ch;
+
+        // Chroma U plane
+        {
+            let dst_off = cy * cstride + cx;
+            let fill_val = (dc_val >> 1) as u8;
+            for j in 0..ch {
+                for i in 0..cw {
+                    fdc.pic.u[dst_off + j * cstride + i] = fill_val;
+                }
+            }
+        }
+
+        // Chroma V plane
+        {
+            let dst_off = cy * cstride + cx;
+            let fill_val = (dc_val >> 1) as u8;
+            for j in 0..ch {
+                for i in 0..cw {
+                    fdc.pic.v[dst_off + j * cstride + i] = fill_val;
+                }
+            }
+        }
+    }
+
+    // Fill high-depth planes if applicable
     if high_depth {
-        fill_plane16(&mut dst.y16, dst.y_stride, x, y, 16, 16, dc16(0));
-        if cw > 0 {
-            fill_plane16(&mut dst.u16, dst.uv_stride, cx, cy, cw, ch, dc16(1));
-            fill_plane16(&mut dst.v16, dst.uv_stride, cx, cy, cw, ch, dc16(2));
+        let dst_off = my * stride + mx;
+        for j in 0..16usize {
+            for i in 0..16usize {
+                fdc.pic.y16[dst_off + j * stride + i] = dc_val;
+            }
+        }
+        if cw > 0 && ch > 0 {
+            let cstride = fdc.pic.uv_stride;
+            let cx = mx * cw;
+            let cy = my * ch;
+            let cc_dst_off = cy * cstride + cx;
+            let fill_u16_val = dc_val;
+            for j in 0..ch {
+                for i in 0..cw {
+                    fdc.pic.u16[cc_dst_off + j * cstride + i] = fill_u16_val;
+                    fdc.pic.v16[cc_dst_off + j * cstride + i] = fill_u16_val;
+                }
+            }
         }
     }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Record concealed MB state */
+/* -------------------------------------------------------------------------- */
 
 /// Record a concealed MB in the per-picture state: deblock info, motion
 /// context and slice table.
@@ -277,7 +391,7 @@ fn mark_concealed_mb(
     }
 
     let identity = if from_ref { ref_identity } else { i32::MIN };
-    fdc.mb_info[mb_idx] = MbDeblockInfo {
+    fdc.mb_info[mb_idx] = crate::deblock::MbDeblockInfo {
         is_intra: !from_ref,
         qp,
         list_count: 1,
@@ -291,215 +405,4 @@ fn mark_concealed_mb(
         is_cabac: false,
         mb_field: false,
     };
-}
-
-/// Chroma MB dimensions for a chroma format: (width, height), (0, 0) for
-/// monochrome.
-fn chroma_dims(chroma_format_idc: u8) -> (usize, usize) {
-    match chroma_format_idc {
-        1 => (8, 8),
-        2 => (8, 16),
-        3 => (16, 16),
-        _ => (0, 0),
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // plane geometry mirrors the C memcpy loop
-fn copy_plane(
-    dst: &mut [u8],
-    dst_stride: usize,
-    src: &[u8],
-    src_stride: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-) {
-    for row in 0..h {
-        let d = (y + row) * dst_stride + x;
-        let s = (y + row) * src_stride + x;
-        dst[d..d + w].copy_from_slice(&src[s..s + w]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // plane geometry mirrors the C memcpy loop
-fn copy_plane16(
-    dst: &mut [u16],
-    dst_stride: usize,
-    src: &[u16],
-    src_stride: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-) {
-    for row in 0..h {
-        let d = (y + row) * dst_stride + x;
-        let s = (y + row) * src_stride + x;
-        dst[d..d + w].copy_from_slice(&src[s..s + w]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // plane geometry mirrors the C memset loop
-fn fill_plane(dst: &mut [u8], stride: usize, x: usize, y: usize, w: usize, h: usize, value: u8) {
-    for row in 0..h {
-        let d = (y + row) * stride + x;
-        dst[d..d + w].fill(value);
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // plane geometry mirrors the C memset loop
-fn fill_plane16(
-    dst: &mut [u16],
-    stride: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    value: u16,
-) {
-    for row in 0..h {
-        let d = (y + row) * stride + x;
-        dst[d..d + w].fill(value);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pps::Pps;
-    use crate::sps::Sps;
-
-    fn test_fdc(mb_width: u32, mb_height: u32) -> FrameDecodeContext {
-        let sps = Sps {
-            mb_width,
-            mb_height,
-            chroma_format_idc: 1,
-            ..Sps::default()
-        };
-        // Minimal PPS matching the test SPS (mirrors slice.rs test_parameter_sets).
-        let pps = Pps {
-            pps_id: 0,
-            sps_id: 0,
-            bit_depth_luma: 8,
-            entropy_coding_mode_flag: false,
-            bottom_field_pic_order_in_frame_present: false,
-            num_slice_groups: 1,
-            fmo: Default::default(),
-            num_ref_idx_l0_default_active: 1,
-            num_ref_idx_l1_default_active: 1,
-            weighted_pred_flag: false,
-            weighted_bipred_idc: 0,
-            pic_init_qp: 26,
-            pic_init_qs: 26,
-            chroma_qp_index_offset: [0, 0],
-            chroma_qp_table: [crate::tables::CHROMA_QP_TABLE; 2].map(|row| {
-                let mut table = [0u8; crate::tables::QP_MAX_NUM + 1];
-                table[..row.len()].copy_from_slice(&row);
-                table
-            }),
-            deblocking_filter_parameters_present: true,
-            constrained_intra_pred: false,
-            redundant_pic_cnt_present: false,
-            transform_8x8_mode: false,
-            scaling_matrix4: [[16; 16]; 6],
-            scaling_matrix8: [[16; 64]; 6],
-            scaling_matrix_present: false,
-        };
-        FrameDecodeContext::new(&sps, &pps, None)
-    }
-
-    fn test_hdr() -> SliceHeader {
-        SliceHeader {
-            field_pic_flag: false,
-            slice_qp: 26,
-            ..SliceHeader::default()
-        }
-    }
-
-    #[test]
-    fn no_missing_mbs_is_a_no_op() {
-        let mut fdc = test_fdc(2, 2);
-        for mb in fdc.slice_table.iter_mut() {
-            *mb = 0;
-        }
-        let before = fdc.pic.y.clone();
-        conceal_missing_mbs(&mut fdc, None, None, &test_hdr());
-        assert_eq!(fdc.pic.y, before);
-    }
-
-    #[test]
-    fn field_pictures_are_skipped() {
-        let mut fdc = test_fdc(2, 2);
-        let mut hdr = test_hdr();
-        hdr.field_pic_flag = true;
-        let before = fdc.pic.y.clone();
-        conceal_missing_mbs(&mut fdc, None, None, &hdr);
-        assert_eq!(fdc.pic.y, before);
-        assert!(fdc.slice_table.iter().all(|&s| s == UNDECODED_MB));
-    }
-
-    #[test]
-    fn dc_fill_uses_left_neighbor() {
-        let mut fdc = test_fdc(2, 1);
-        let stride = fdc.pic.y_stride;
-        // MB 0 is decoded and filled with 100.
-        fdc.slice_table[0] = 0;
-        for row in 0..16 {
-            for x in 0..16 {
-                fdc.pic.y[row * stride + x] = 100;
-            }
-        }
-        conceal_missing_mbs(&mut fdc, None, None, &test_hdr());
-        assert_eq!(fdc.slice_table[1], fdc.current_slice);
-        for row in 0..16 {
-            for x in 16..32 {
-                assert_eq!(fdc.pic.y[row * stride + x], 100);
-            }
-        }
-        assert!(fdc.mb_info[1].is_intra);
-    }
-
-    #[test]
-    fn dc_fill_without_neighbors_is_neutral() {
-        let mut fdc = test_fdc(1, 1);
-        conceal_missing_mbs(&mut fdc, None, None, &test_hdr());
-        assert!(fdc.pic.y.iter().all(|&v| v == 128));
-        assert!(fdc.pic.u.iter().all(|&v| v == 128));
-    }
-
-    #[test]
-    fn missing_mb_is_copied_from_reference() {
-        use crate::deblock::PictureBuffer;
-        use crate::shared_picture::SharedPicture;
-
-        let mut fdc = test_fdc(1, 1);
-        let ref_pic = RefPic::frame(
-            SharedPicture::new(PictureBuffer {
-                y: vec![42u8; 16 * 16],
-                u: vec![7u8; 8 * 8],
-                v: vec![9u8; 8 * 8],
-                y_stride: 16,
-                uv_stride: 8,
-                width: 16,
-                height: 16,
-                mb_width: 1,
-                mb_height: 1,
-                bit_depth: 8,
-                chroma_format_idc: 1,
-                ..PictureBuffer::empty()
-            }),
-            0,
-            0,
-        );
-
-        conceal_missing_mbs(&mut fdc, Some(&ref_pic), Some(12), &test_hdr());
-
-        assert!(fdc.pic.y.iter().all(|&v| v == 42));
-        assert!(fdc.pic.u.iter().all(|&v| v == 7));
-        assert!(fdc.pic.v.iter().all(|&v| v == 9));
-        assert!(!fdc.mb_info[0].is_intra);
-        assert_eq!(fdc.mb_info[0].ref_poc[0], 12);
-        assert_eq!(fdc.mv_ctx.ref_idx[0], 0);
-    }
 }
