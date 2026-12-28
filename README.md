@@ -49,6 +49,22 @@ system libraries it needs on Debian/Ubuntu
 (`libfontconfig1-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`)
 and run `cargo build -p oxmpeg-gui --release` (or `cargo build --workspace --release`).
 
+## 📦 Install
+
+Package formats:
+- **.deb** – built with `cargo deb` (see `debian/`); installs `oxmpeg-cli` and `oxmpeg-play` on PATH,
+  ships `COPYING.LGPLv2.1`.
+- **AppImage** – self-contained executable; see `build-appimage.sh`.
+- **Flatpak** and **Snap** – manifests exist in `flatpak/` and `snaps/`, optional.
+- From source (Rust 1.95+):
+  ```sh
+  git clone https://github.com/hakergeniusz/oxmpeg.git
+  cd oxmpeg
+  cargo build --release   # oxmpeg-cli and oxmpeg-play (headless default)
+  ```
+- Release tarballs are available on the [latest release](https://github.com/hakergeniusz/oxmpeg/releases/latest)
+  for Linux (x86_64 glibc, x86_64 musl, aarch64), macOS and Windows.
+
 ## 🎬 Quick start
 
 ```bash
