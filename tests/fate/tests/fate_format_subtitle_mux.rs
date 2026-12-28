@@ -311,6 +311,8 @@ fn ttml_muxer_writes_well_formed_document() {
     } else {
         eprintln!("SKIP: xmllint not available");
     }
+}
+
 /// ffmpeg must read the WebVTT we write (escaped arrow, generated cue
 /// settings, STYLE block) and carry the cue metadata through a remux.
 #[test]
