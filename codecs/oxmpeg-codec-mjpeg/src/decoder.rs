@@ -1293,6 +1293,10 @@ impl MjpegDecoder {
                                     truncated,
                                 )?;
                             } else if sof.progressive {
+                                // FFmpeg rejects out-of-range spectral selections.
+                                if prog.ss > 63 || prog.se > 63 || prog.ss > prog.se {
+                                    return invalid();
+                                }
                                 self.decode_scan_progressive_dc(
                                     &mut reader,
                                     &scans,
