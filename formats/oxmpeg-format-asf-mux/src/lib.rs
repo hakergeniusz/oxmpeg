@@ -835,7 +835,7 @@ impl AsfMuxer {
         })?;
         end_header(io, hpos)?;
 
-        // Header Extension Object (empty; no language list or aspect ratios).
+        // Header Extension Object (empty; FFmpeg populates language list, extended stream properties and aspect ratio here - not yet implemented, see issue #407).
         let hpos = put_header(io, &ASF_HEAD1_GUID)?;
         io.write_bytes(&ASF_HEAD2_GUID)?;
         io.write_u16le(6)?; // reserved
