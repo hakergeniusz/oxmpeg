@@ -80,7 +80,6 @@ enum ChunkKind {
     Bext,
     Pad,
     Other,
-    Pad,
     Other,
 }
 
