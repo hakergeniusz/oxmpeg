@@ -609,7 +609,7 @@ fn rejects_non_tiff() {
 }
 
 #[test]
-fn rejects_planar2_tiled_and_fax() {
+fn rejects_tiled_and_fax() {
     let planar = Builder::new(true)
         .tag(0x100, SHORT, vec![1])
         .tag(0x101, SHORT, vec![1])
@@ -621,7 +621,7 @@ fn rejects_planar2_tiled_and_fax() {
         .tag(0x11C, SHORT, vec![2])
         .strips(vec![vec![0]])
         .build();
-    assert!(decode_tiff(&planar).is_err());
+    assert!(decode_tiff(&planar).is_ok());
 
     let _tiled = Builder::new(true)
         .tag(0x100, SHORT, vec![1])
