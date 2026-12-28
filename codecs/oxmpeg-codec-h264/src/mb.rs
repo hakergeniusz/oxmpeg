@@ -1236,23 +1236,6 @@ fn gather_left_luma(plane: &[u8], offset: usize, stride: usize, has_left: bool) 
     left
 }
 
-/// Gather the top-left corner pixel.
-///
-/// Uses offset/stride addressing.
-fn gather_top_left_luma(
-    plane: &[u8],
-    offset: usize,
-    stride: usize,
-    has_top: bool,
-    has_left: bool,
-) -> u8 {
-    if has_top && has_left && offset >= stride {
-        plane[offset - stride - 1]
-    } else {
-        128
-    }
-}
-
 /// Gather N pixels from the row above a block.
 ///
 /// Uses offset/stride addressing for MBAFF field-mode compatibility.
@@ -1289,25 +1272,6 @@ fn gather_left<const N: usize>(
     left
 }
 
-/// Gather the top-left corner pixel.
-///
-/// Uses offset/stride addressing for MBAFF field-mode compatibility.
-/// Returns `128` if `has_top` or `has_left` is false.
-#[inline]
-fn gather_top_left(
-    plane: &[u8],
-    offset: usize,
-    stride: usize,
-    has_top: bool,
-    has_left: bool,
-) -> u8 {
-    if has_top && has_left && offset >= stride {
-        plane[offset - stride - 1]
-    } else {
-        128
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Chroma decode helper
 // ---------------------------------------------------------------------------
@@ -1338,6 +1302,23 @@ fn decode_chroma(
         }
     });
 
+    // Top-left chroma sample comes from the above-left MB (same rule as luma).
+    let (above_left_row, has_above_left_row) = if ctx.mb_field {
+        (mb_y.saturating_sub(2), mb_y >= 2)
+    } else {
+        (mb_y.saturating_sub(1), mb_y > 0)
+    };
+    let above_left_idx = if mb_x > 0 {
+        (above_left_row * ctx.mb_width + mb_x - 1) as usize
+    } else {
+        usize::MAX
+    };
+    let has_above_left = has_above_left_row
+        && mb_x > 0
+        && above_left_idx < ctx.slice_table.len()
+        && ctx.slice_table[above_left_idx] == ctx.current_slice
+        && (!ctx.constrained_intra_pred || ctx.mb_info[above_left_idx].is_intra);
+
     for (plane_idx, &c_qp) in c_qps.iter().enumerate() {
         // Compute field-aware offset before borrowing plane data mutably
         let (offset, c_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
@@ -1352,7 +1333,11 @@ fn decode_chroma(
         if chroma422 {
             let has_left = left_mask & 0x8080 == 0x8080;
             let left: [u8; 16] = gather_left(plane_data, offset, c_stride, has_left);
-            let top_left = gather_top_left(plane_data, offset, c_stride, has_top, has_left);
+            let top_left = if has_above_left && offset >= c_stride {
+                plane_data[offset - c_stride - 1]
+            } else {
+                128
+            };
             intra_pred::predict_chroma_8x16(
                 &mut plane_data[offset..],
                 c_stride,
@@ -1373,7 +1358,11 @@ fn decode_chroma(
                 intra_pred::check_intra_pred_mode(has_top, left_mask, mb.chroma_pred_mode, true);
             let left_any = left_mask != 0;
             let left: [u8; 8] = gather_left(plane_data, offset, c_stride, left_any);
-            let top_left = gather_top_left(plane_data, offset, c_stride, has_top, left_any);
+            let top_left = if has_above_left && offset >= c_stride {
+                plane_data[offset - c_stride - 1]
+            } else {
+                128
+            };
             intra_pred::predict_chroma_8x8_checked(
                 &mut plane_data[offset..],
                 c_stride,
@@ -5326,6 +5315,31 @@ fn decode_intra4x4_plane(
     // rows 2-3 from its bottom MB.
     let left_rows: [bool; 4] = [0x8000u16, 0x2000, 0x80, 0x20].map(|m| left_mask & m != 0);
 
+    // Top-left sample availability follows FFmpeg's topleft_samples_available:
+    // the sample is the bottom-right pixel of the above-left MB, so it can be
+    // available even when the MB directly above is not (e.g. a slice boundary
+    // above this MB). Only the above-left MB matters for the MB-corner block;
+    // inner blocks are inside the MB, top-edge blocks come from the top MB,
+    // and left-edge blocks come from the left MB.
+    // In field mode (MBAFF field MBs and pure PAFF field pictures) the row
+    // above in field coordinates is two MB rows up in the frame, not one
+    // (FFmpeg h264_mvpred.h: `top_xy = mb_xy - (mb_stride << MB_FIELD)`).
+    let (above_left_row, has_above_left_row) = if ctx.mb_field {
+        (mb_y.saturating_sub(2), mb_y >= 2)
+    } else {
+        (mb_y.saturating_sub(1), mb_y > 0)
+    };
+    let above_left_idx = if mb_x > 0 {
+        (above_left_row * ctx.mb_width + mb_x - 1) as usize
+    } else {
+        usize::MAX
+    };
+    let has_above_left = has_above_left_row
+        && mb_x > 0
+        && above_left_idx < ctx.slice_table.len()
+        && ctx.slice_table[above_left_idx] == ctx.current_slice
+        && (!ctx.constrained_intra_pred || ctx.mb_info[above_left_idx].is_intra);
+
     // Raw neighbor pixels from frame buffer for MBAFF debugging.
     // Dumps the 16-pixel top row, left column, and top-left at MB-level
     // before any per-block gather. Compare with FFmpeg via ffmpeg_recon_extract.py.
@@ -5349,7 +5363,7 @@ fn decode_intra4x4_plane(
         } else {
             [128u8; 16]
         };
-        let raw_tl = if has_top && left_rows.iter().any(|&b| b) && mb_off >= mb_str {
+        let raw_tl = if has_above_left && mb_off >= mb_str {
             plane[mb_off - mb_str - 1]
         } else {
             128
@@ -5375,6 +5389,24 @@ fn decode_intra4x4_plane(
         // left pair's top MB) and 0x80/0x20 (rows 2-3, from its bottom MB).
         let block_has_top = blk_y > 0 || has_top;
         let block_has_left = blk_x > 0 || left_rows[blk_y as usize];
+        // Top-left sample availability (FFmpeg h264_mvpred.h:599-636, bit
+        // 15 of topleft_samples_available for the top-left block). The
+        // top-left sample is the bottom-right pixel of the above-left MB, so
+        // it is available whenever that MB is available and (if constrained)
+        // intra - independent of top-MB availability. Inner blocks use an
+        // in-MB sample; top-edge blocks use the top MB; left-edge blocks use
+        // the left MB row above the block.
+        let block_has_top_left = if blk_y > 0 {
+            if blk_x > 0 {
+                true
+            } else {
+                left_rows[blk_y as usize - 1]
+            }
+        } else if blk_x > 0 {
+            has_top
+        } else {
+            has_above_left
+        };
 
         // Top-right availability: FFmpeg's topright_samples_available bit
         // field, one bit per block tested with the scan-order block index
@@ -5385,7 +5417,11 @@ fn decode_intra4x4_plane(
         let src = plane8(&ctx.pic, p);
         let top = gather_top_luma(src, offset, stride, block_has_top, block_has_top_right);
         let left = gather_left_luma(src, offset, stride, block_has_left);
-        let top_left = gather_top_left_luma(src, offset, stride, block_has_top, block_has_left);
+        let top_left = if block_has_top_left && offset >= stride {
+            plane8(&ctx.pic, p)[offset - stride - 1]
+        } else {
+            128
+        };
 
         // Apply intra 4x4 prediction (modes stored in raster order)
         let raster_for_mode = block_to_raster(block);
@@ -5495,6 +5531,26 @@ fn decode_intra16x16_plane(
     // Apply 16x16 intra prediction
     let (offset, stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
 
+    // Top-left sample availability follows FFmpeg's topleft_samples_available:
+    // the sample is the bottom-right pixel of the above-left MB, so it can be
+    // available even when the MB directly above is not (e.g. a slice boundary
+    // above this MB). In field mode the row above is two MB rows up.
+    let (above_left_row, has_above_left_row) = if ctx.mb_field {
+        (mb_y.saturating_sub(2), mb_y >= 2)
+    } else {
+        (mb_y.saturating_sub(1), mb_y > 0)
+    };
+    let above_left_idx = if mb_x > 0 {
+        (above_left_row * ctx.mb_width + mb_x - 1) as usize
+    } else {
+        usize::MAX
+    };
+    let has_above_left = has_above_left_row
+        && mb_x > 0
+        && above_left_idx < ctx.slice_table.len()
+        && ctx.slice_table[above_left_idx] == ctx.current_slice
+        && (!ctx.constrained_intra_pred || ctx.mb_info[above_left_idx].is_intra);
+
     // Raw neighbor pixels from frame buffer for MBAFF debugging
     {
         let plane = plane8(&ctx.pic, p);
@@ -5515,7 +5571,7 @@ fn decode_intra16x16_plane(
         } else {
             [128u8; 16]
         };
-        let raw_tl = if has_top && has_left && offset >= stride {
+        let raw_tl = if has_above_left && offset >= stride {
             plane[offset - stride - 1]
         } else {
             128
@@ -5534,7 +5590,11 @@ fn decode_intra16x16_plane(
     let src = plane8(&ctx.pic, p);
     let top: [u8; 16] = gather_top(src, offset, stride);
     let left: [u8; 16] = gather_left(src, offset, stride, has_left);
-    let top_left = gather_top_left(src, offset, stride, has_top, has_left);
+    let top_left = if has_above_left && offset >= stride {
+        src[offset - stride - 1]
+    } else {
+        128
+    };
     intra_pred::predict_16x16(
         &mut plane8_mut(&mut ctx.pic, p)[offset..],
         stride,
@@ -5598,5 +5658,117 @@ fn decode_intra16x16_plane(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intra_pred::INTRA_4X4_DIAG_DOWN_RIGHT;
+
+    /// Minimal 4:2:0 8-bit frame context (mirrors `direct::tests::test_fdc`).
+    fn test_fdc(mb_width: u32, mb_height: u32) -> FrameDecodeContext {
+        let sps = Sps {
+            mb_width,
+            mb_height,
+            chroma_format_idc: 1,
+            ..Sps::default()
+        };
+        let pps = Pps {
+            pps_id: 0,
+            sps_id: 0,
+            bit_depth_luma: 8,
+            entropy_coding_mode_flag: false,
+            bottom_field_pic_order_in_frame_present: false,
+            num_slice_groups: 1,
+            fmo: Default::default(),
+            num_ref_idx_l0_default_active: 1,
+            num_ref_idx_l1_default_active: 1,
+            weighted_pred_flag: false,
+            weighted_bipred_idc: 0,
+            pic_init_qp: 26,
+            pic_init_qs: 26,
+            chroma_qp_index_offset: [0, 0],
+            chroma_qp_table: [crate::tables::CHROMA_QP_TABLE; 2].map(|row| {
+                let mut table = [0u8; crate::tables::QP_MAX_NUM + 1];
+                table[..row.len()].copy_from_slice(&row);
+                table
+            }),
+            deblocking_filter_parameters_present: true,
+            constrained_intra_pred: false,
+            redundant_pic_cnt_present: false,
+            transform_8x8_mode: false,
+            scaling_matrix4: [[16; 16]; 6],
+            scaling_matrix8: [[16; 64]; 6],
+            scaling_matrix_present: false,
+        };
+        FrameDecodeContext::new(&sps, &pps, None)
+    }
+
+    // Regression test for issue #391: the intra 4x4 top-left sample must come
+    // from the above-left MB (real reconstructed pixel) whenever that MB is
+    // available/intra, even when the MB directly above is in another slice and
+    // therefore unavailable. FFmpeg gates this on `topleft_samples_available`
+    // bit 15, which is cleared only by constrained_intra_pred on the above-left
+    // MB, not by top-MB unavailability (h264_mvpred.h:599-636).
+    //
+    // Setup: a 2x2 MB picture. Current MB at (1,1); its top MB (1,0) is in a
+    // different slice (has_top=false), but its above-left MB (0,0) is in the
+    // current slice and intra. For the top-left 4x4 block (blk 0), the top-left
+    // prediction sample is the above-left MB's bottom-right pixel (plane[495]).
+    // With DIAG_DOWN_RIGHT, dst[0,0] = avg3(left[0], top_left, top[0]); top and
+    // left are all-128 (no top/left), so with top_left=200 we expect
+    // avg3(128,200,128)=164. The old code returned 128.
+    #[test]
+    fn intra4x4_topleft_uses_above_left_mb_not_128_at_slice_boundary() {
+        let mb_width = 2u32;
+        let mb_height = 2u32;
+        let mut ctx = test_fdc(mb_width, mb_height);
+
+        // Mark the above-left MB (0,0) as decoded in the current slice.
+        ctx.slice_table[0] = ctx.current_slice;
+        ctx.mb_info[0].is_intra = true;
+
+        // Plane: width = mb_width*16 = 32, stride = 32.
+        // Above-left MB (0,0) spans rows 0-15, cols 0-15; its bottom-right
+        // pixel is at row 15, col 15 = 15*32+15 = 495.
+        let y = plane8_mut(&mut ctx.pic, 0);
+        y[495] = 200;
+
+        let mut mb = Macroblock {
+            cbp: 0, // prediction only, no residual/IDCT
+            intra4x4_pred_mode: [
+                INTRA_4X4_DIAG_DOWN_RIGHT,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+
+        // Current MB at (1,1); top MB in another slice (has_top=false),
+        // no left neighbor (left_mask=0).
+        decode_intra4x4_plane(&mut ctx, &mut mb, 1, 1, 26, 0, false, 0, 0);
+
+        // Block 0 offset = luma_block_offset(mb_x=1, mb_y=1, 0, 0, false)
+        // = (16*32 + 16) = 528, stride 32; top-left sample read from
+        // plane[528 - 32 - 1] = plane[495] = 200.
+        let got = plane8(&ctx.pic, 0)[528];
+        assert_eq!(
+            got, 164,
+            "top-left sample should be the above-left MB pixel (200 -> 164), not the 128 fallback"
+        );
     }
 }

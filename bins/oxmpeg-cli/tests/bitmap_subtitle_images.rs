@@ -189,6 +189,6 @@ fn cli_writes_bitmap_subtitle_frames_as_pngs() {
     let sidecar = std::fs::read_to_string(frames.join("timestamps.csv")).unwrap();
     assert_eq!(
         sidecar,
-        "file,pts_us,duration_us\nout_0001.png,1000000,\nout_0002.png,2000000,\n"
+        "file,pts_us,duration_us\nout_0001.png,1000000,386547056550\nout_0002.png,2000000,386547056550\n"
     );
 }

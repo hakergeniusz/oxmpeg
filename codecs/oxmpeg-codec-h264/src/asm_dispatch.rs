@@ -10,6 +10,7 @@
 // Edge blocks (~10% of a 1080p frame) fall back to the scalar Rust path.
 
 use crate::asm_ffi;
+use crate::pixel::Pixel;
 
 // ---------------------------------------------------------------------------
 // Interior block check for luma qpel MC
@@ -456,8 +457,8 @@ const TC0_NEON: [[i8; 4]; 52] = [
 /// Mixed bS (some 4, some <4) cannot be handled by NEON — returns false.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn deblock_luma_edge_asm(
-    plane: &mut [u8],
+pub fn deblock_luma_edge_asm<P: Pixel>(
+    plane: &mut [P],
     base: usize,
     stride: usize,
     is_vertical: bool,
@@ -466,6 +467,11 @@ pub fn deblock_luma_edge_asm(
     alpha: i32,
     beta: i32,
 ) -> bool {
+    // The NEON loop filters operate on 8-bit samples only; high bit depths
+    // fall back to the generic scalar kernel.
+    let Some(plane) = P::as_u8_samples(plane) else {
+        return false;
+    };
     let intra_count = bs.iter().filter(|&&b| b == 4).count();
     let all_intra = intra_count == 4;
     let any_intra = intra_count > 0;
@@ -529,8 +535,8 @@ pub fn deblock_luma_edge_asm(
 /// Returns `true` if NEON handled the edge, `false` if scalar fallback is needed.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn deblock_chroma_edge_asm(
-    plane: &mut [u8],
+pub fn deblock_chroma_edge_asm<P: Pixel>(
+    plane: &mut [P],
     base: usize,
     stride: usize,
     is_vertical: bool,
@@ -539,6 +545,9 @@ pub fn deblock_chroma_edge_asm(
     alpha: i32,
     beta: i32,
 ) -> bool {
+    let Some(plane) = P::as_u8_samples(plane) else {
+        return false;
+    };
     let intra_count = bs.iter().filter(|&&b| b == 4).count();
     let all_intra = intra_count == 4;
     let any_intra = intra_count > 0;

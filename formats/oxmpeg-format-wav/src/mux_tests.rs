@@ -19,7 +19,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{DISP_KEY, INST_KEY, Rf64Mode, SMPL_KEY, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -931,6 +931,121 @@ fn oversized_disp_chunk_is_not_captured() {
     assert!(header.metadata.get(DISP_KEY).is_none());
 
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// smpl (sampler / loop points)
+// ---------------------------------------------------------------------------
+
+/// A sampler chunk with the standard layout: 9 header u32s, then 6 u32s per
+/// loop (cue point id, type, start, end, fraction, play count).
+fn smpl_payload() -> Vec<u8> {
+    let mut out = Vec::new();
+    let header = [
+        0u32,   // manufacturer
+        0,      // product
+        22_675, // sample period (1/44100 s in ns)
+        60,     // MIDI unity note
+        0,      // pitch fraction
+        0,      // SMPTE format
+        0,      // SMPTE offset
+        2,      // number of loops
+        0,      // sampler data
+    ];
+    for field in header {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    for lp in [
+        [1u32, 0, 100, 1000, 0, 0], // forward loop
+        [2, 1, 2000, 4000, 0, 3],   // alternating loop, played 3 times
+    ] {
+        for field in lp {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn smpl_chunk_round_trips_through_demux_and_mux() {
+    let pcm = test_pcm();
+    let smpl = smpl_payload();
+    let input = wav_file(&[
+        riff_chunk(b"fmt ", &pcm_fmt_payload()),
+        riff_chunk(b"smpl", &smpl),
+        riff_chunk(b"data", &pcm),
+    ]);
+    let in_path = temp_path("smpl-in");
+    std::fs::write(&in_path, &input).unwrap();
+
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    let hex = header
+        .metadata
+        .get(SMPL_KEY)
+        .expect("smpl chunk captured")
+        .to_string();
+    assert_eq!(hex, encode_hex(&smpl));
+
+    let out_path = temp_path("smpl-out");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata(SMPL_KEY, &hex).unwrap();
+    mux_to_file(&mut muxer, &out_path, &pcm);
+
+    let output = std::fs::read(&out_path).unwrap();
+    let (offset, payload) = find_chunk(&output, b"smpl").expect("smpl chunk re-emitted");
+    let (input_offset, _) = find_chunk(&input, b"smpl").unwrap();
+    // The whole chunk (id, size and payload) is identical to the input's.
+    assert_eq!(
+        &output[offset..offset + 8 + payload.len()],
+        &input[input_offset..input_offset + 8 + smpl.len()]
+    );
+    assert_eq!(payload, smpl.as_slice());
+
+    // Audio preserved and the loop data still parses after a second demux.
+    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    let (reheader, redemuxed) = demux_file(&out_path);
+    assert_eq!(redemuxed, pcm);
+    assert_eq!(reheader.metadata.get(SMPL_KEY), Some(hex.as_str()));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn no_smpl_output_is_byte_identical() {
+    let pcm = test_pcm();
+    let first_path = temp_path("no-smpl-first");
+    mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
+    let first = std::fs::read(&first_path).unwrap();
+
+    let (header, demuxed) = demux_file(&first_path);
+    assert_eq!(demuxed, pcm);
+    assert!(header.metadata.get(SMPL_KEY).is_none());
+
+    let second_path = temp_path("no-smpl-second");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &second_path, &pcm);
+    assert_eq!(first, std::fs::read(&second_path).unwrap());
+    assert!(find_chunk(&first, b"smpl").is_none());
+
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+}
+
+#[test]
+fn smpl_metadata_must_be_hex() {
+    let mut muxer = WavMuxer::new();
+    assert!(muxer.set_metadata(SMPL_KEY, "abc").is_err()); // odd length
+    assert!(muxer.set_metadata(SMPL_KEY, "zz").is_err()); // not hex
+    assert!(muxer.smpl.is_none());
+    // Uppercase hex is accepted and unknown keys are ignored.
+    assert!(muxer.set_metadata(SMPL_KEY, "00FF").is_ok());
+    assert_eq!(muxer.smpl.as_deref(), Some([0x00u8, 0xFF].as_slice()));
+    assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
 
 #[test]

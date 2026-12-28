@@ -9,7 +9,7 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder};
 use oxmpeg_codec_vp8::decoder::Vp8Decoder;
 use oxmpeg_codec_vp8::header::{decode_frame_header, initial_probabilities};
-use oxmpeg_codec_vp8::types::{FrameType, LfDelta};
+use oxmpeg_codec_vp8::types::{FrameType, LfDelta, Segmentation};
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::frame::{Frame, FramePlane};
@@ -157,6 +157,7 @@ fn multiref_stream_decodes_identically_in_oxmpeg_and_ffmpeg() {
             packet,
             &initial_probabilities(),
             &LfDelta::default(),
+            &Segmentation::default(),
             WIDTH,
             HEIGHT,
         )
