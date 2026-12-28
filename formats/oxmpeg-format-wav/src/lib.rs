@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
+use oxmpeg_core::channel_layout::{ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -12,12 +14,23 @@ mod w64;
 
 #[cfg(test)]
 mod mux_tests;
+#[cfg(test)]
+mod test_util;
+
+/// Metadata key holding the raw `bext` chunk (hex encoded, including the
+/// chunk id, the little-endian size field, the payload and any pad byte).
+///
+/// The demuxer sets it and the muxer re-emits it verbatim, so a Broadcast
+/// Wave file survives a demux/mux cycle without losing fields the parser
+/// does not model (loudness, reserved bytes, non-UTF-8 text).
+pub const BEXT_RAW_KEY: &str = "bext_raw";
 
 /// WAVE format codes
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_ALAW: u16 = 0x0006;
 const WAVE_FORMAT_MULAW: u16 = 0x0007;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Metadata key carrying the raw payload of a `DISP` chunk as lowercase hex.
 /// The chunk starts with a 32-bit display type (1 = text, 2 = BMP picture,
@@ -32,12 +45,6 @@ pub(crate) const DISP_KEY: &str = "DISP";
 /// keeps the bytes verbatim and re-emits them on mux: the instrument
 /// definition survives a demux/mux round trip byte for byte.
 pub(crate) const INST_KEY: &str = "inst";
-
-/// Metadata key carrying the raw payload of a `smpl` sampler chunk as
-/// lowercase hex. FFmpeg's WAV demuxer ignores `smpl` entirely, so oxmpeg keeps
-/// the bytes verbatim and re-emits them on mux: sample loop points survive a
-/// demux/mux round trip byte for byte.
-pub(crate) const SMPL_KEY: &str = "smpl";
 
 /// Lowercase hex encoding, used to carry binary chunk payloads through the
 /// string-typed [`oxmpeg_core::metadata::Metadata`] container.
@@ -104,7 +111,7 @@ enum Rf64Mode {
     Always,
 }
 
-/// The 16-byte `fmt ` payload, shared by the header writer and the RF64
+/// The `fmt ` payload, shared by the header writer and the RF64
 /// conversion in [`WavMuxer::write_trailer`].
 #[derive(Clone, Copy)]
 struct WavFmt {
@@ -116,6 +123,12 @@ struct WavFmt {
     bits_per_sample: u16,
     /// RIFX: every integer in the header is big-endian.
     big_endian: bool,
+    /// `dwChannelMask` of a WAVEFORMATEXTENSIBLE fmt chunk (0 when the
+    /// stream layout has no WAV speaker mask).
+    channel_mask: u32,
+    /// Write a 40-byte WAVEFORMATEXTENSIBLE fmt chunk, like
+    /// `ff_put_wav_header()`.
+    extensible: bool,
 }
 
 impl WavFmt {
@@ -149,15 +162,64 @@ impl WavFmt {
         out
     }
 
-    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
-        let payload = self.payload();
-        io.write_bytes(b"fmt ")?;
+    /// The 16-byte WAVEFORMATEX payload with the stored format tag.
+    fn write_payload(&self, io: &mut BufferedIo) -> Result<()> {
+        self.write_base(io, self.format_tag)
+    }
+
+    /// One header integer in the file's byte order (RIFX is big-endian).
+    fn write_u16(&self, io: &mut BufferedIo, value: u16) -> Result<()> {
         if self.big_endian {
-            io.write_u32be(payload.len() as u32)?;
+            io.write_u16be(value)
         } else {
-            io.write_u32le(payload.len() as u32)?;
+            io.write_u16le(value)
         }
-        io.write_bytes(&payload)
+    }
+
+    fn write_u32(&self, io: &mut BufferedIo, value: u32) -> Result<()> {
+        if self.big_endian {
+            io.write_u32be(value)
+        } else {
+            io.write_u32le(value)
+        }
+    }
+
+    /// The 16-byte WAVEFORMATEX payload with an explicit format tag.
+    fn write_base(&self, io: &mut BufferedIo, format_tag: u16) -> Result<()> {
+        self.write_u16(io, format_tag)?;
+        self.write_u16(io, self.channels)?;
+        self.write_u32(io, self.sample_rate)?;
+        self.write_u32(io, self.byte_rate)?;
+        self.write_u16(io, self.block_align)?;
+        self.write_u16(io, self.bits_per_sample)?;
+        Ok(())
+    }
+
+    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        io.write_bytes(b"fmt ")?;
+        if self.extensible {
+            // WAVEFORMATEXTENSIBLE: the base fields, cbSize, valid bits,
+            // dwChannelMask and the SubFormat GUID.
+            self.write_u32(io, 40)?;
+            self.write_base(io, WAVE_FORMAT_EXTENSIBLE)?;
+            self.write_u16(io, 22)?; // cbSize
+            self.write_u16(io, self.bits_per_sample)?; // wValidBitsPerSample
+            self.write_u32(io, self.channel_mask)?; // dwChannelMask
+            // KSDATAFORMAT_SUBTYPE_<format_tag>, in the header byte order.
+            self.write_u32(io, u32::from(self.format_tag))?;
+            self.write_u32(io, 0x0010_0000)?;
+            self.write_u32(io, 0xAA00_0080)?;
+            self.write_u32(io, 0x719B_3800)?;
+        } else if self.format_tag == WAVE_FORMAT_PCM {
+            self.write_u32(io, 16)?; // WAVEFORMATEX
+            self.write_payload(io)?;
+        } else {
+            // ff_put_wav_header() appends a zero cbSize for non-PCM codecs.
+            self.write_u32(io, 18)?;
+            self.write_payload(io)?;
+            self.write_u16(io, 0)?; // cbSize
+        }
+        Ok(())
     }
 }
 
@@ -185,6 +247,8 @@ struct WavMuxer {
     /// Raw payload of a `DISP` chunk (displayable text/artwork), re-emitted
     /// verbatim before the data chunk when set.
     disp: Option<Vec<u8>>,
+    /// Container metadata collected through `set_metadata`.
+    metadata: Metadata,
     /// RF64 auto-mode promotion limit. Production uses the 32-bit size limit
     /// of the RIFF fields; unit tests lower it to exercise the rewrite path
     /// with real data instead of faking `data_size`.
@@ -193,9 +257,6 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
-    /// Raw payload of a `smpl` sampler chunk (loop points), re-emitted
-    /// verbatim before the data chunk when set.
-    smpl: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -213,10 +274,10 @@ impl WavMuxer {
             big_endian: false,
             fmt: None,
             disp: None,
+            metadata: Metadata::new(),
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
-            smpl: None,
             options: Vec::new(),
         }
     }
@@ -244,10 +305,23 @@ impl Muxer for WavMuxer {
             codec_id_to_wav_format(params.codec_id).ok_or(Error::InvalidArgument)?;
         self.big_endian = big_endian;
 
-        let nb_channels = params.channel_layout.nb_channels as u16;
+        let layout = &params.channel_layout;
+        let nb_channels = layout.nb_channels as u16;
         let sample_rate = params.sample_rate;
         let block_align = nb_channels * (bits_per_sample / 8);
         let byte_rate = sample_rate * block_align as u32;
+        // ff_put_wav_header(): WAVEFORMATEXTENSIBLE for a native layout other
+        // than mono/stereo, for sample rates above 48 kHz, and for PCM wider
+        // than 16 bits (IEEE float keeps its own tag). RIFX always keeps
+        // WAVEFORMATEX: parse_waveformatex() reads the SubFormat GUID's first
+        // two bytes big-endian for RIFX, so a standard little-endian GUID
+        // would demux as codec tag 0x0100 (CodecId::None).
+        let extensible = !big_endian
+            && ((layout.order == ChannelOrder::Native
+                && *layout != ChannelLayout::mono()
+                && *layout != ChannelLayout::stereo())
+                || sample_rate > 48000
+                || (bits_per_sample > 16 && format_tag != WAVE_FORMAT_IEEE_FLOAT));
         let fmt = WavFmt {
             format_tag,
             channels: nb_channels,
@@ -256,6 +330,8 @@ impl Muxer for WavMuxer {
             block_align,
             bits_per_sample,
             big_endian,
+            channel_mask: layout.wav_channel_mask().unwrap_or(0),
+            extensible,
         };
         self.fmt = Some(fmt);
 
@@ -331,12 +407,24 @@ impl Muxer for WavMuxer {
             write_chunk(io, b"inst", inst)?;
         }
 
-        // Sampler chunk (loop points), captured from the input and kept
-        // verbatim. FFmpeg's WAV muxer has no equivalent, so this is an
-        // oxmpeg-only passthrough; it goes before data like other header
-        // chunks and never overlaps the RF64 auto-mode rewrite region.
-        if let Some(smpl) = &self.smpl {
-            write_chunk(io, b"smpl", smpl)?;
+        // Broadcast Wave Extension: re-emit the chunk captured by the
+        // demuxer verbatim (wavenc.c writes it after fmt/fact, before data).
+        if let Some(raw) = self.metadata.get(BEXT_RAW_KEY) {
+            let chunk = decode_hex(raw).ok_or(Error::InvalidData)?;
+            let size = chunk
+                .get(4..8)
+                .map(|b| {
+                    if self.big_endian {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    } else {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+                    }
+                })
+                .ok_or(Error::InvalidData)?;
+            if chunk.len() < 8 || &chunk[..4] != b"bext" || chunk.len() != 8 + size + (size & 1) {
+                return Err(Error::InvalidData);
+            }
+            io.write_bytes(&chunk)?;
         }
 
         // data chunk header
@@ -473,11 +561,7 @@ impl Muxer for WavMuxer {
             // is rejected rather than silently muxing garbage.
             self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
-        if key.eq_ignore_ascii_case(SMPL_KEY) {
-            // The demuxer stores the raw chunk payload as hex; anything else
-            // is rejected rather than silently muxing garbage.
-            self.smpl = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
-        }
+        self.metadata.set(key, value);
         Ok(())
     }
 
