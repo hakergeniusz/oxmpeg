@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Oxmpeg
+GenericName=Media Player and Converter
+Comment=Pure-Rust FFmpeg rewrite with a GPUI desktop UI
+Exec=oxmpeg-gui %F
+Icon=io.github.hakergeniusz.Oxmpeg
+Terminal=false
+Categories=AudioVideo;Player;Video;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;audio/mpeg;audio/flac;audio/wav;
+Keywords=ffmpeg;video;audio;media;codec;transcode;
+StartupNotify=true
