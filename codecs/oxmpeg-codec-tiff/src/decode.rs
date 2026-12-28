@@ -556,18 +556,18 @@ impl TiffContext {
         if self.is_tiled {
             let tw = self.tile_width;
             let tl = self.tile_length;
-            let count_x = (self.width + tw - 1) / tw;
-            let count_y = (self.height + tl - 1) / tl;
+            let count_x = self.width.div_ceil(tw);
+            let count_y = self.height.div_ceil(tl);
             let mut tile_idx: u32 = 0;
             while tile_idx < count_x * count_y {
                 let tile_x = tile_idx % count_x;
                 let tile_y = tile_idx / count_x;
-                let tile_w = if tile_x == count_x - 1 && self.width % tw != 0 {
+                let tile_w = if tile_x == count_x - 1 && !self.width.is_multiple_of(tw) {
                     self.width % tw
                 } else {
                     tw
                 };
-                let tile_h = if tile_y == count_y - 1 && self.height % tl != 0 {
+                let tile_h = if tile_y == count_y - 1 && !self.height.is_multiple_of(tl) {
                     self.height % tl
                 } else {
                     tl
@@ -586,7 +586,7 @@ impl TiffContext {
                     return Err(invalid("invalid tile offset/size"));
                 }
                 let src = &data[off..off + cnt];
-                let tile_stride = ((tile_w as usize * self.bpp as usize) + 7) / 8;
+                let tile_stride = (tile_w as usize * self.bpp as usize).div_ceil(8);
 
                 let mut tile_plane = vec![0u8; tile_stride * tile_h as usize];
                 match self.unpack_strip(&mut tile_plane, tile_stride, src, 0, tile_h as usize, pal8)
