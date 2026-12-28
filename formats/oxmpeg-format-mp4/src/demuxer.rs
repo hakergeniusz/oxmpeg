@@ -1,6 +1,6 @@
 // MP4 demuxer implementation.
 //
-// Reads standard (non-fragmented) MP4/M4A/M4V files with H.264 video and/or
+// Reads standard and fragmented MP4/M4A/M4V files with H.264 video and/or
 // AAC audio. Builds a flat per-sample index at header time for O(1) packet
 // reads and efficient seeking.
 //
