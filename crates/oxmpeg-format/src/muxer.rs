@@ -4,7 +4,10 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Result;
 use oxmpeg_core::packet::Packet;
 
-use oxmpeg_codec::bitstream_filter::{BitstreamFilter, create_initialized_bitstream_filter};
+use oxmpeg_codec::bitstream_filter::{
+    BitstreamFilter, create_initialized_bitstream_filter,
+    create_initialized_bitstream_filter_with_options,
+};
 use oxmpeg_codec::decoder::CodecParameters;
 
 use crate::demuxer::{Chapter, Program, Stream};
@@ -119,6 +122,23 @@ pub trait Muxer: Send {
     fn bitstream_filters(&self) -> &'static [&'static str] {
         &[]
     }
+
+    /// Names and private options of the per-stream bitstream filters FFmpeg
+    /// applies before muxing (e.g. IVF attaches `av1_metadata` with
+    /// `td=insert`).
+    ///
+    /// When non-empty, this takes precedence over [`Muxer::bitstream_filters`].
+    /// Each entry is `(filter_name, &[(key, value), ...])`, mirroring FFmpeg's
+    /// `ff_stream_add_bitstream_filter()` and the option syntax accepted by
+    /// `av_bsf_list_parse_str()`.
+    ///
+    /// Additive default: an empty slice, so muxers that only need name-only
+    /// filters keep using [`Muxer::bitstream_filters`].
+    fn bitstream_filter_specs(
+        &self,
+    ) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+        &[]
+    }
 }
 
 /// Instantiate and initialize the bitstream filter chain declared by a muxer
@@ -131,6 +151,27 @@ pub fn create_bitstream_filters(
     names
         .iter()
         .map(|name| create_initialized_bitstream_filter(name, params))
+        .collect()
+}
+
+/// Instantiate and initialize a bitstream filter chain declared by a muxer,
+/// including per-filter private options.
+///
+/// This mirrors FFmpeg's `ff_stream_add_bitstream_filter(name, args)` / the
+/// `name=key=value` syntax parsed by `av_bsf_list_parse_str()`.
+pub fn create_bitstream_filters_with_specs(
+    specs: &[(&'static str, &'static [(&'static str, &'static str)])],
+    params: &CodecParameters,
+) -> Result<Vec<Box<dyn BitstreamFilter>>> {
+    specs
+        .iter()
+        .map(|(name, options)| {
+            let options: Vec<(String, String)> = options
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            create_initialized_bitstream_filter_with_options(name, params, &options)
+        })
         .collect()
 }
 
