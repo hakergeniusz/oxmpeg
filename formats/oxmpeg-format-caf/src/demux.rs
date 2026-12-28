@@ -1105,15 +1105,17 @@ mod tests {
 
     /// Build a minimal CAF byte stream: `caff` header, an LPCM stereo `desc`
     /// chunk, a `pakt` chunk with the given priming and remainder, and a
-    /// `data` chunk holding `num_packets * bytes_per_packet` zero bytes.
-    fn make_caf(
+    /// `data` chunk holding `data_len` zero bytes. `pakt_num_packets` is the
+    /// packet count stored in the packet table; pass `0` to let the demuxer
+    /// derive it from the data size (like FFmpeg when `pakt` precedes `data`).
+    fn make_caf_with_data_len(
         bytes_per_packet: u32,
         frames_per_packet: u32,
         priming: u32,
         remainder: u32,
-        num_packets: i64,
+        pakt_num_packets: i64,
+        data_len: usize,
     ) -> Vec<u8> {
-        let data_len = (num_packets as usize) * (bytes_per_packet as usize);
         let mut buf = Vec::new();
         buf.extend_from_slice(b"caff");
         buf.extend_from_slice(&1u16.to_be_bytes()); // version
@@ -1132,9 +1134,10 @@ mod tests {
         // pakt chunk.
         buf.extend_from_slice(b"pakt");
         buf.extend_from_slice(&24u64.to_be_bytes());
-        buf.extend_from_slice(&(num_packets as u64).to_be_bytes());
-        let valid_frames =
-            i64::from(frames_per_packet) * num_packets - i64::from(priming) - i64::from(remainder);
+        buf.extend_from_slice(&(pakt_num_packets as u64).to_be_bytes());
+        let valid_frames = i64::from(frames_per_packet) * pakt_num_packets
+            - i64::from(priming)
+            - i64::from(remainder);
         buf.extend_from_slice(&(valid_frames as u64).to_be_bytes());
         buf.extend_from_slice(&priming.to_be_bytes());
         buf.extend_from_slice(&remainder.to_be_bytes());
@@ -1144,6 +1147,27 @@ mod tests {
         buf.extend_from_slice(&0u32.to_be_bytes()); // edit count
         buf.resize(buf.len() + data_len, 0);
         buf
+    }
+
+    /// Build a minimal CAF byte stream: `caff` header, an LPCM stereo `desc`
+    /// chunk, a `pakt` chunk with the given priming and remainder, and a
+    /// `data` chunk holding `num_packets * bytes_per_packet` zero bytes.
+    fn make_caf(
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        priming: u32,
+        remainder: u32,
+        num_packets: i64,
+    ) -> Vec<u8> {
+        let data_len = (num_packets as usize) * (bytes_per_packet as usize);
+        make_caf_with_data_len(
+            bytes_per_packet,
+            frames_per_packet,
+            priming,
+            remainder,
+            num_packets,
+            data_len,
+        )
     }
 
     /// Returns the SkipSamples side data payload of a packet, if present.
@@ -1387,6 +1411,68 @@ mod tests {
             demuxer.read_header(&mut io),
             Err(Error::InvalidData)
         ));
+    }
+
+    #[test]
+    fn desc_constant_fpp_duration_from_pakt_priming_and_remainder() {
+        // FFmpeg read_pakt_chunk(): st->duration = frames_per_packet * num_packets - priming,
+        // then st->duration -= remainder.  (libavformat/cafdec.c:318 and 332)
+        // Here: 1024 * 3 - 512 - 256 = 2304 frames.
+        let bytes_per_packet = 4096u32;
+        let frames_per_packet = 1024u32;
+        let priming = 512u32;
+        let remainder = 256u32;
+        let num_packets = 3i64;
+        let caf = make_caf(
+            bytes_per_packet,
+            frames_per_packet,
+            priming,
+            remainder,
+            num_packets,
+        );
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.duration, 2304);
+        assert_eq!(header.streams[0].duration, 2304);
+        assert_eq!(demuxer.num_packets, num_packets);
+    }
+
+    #[test]
+    fn desc_constant_fpp_pakt_num_packets_zero_derives_from_data_size() {
+        // FFmpeg: when the packet table reports zero packets and the data size is
+        // known, num_packets = data_size / bytes_per_packet. (cafdec.c:306-310)
+        // Here: 1024 * (8192 / 4096) - 0 - 0 = 2048 frames.
+        let bytes_per_packet = 4096u32;
+        let frames_per_packet = 1024u32;
+        let priming = 0u32;
+        let remainder = 0u32;
+        let pakt_num_packets = 0i64;
+        let data_packets = 2i64;
+        let caf = make_caf_with_data_len(
+            bytes_per_packet,
+            frames_per_packet,
+            priming,
+            remainder,
+            pakt_num_packets,
+            data_packets as usize * bytes_per_packet as usize,
+        );
+        let mut io = BufferedIo::new(Box::new(MemIo {
+            data: caf,
+            pos: 0,
+            seekable: true,
+        }));
+        let mut demuxer = CafDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.duration, 2048);
+        assert_eq!(header.streams[0].duration, 2048);
+        assert_eq!(demuxer.num_packets, data_packets);
     }
 
     fn push_u16be(v: &mut Vec<u8>, n: u16) {
