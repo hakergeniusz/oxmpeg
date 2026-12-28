@@ -860,19 +860,10 @@ mod tests {
     #[test]
     fn validate_asc_rejects_truncated_extradata() {
         // A single byte should be rejected as truncated AudioSpecificConfig.
-        assert_eq!(
-            validate_asc(&[0x12]).err(),
-            Some(Error::InvalidData)
-        );
+        assert_eq!(validate_asc(&[0x12]).err(), Some(Error::InvalidData));
         // Two bytes with chan_config = 15 is invalid.
-        assert_eq!(
-            validate_asc(&[0x12, 0x78]).err(),
-            Some(Error::InvalidData)
-        );
+        assert_eq!(validate_asc(&[0x12, 0x78]).err(), Some(Error::InvalidData));
         // Valid LC config should still pass.
-        assert_eq!(
-            validate_asc(&[0x12, 0x10]).err(),
-            None
-        );
+        assert_eq!(validate_asc(&[0x12, 0x10]).err(), None);
     }
 }
