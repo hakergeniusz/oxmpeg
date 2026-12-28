@@ -90,12 +90,39 @@ pub enum ChannelOrder {
 }
 
 /// Audio channel layout.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelLayout {
     pub order: ChannelOrder,
     pub nb_channels: i32,
     pub channels: Vec<Channel>,
 }
+
+/// WAV/WAVEFORMATEXTENSIBLE speaker mask bits in native channel order.
+///
+/// The bit positions are the `SPEAKER_*` values of `WAVAudioChannelConfig`
+/// (ksmedia.h), which match FFmpeg's `AVChannel` values for the first 18
+/// speakers. Mask bits above these are reserved and carry no channel we can
+/// represent.
+const WAV_CHANNELS: [(u32, Channel); 18] = [
+    (1 << 0, Channel::FrontLeft),
+    (1 << 1, Channel::FrontRight),
+    (1 << 2, Channel::FrontCenter),
+    (1 << 3, Channel::LowFrequency),
+    (1 << 4, Channel::BackLeft),
+    (1 << 5, Channel::BackRight),
+    (1 << 6, Channel::FrontLeftOfCenter),
+    (1 << 7, Channel::FrontRightOfCenter),
+    (1 << 8, Channel::BackCenter),
+    (1 << 9, Channel::SideLeft),
+    (1 << 10, Channel::SideRight),
+    (1 << 11, Channel::TopCenter),
+    (1 << 12, Channel::TopFrontLeft),
+    (1 << 13, Channel::TopFrontCenter),
+    (1 << 14, Channel::TopFrontRight),
+    (1 << 15, Channel::TopBackLeft),
+    (1 << 16, Channel::TopBackCenter),
+    (1 << 17, Channel::TopBackRight),
+];
 
 impl ChannelLayout {
     /// Mono layout: front center.
@@ -174,44 +201,41 @@ impl ChannelLayout {
     /// - bit 9: SIDE_LEFT
     /// - bit 10: SIDE_RIGHT
     pub fn from_wav_channel_mask(mask: u32) -> Self {
-        const WAV_CHANNELS: [(u32, Channel); 18] = [
-            (1 << 0, Channel::FrontLeft),
-            (1 << 1, Channel::FrontRight),
-            (1 << 2, Channel::FrontCenter),
-            (1 << 3, Channel::LowFrequency),
-            (1 << 4, Channel::BackLeft),
-            (1 << 5, Channel::BackRight),
-            (1 << 6, Channel::FrontLeftOfCenter),
-            (1 << 7, Channel::FrontRightOfCenter),
-            (1 << 8, Channel::BackCenter),
-            (1 << 9, Channel::SideLeft),
-            (1 << 10, Channel::SideRight),
-            (1 << 11, Channel::TopCenter),
-            (1 << 12, Channel::TopFrontLeft),
-            (1 << 13, Channel::TopFrontCenter),
-            (1 << 14, Channel::TopFrontRight),
-            (1 << 15, Channel::TopBackLeft),
-            (1 << 16, Channel::TopBackCenter),
-            (1 << 17, Channel::TopBackRight),
-        ];
-
         if mask == 0 {
             return Self::unspec(0);
         }
 
-        let mut channels = Vec::new();
-        for &(bit, channel) in &WAV_CHANNELS {
-            if mask & bit != 0 {
-                channels.push(channel);
-            }
-        }
+        let channels: Vec<Channel> = WAV_CHANNELS
+            .iter()
+            .filter(|(bit, _)| mask & bit != 0)
+            .map(|&(_, channel)| channel)
+            .collect();
 
-        let nb_channels = channels.len() as i32;
         Self {
             order: ChannelOrder::Native,
-            nb_channels,
+            nb_channels: channels.len() as i32,
             channels,
         }
+    }
+
+    /// The WAV/WAVEFORMATEXTENSIBLE speaker mask for this layout, or `None`
+    /// when the layout is not native or contains a channel WAV cannot express.
+    ///
+    /// This is the inverse of [`Self::from_wav_channel_mask`]; reserved mask
+    /// bits above the 18 defined speakers are never produced.
+    pub fn wav_channel_mask(&self) -> Option<u32> {
+        if self.order != ChannelOrder::Native {
+            return None;
+        }
+        let mut mask = 0;
+        for channel in &self.channels {
+            let bit = WAV_CHANNELS
+                .iter()
+                .find(|(_, c)| c == channel)
+                .map(|(bit, _)| *bit)?;
+            mask |= bit;
+        }
+        Some(mask)
     }
 }
 

@@ -38,6 +38,8 @@ mod tags;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
+
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
@@ -208,6 +210,8 @@ struct AsfDemuxer {
     streams: Vec<AsfStream>,
     /// max number of streams, bitrate for each (for streaming)
     stream_bitrates: [u32; MAX_STREAMS],
+    /// display aspect ratio per ASF stream number (container uses index 0)
+    dar: [(i32, i32); MAX_STREAMS],
     /// max number of streams, language for each (RFC1766, e.g. en-US)
     stream_languages: [String; MAX_STREAMS],
     /// Streams returned by read_header, in creation order.
@@ -254,6 +258,11 @@ struct AsfDemuxer {
     index: Vec<IndexEntry>,
     index_stream: usize,
     header_read: bool,
+    /// Attached-picture packets from `WM/Picture` byte-array metadata.
+    /// FFmpeg queues these via `ff_add_attached_pic()` / demuxer-attached
+    /// picture plumbing; we drain them at `read_packet()` start, matching the
+    /// queue-then-drain pattern used by the Ogg demuxer.
+    pending_pictures: VecDeque<Packet>,
 }
 
 impl Default for AsfDemuxer {
@@ -268,6 +277,7 @@ impl AsfDemuxer {
             asfid2avid: [-1; MAX_STREAMS],
             streams: (0..MAX_STREAMS).map(|_| AsfStream::default()).collect(),
             stream_bitrates: [0; MAX_STREAMS],
+            dar: [(0, 0); MAX_STREAMS],
             stream_languages: std::array::from_fn(|_| String::new()),
             out_streams: Vec::new(),
             out_stream_ids: Vec::new(),
@@ -303,6 +313,7 @@ impl AsfDemuxer {
             index: Vec::new(),
             index_stream: 0,
             header_read: false,
+            pending_pictures: VecDeque::new(),
         }
     }
 }
@@ -401,6 +412,56 @@ fn rescale(a: i64, b: i64, c: i64) -> i64 {
     r as i64
 }
 
+/// `ff_id3v2_picture_types` name lookup (same table as FFmpeg).
+fn picture_type_name(index: u32) -> &'static str {
+    const TYPES: [&str; 21] = [
+        "Other",
+        "32x32 pixels 'file icon'",
+        "Other file icon",
+        "Cover (front)",
+        "Cover (back)",
+        "Leaflet page",
+        "Media (e.g. label side of CD)",
+        "Lead artist/lead performer/soloist",
+        "Artist/performer",
+        "Conductor",
+        "Band/Orchestra",
+        "Composer",
+        "Lyricist/text writer",
+        "Recording Location",
+        "During recording",
+        "During performance",
+        "Movie/video screen capture",
+        "A bright coloured fish",
+        "Illustration",
+        "Band/artist logotype",
+        "Publisher/Studio logotype",
+    ];
+    TYPES.get(index as usize).copied().unwrap_or("Other")
+}
+
+/// Map ASF `WM/Picture` MIME type to a codec id (FFmpeg `ff_id3v2_mime_tags`
+/// subset relevant for attached pictures, plus common uppercase aliases).
+fn asf_picture_mime_to_codec_id(mime: &str) -> Option<CodecId> {
+    if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
+        Some(CodecId::Mjpeg)
+    } else if mime.eq_ignore_ascii_case("image/png") {
+        Some(CodecId::Png)
+    } else if mime.eq_ignore_ascii_case("image/gif") {
+        Some(CodecId::Gif)
+    } else if mime.eq_ignore_ascii_case("image/bmp") {
+        Some(CodecId::Bmp)
+    } else if mime.eq_ignore_ascii_case("image/tiff") {
+        Some(CodecId::Tiff)
+    } else if mime.eq_ignore_ascii_case("image/webp") {
+        Some(CodecId::Webp)
+    } else if mime.eq_ignore_ascii_case("image/jxl") {
+        Some(CodecId::JpegXl)
+    } else {
+        None
+    }
+}
+
 /// `get_value()`: read a scalar metadata value.
 fn get_value(io: &mut BufferedIo, value_type: i64) -> Result<u64> {
     Ok(match value_type {
@@ -412,69 +473,212 @@ fn get_value(io: &mut BufferedIo, value_type: i64) -> Result<u64> {
     })
 }
 
-/// `get_tag()`: read one metadata tag of `len` bytes and always leave the
-/// I/O context at `off + len`.
-fn get_tag(
-    io: &mut BufferedIo,
-    metadata: &mut Metadata,
-    key: &str,
-    value_type: i64,
-    len: i64,
-    export_xmp: bool,
-) -> Result<()> {
-    let off = io.tell()?;
-    if len < 0 {
-        return Ok(());
-    }
-    // FFmpeg asserts (unsigned)len < (INT_MAX - 22) / 2 instead; skip the
-    // tag rather than abort on a crafted length.
-    if len > (i64::from(i32::MAX) - 22) / 2 {
-        warn!(key, len, "ASF tag too large, skipping");
-        io.seek(off + len as u64)?;
-        return Ok(());
-    }
-    if !export_xmp && key.starts_with("xmp") {
-        io.seek(off + len as u64)?;
-        return Ok(());
-    }
-    let value = match value_type {
-        ASF_UNICODE => read_utf16le(io, len as usize, usize::MAX)?.0,
-        -1 => {
-            // ASCII
-            let data = io.read_bytes(len as usize)?;
-            String::from_utf8_lossy(&data).into_owned()
-        }
-        ASF_BYTE_ARRAY => {
-            // ff_asf_handle_byte_array(): attached pictures and ID3 tags are
-            // not supported, so the payload is skipped.
-            debug!(key, len, "Unsupported byte array in tag");
-            io.seek(off + len as u64)?;
-            return Ok(());
-        }
-        ASF_BOOL | ASF_DWORD | ASF_QWORD | ASF_WORD => get_value(io, value_type)?.to_string(),
-        ASF_GUID => {
-            debug!(key, "Unsupported GUID value in tag");
-            io.seek(off + len as u64)?;
-            return Ok(());
-        }
-        _ => {
-            debug!(key, value_type, "Unsupported value type in tag");
-            io.seek(off + len as u64)?;
-            return Ok(());
-        }
-    };
-    if !value.is_empty() {
-        metadata.set(key, value);
-    }
-    io.seek(off + len as u64)?;
-    Ok(())
-}
+// `get_tag` is implemented as `AsfDemuxer::get_tag()`.
 
 // ---------------------------------------------------------------------------
 // Header Object parsing (asf_read_header and friends)
 // ---------------------------------------------------------------------------
 
 impl AsfDemuxer {
+    /// `get_tag()`: read one metadata tag of `len` bytes and always leave the
+    /// I/O context at `off + len`.
+    fn get_tag(
+        &mut self,
+        io: &mut BufferedIo,
+        metadata: &mut Metadata,
+        key: &str,
+        value_type: i64,
+        len: i64,
+    ) -> Result<()> {
+        let off = io.tell()?;
+        if len < 0 {
+            return Ok(());
+        }
+        // FFmpeg asserts (unsigned)len < (INT_MAX - 22) / 2 instead; skip the
+        // tag rather than abort on a crafted length.
+        if len > (i64::from(i32::MAX) - 22) / 2 {
+            warn!(key, len, "ASF tag too large, skipping");
+            io.seek(off + len as u64)?;
+            return Ok(());
+        }
+        if !self.export_xmp && key.starts_with("xmp") {
+            io.seek(off + len as u64)?;
+            return Ok(());
+        }
+        let value = match value_type {
+            ASF_UNICODE => read_utf16le(io, len as usize, usize::MAX)?.0,
+            -1 => {
+                // ASCII
+                let data = io.read_bytes(len as usize)?;
+                String::from_utf8_lossy(&data).into_owned()
+            }
+            ASF_BYTE_ARRAY => {
+                // FFmpeg's ff_asf_handle_byte_array() handles WM/Picture and
+                // ID3 byte arrays; everything else is logged and skipped.
+                // Always restore the I/O position to the end of the value, like
+                // FFmpeg's get_tag() finish path.
+                let res = self.handle_byte_array(io, metadata, key, len);
+                io.seek(off + len as u64)?;
+                match res {
+                    Ok(true) => {}
+                    Ok(false) => debug!(key, len, "Unsupported byte array in tag"),
+                    Err(e) => return Err(e),
+                }
+                return Ok(());
+            }
+            ASF_BOOL | ASF_DWORD | ASF_QWORD | ASF_WORD => get_value(io, value_type)?.to_string(),
+            ASF_GUID => {
+                debug!(key, "Unsupported GUID value in tag");
+                io.seek(off + len as u64)?;
+                return Ok(());
+            }
+            _ => {
+                debug!(key, value_type, "Unsupported value type in tag");
+                io.seek(off + len as u64)?;
+                return Ok(());
+            }
+        };
+        if !value.is_empty() {
+            metadata.set(key, value);
+        }
+        io.seek(off + len as u64)?;
+        Ok(())
+    }
+
+    /// `ff_asf_handle_byte_array()`: dispatch WM/Picture and ID3 byte arrays.
+    /// Returns Ok(true) when handled, Ok(false) when unknown (caller logs),
+    /// or Err for malformed data.
+    fn handle_byte_array(
+        &mut self,
+        io: &mut BufferedIo,
+        metadata: &mut Metadata,
+        key: &str,
+        len: i64,
+    ) -> Result<bool> {
+        if key == "WM/Picture" {
+            self.read_asf_picture(io, len)?;
+            Ok(true)
+        } else if key == "ID3" {
+            self.read_id3_byte_array(io, metadata, len)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// `asf_read_picture()` from FFmpeg's `libavformat/asf.c`.
+    fn read_asf_picture(&mut self, io: &mut BufferedIo, mut len: i64) -> Result<()> {
+        // type + picsize + mime + desc
+        if len < 1 + 4 + 2 + 2 {
+            warn!(len, "Invalid attached picture size");
+            return Err(Error::InvalidData);
+        }
+
+        // picture type
+        let mut picture_type = io.read_u8()? as i64;
+        len -= 1;
+        if !(0..21).contains(&picture_type) {
+            warn!(picture_type, "Unknown attached picture type");
+            picture_type = 0;
+        }
+
+        // picture data size
+        let picsize = i64::from(io.read_u32le()?);
+        len -= 4;
+
+        // picture MIME type
+        let (mimetype, consumed) = read_utf16le(io, len as usize, 64)?;
+        len -= consumed as i64;
+
+        let codec_id = match asf_picture_mime_to_codec_id(&mimetype) {
+            Some(id) => id,
+            None => {
+                warn!(mimetype = %mimetype, "Unknown attached picture mimetype");
+                return Ok(());
+            }
+        };
+
+        if picsize >= len || (len - picsize) * 2 + 1 > i64::from(i32::MAX) {
+            warn!(picsize, len, "Invalid attached picture data size");
+            return Err(Error::InvalidData);
+        }
+
+        // picture description
+        let desc_bytes = (len - picsize) as usize;
+        let (desc, consumed) = read_utf16le(io, desc_bytes, desc_bytes * 2 + 1)?;
+        let remaining = desc_bytes.saturating_sub(consumed);
+        if remaining > 0 {
+            io.skip(remaining as u64)?;
+        }
+
+        // picture data
+        let picture_data = io.read_bytes(picsize as usize)?;
+
+        let index = self.out_streams.len();
+        let mut params = CodecParameters::new(codec_id, MediaType::Video);
+        params.width = 0;
+        params.height = 0;
+        let mut stream = Stream::new(index, params);
+        // avformat_new_stream() defaults to 1/90000 for new streams.
+        stream.time_base = Rational::new(1, 90_000);
+        stream
+            .metadata
+            .set("comment", picture_type_name(picture_type as u32));
+        if !desc.is_empty() {
+            stream.metadata.set("title", desc);
+        }
+        self.out_streams.push(stream);
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&picture_data);
+        pkt.stream_index = index;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.flags = PacketFlags::KEY;
+        self.pending_pictures.push_back(pkt);
+
+        Ok(())
+    }
+
+    /// `get_id3_tag()` from FFmpeg's `libavformat/asf.c`: parse ID3v2 tags
+    /// from a byte-array payload and merge metadata into the current tag
+    /// target. FFmpeg reads into the format context; we merge into the
+    /// `metadata` target passed to `get_tag()` (file-level or per-stream,
+    /// depending on the ASF metadata object context) to respect borrow
+    /// constraints while keeping the parsed tags visible in the same metadata
+    /// scope as neighboring ASF tags.
+    fn read_id3_byte_array(
+        &mut self,
+        io: &mut BufferedIo,
+        metadata: &mut Metadata,
+        len: i64,
+    ) -> Result<()> {
+        if len < 0 {
+            return Err(Error::InvalidData);
+        }
+        let data = io.read_bytes(len as usize)?;
+        match oxmpeg_format::id3v2::parse_tags(&data) {
+            Ok((tags, _consumed)) => {
+                for tag in tags {
+                    for (k, v) in tag.metadata.iter() {
+                        if !k.is_empty() && !v.is_empty() {
+                            metadata.set(k, v);
+                        }
+                    }
+                    // CHAP/TOC frames are not represented in ASF demuxer
+                    // chapter output here; FFmpeg's get_id3_tag would parse
+                    // them, but ASF already has its own marker/chapters. The
+                    // metadata merge is the parity-relevant part for ID3
+                    // byte-array tags.
+                }
+            }
+            Err(e) => {
+                debug!(len, err = %e, "Failed to parse ASF ID3 byte array");
+            }
+        }
+        Ok(())
+    }
+
     /// `asf_read_file_properties()`.
     fn read_file_properties(&mut self, io: &mut BufferedIo, metadata: &mut Metadata) -> Result<()> {
         self.hdr.guid = read_guid(io)?;
@@ -706,38 +910,10 @@ impl AsfDemuxer {
         let len3 = io.read_u16le()?;
         let len4 = io.read_u16le()?;
         let len5 = io.read_u16le()?;
-        get_tag(
-            io,
-            metadata,
-            "title",
-            ASF_UNICODE,
-            i64::from(len1),
-            self.export_xmp,
-        )?;
-        get_tag(
-            io,
-            metadata,
-            "author",
-            ASF_UNICODE,
-            i64::from(len2),
-            self.export_xmp,
-        )?;
-        get_tag(
-            io,
-            metadata,
-            "copyright",
-            ASF_UNICODE,
-            i64::from(len3),
-            self.export_xmp,
-        )?;
-        get_tag(
-            io,
-            metadata,
-            "comment",
-            ASF_UNICODE,
-            i64::from(len4),
-            self.export_xmp,
-        )?;
+        self.get_tag(io, metadata, "title", ASF_UNICODE, i64::from(len1))?;
+        self.get_tag(io, metadata, "author", ASF_UNICODE, i64::from(len2))?;
+        self.get_tag(io, metadata, "copyright", ASF_UNICODE, i64::from(len3))?;
+        self.get_tag(io, metadata, "comment", ASF_UNICODE, i64::from(len4))?;
         io.skip(u64::from(len5))?;
         Ok(())
     }
@@ -772,12 +948,12 @@ impl AsfDemuxer {
             // My sample has that stream set to 0 maybe that mean the container.
             // ASF stream count starts at 1. I am using 0 to the container value
             // since it's unused.
-            if name == "AspectRatioX" || name == "AspectRatioY" {
-                // FFmpeg stores these as the display aspect ratio; `Stream`
-                // has no SAR field, so consume the value (DIVERGENCES.md).
-                let _ = get_value(io, value_type)?;
+            if name == "AspectRatioX" {
+                self.dar[0].0 = get_value(io, value_type)? as i32;
+            } else if name == "AspectRatioY" {
+                self.dar[0].1 = get_value(io, value_type)? as i32;
             } else {
-                get_tag(io, metadata, &name, value_type, value_len, self.export_xmp)?;
+                self.get_tag(io, metadata, &name, value_type, value_len)?;
             }
         }
         Ok(())
@@ -818,31 +994,29 @@ impl AsfDemuxer {
                 name_len_utf16, value_type, value_len, name, "ASF metadata entry"
             );
 
-            if name == "AspectRatioX" || name == "AspectRatioY" {
-                // FFmpeg stores these as the display aspect ratio; `Stream`
-                // has no SAR field, so consume the value (DIVERGENCES.md).
-                let _ = get_value(io, value_type)?;
+            if name == "AspectRatioX" {
+                let aspect_x = get_value(io, value_type)? as i32;
+                if (stream_num as usize) < MAX_STREAMS {
+                    self.dar[stream_num as usize].0 = aspect_x;
+                }
+            } else if name == "AspectRatioY" {
+                let aspect_y = get_value(io, value_type)? as i32;
+                if (stream_num as usize) < MAX_STREAMS {
+                    self.dar[stream_num as usize].1 = aspect_y;
+                }
             } else if stream_num > 0 && usize::from(stream_num) < MAX_STREAMS {
                 let mut stream_meta =
                     std::mem::take(&mut self.streams[usize::from(stream_num)].metadata);
-                get_tag(
+                self.get_tag(
                     io,
                     &mut stream_meta,
                     &name,
                     value_type,
                     i64::from(value_len),
-                    self.export_xmp,
                 )?;
                 self.streams[usize::from(stream_num)].metadata = stream_meta;
             } else {
-                get_tag(
-                    io,
-                    metadata,
-                    &name,
-                    value_type,
-                    i64::from(value_len),
-                    self.export_xmp,
-                )?;
+                self.get_tag(io, metadata, &name, value_type, i64::from(value_len))?;
             }
         }
         Ok(())
@@ -1242,9 +1416,11 @@ impl AsfDemuxer {
                         let aspect_num = u32::from(io.read_u8()?);
                         let aspect_den = u32::from(io.read_u8()?);
                         if aspect_num > 0 && aspect_den > 0 && self.stream_index >= 0 {
-                            // FFmpeg stores this as the stream's sample aspect
-                            // ratio; oxmpeg's `Stream` has no SAR field, so it
-                            // is parsed and dropped (DIVERGENCES.md).
+                            let si = self.stream_index as usize;
+                            if si < self.out_streams.len() {
+                                self.out_streams[si].sample_aspect_ratio =
+                                    Rational::new(aspect_num as i32, aspect_den as i32);
+                            }
                         }
                     }
                     0x2A => {
@@ -1800,6 +1976,10 @@ impl AsfDemuxer {
 // ---------------------------------------------------------------------------
 
 impl Demuxer for AsfDemuxer {
+    fn updated_streams(&self) -> Option<&[Stream]> {
+        Some(&self.out_streams)
+    }
+
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
         let g = read_guid(io)?;
         if g != ASF_HEADER {
@@ -1893,17 +2073,37 @@ impl Demuxer for AsfDemuxer {
             if st.codec_params.bit_rate == 0 {
                 st.codec_params.bit_rate = i64::from(self.stream_bitrates[i]);
             }
-            // FFmpeg also sets sample_aspect_ratio from asf->dar[i]; Stream
-            // has no SAR field (DIVERGENCES.md).
+            if self.dar[i].0 > 0 && self.dar[i].1 > 0 {
+                let (n, d, _) = oxmpeg_core::rational::reduce(
+                    i64::from(self.dar[i].0),
+                    i64::from(self.dar[i].1),
+                    i64::from(i32::MAX),
+                );
+                st.sample_aspect_ratio = Rational::new(n, d);
+            } else if self.dar[0].0 > 0
+                && self.dar[0].1 > 0
+                && st.codec_params.media_type == MediaType::Video
+            {
+                // Use ASF container value if the stream doesn't set AR.
+                let (n, d, _) = oxmpeg_core::rational::reduce(
+                    i64::from(self.dar[0].0),
+                    i64::from(self.dar[0].1),
+                    i64::from(i32::MAX),
+                );
+                st.sample_aspect_ratio = Rational::new(n, d);
+            }
             // copy and convert language codes to the frontend
             if self.streams[i].stream_language_index < 128 {
                 let rfc1766 =
                     &self.stream_languages[self.streams[i].stream_language_index as usize];
                 if rfc1766.len() > 1 {
-                    // FFmpeg converts the primary tag to ISO 639-2; keep the
-                    // raw RFC 1766 primary tag (DIVERGENCES.md).
-                    let primary = rfc1766[..2].to_string();
-                    st.metadata.set("language", primary);
+                    // FFmpeg converts the RFC 1766 primary tag (first two
+                    // bytes, country code ignored) to ISO 639-2/B and only
+                    // sets the metadata when a conversion exists.
+                    let primary = &rfc1766[..2];
+                    if let Some(language) = tags::rfc1766_to_iso639_2(primary) {
+                        st.metadata.set("language", language);
+                    }
                 }
             }
         }
@@ -1937,6 +2137,9 @@ impl Demuxer for AsfDemuxer {
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
         if !self.header_read {
             return Err(Error::InvalidData);
+        }
+        if let Some(pkt) = self.pending_pictures.pop_front() {
+            return Ok(pkt);
         }
         loop {
             match self.parse_packet(io)? {
