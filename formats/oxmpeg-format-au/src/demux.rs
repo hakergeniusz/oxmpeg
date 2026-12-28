@@ -51,6 +51,10 @@ pub fn au_tag_to_codec(tag: u32) -> Option<CodecId> {
         5 => Some(CodecId::PcmS32be),
         6 => Some(CodecId::PcmF32be),
         7 => Some(CodecId::PcmF64be),
+        23 => Some(CodecId::AdpcmG726Le), // G.726LE encoding 23 (4-bit)
+        24 => Some(CodecId::AdpcmG722),   // G.722 encoding 24
+        25 => Some(CodecId::AdpcmG726Le), // G.726LE encoding 25 (3-bit)
+        26 => Some(CodecId::AdpcmG726Le), // G.726LE encoding 26 (5-bit)
         27 => Some(CodecId::PcmAlaw),
         _ => None,
     }
@@ -67,6 +71,8 @@ pub fn codec_to_au_tag(codec_id: CodecId) -> Option<u32> {
         CodecId::PcmF32be => Some(6),
         CodecId::PcmF64be => Some(7),
         CodecId::PcmAlaw => Some(27),
+        CodecId::AdpcmG726Le => Some(23), // G.726LE encoding 23 (default)
+        CodecId::AdpcmG722 => Some(24),   // G.722 encoding 24
         _ => None,
     }
 }
@@ -79,6 +85,9 @@ pub fn bits_per_sample(codec_id: CodecId) -> u32 {
         CodecId::PcmS24le | CodecId::PcmS24be => 24,
         CodecId::PcmS32le | CodecId::PcmS32be | CodecId::PcmF32le | CodecId::PcmF32be => 32,
         CodecId::PcmF64le | CodecId::PcmF64be => 64,
+        // ADPCM codecs with variable bits per sample per encoding tag
+        CodecId::AdpcmG726Le => 4, // default; actual bps depends on AU encoding tag (23→4, 25→3, 26→5)
+        CodecId::AdpcmG722 => 16,  // G.722 is 16-bit per sample
         _ => 0,
     }
 }

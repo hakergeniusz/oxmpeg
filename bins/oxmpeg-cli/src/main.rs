@@ -6865,6 +6865,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::PcmDvda
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
+        | CodecId::AdpcmG726Le
+        | CodecId::AdpcmG722
         | CodecId::AdpcmCt
         | CodecId::AdpcmSbpro4
         | CodecId::AdpcmSbpro3
