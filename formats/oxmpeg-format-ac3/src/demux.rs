@@ -284,9 +284,95 @@ impl Demuxer for Ac3Demuxer {
             self.pending.clear();
             self.eof = false;
             self.in_progress = None;
+            self.next_pts = 0;
             return Ok(());
         }
-        Err(Error::PatchwelcomeNotImplemented)
+
+        let target = timestamp.max(0);
+
+        io.seek(0)?;
+        let size = io.size().unwrap_or(0) as usize;
+        let mut data = Vec::with_capacity(size);
+        while data.len() < size {
+            let chunk = io.read_up_to(READ_CHUNK_SIZE)?;
+            if chunk.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+
+        let start = find_start(&data).unwrap_or(0);
+        let mut pos = start;
+        let mut cum: i64 = 0;
+        let mut frames: Vec<(usize, i64)> = Vec::new();
+        while pos + AC3_HEADER_SIZE <= data.len() {
+            let Ok(hdr) = parse_header(&data[pos..]) else {
+                pos += 1;
+                continue;
+            };
+            if !hdr.is_primary() || pos + hdr.frame_size > data.len() {
+                pos += 1;
+                continue;
+            }
+            if crc16_ansi(&data[pos + 2..pos + hdr.frame_size]) != 0 {
+                pos += 1;
+                continue;
+            }
+            frames.push((pos, cum));
+            cum += i64::from(hdr.samples());
+            pos += hdr.frame_size;
+            while pos + AC3_HEADER_SIZE <= data.len() {
+                let Ok(dep) = parse_header(&data[pos..]) else {
+                    break;
+                };
+                if !dep.is_eac3() || dep.frame_type != EAC3_FRAME_TYPE_DEPENDENT {
+                    break;
+                }
+                if pos + dep.frame_size > data.len() {
+                    break;
+                }
+                pos += dep.frame_size;
+            }
+        }
+
+        if frames.is_empty() {
+            return Err(Error::InvalidData);
+        }
+
+        let mut chosen_offset = frames[0].0;
+        let mut chosen_pts = frames[0].1;
+        if flags.contains(SeekFlags::BACKWARD) {
+            for (off, pts) in &frames {
+                if *pts <= target {
+                    chosen_offset = *off;
+                    chosen_pts = *pts;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let mut found = false;
+            for (off, pts) in &frames {
+                if *pts >= target {
+                    chosen_offset = *off;
+                    chosen_pts = *pts;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let last = frames.last().unwrap();
+                chosen_offset = last.0;
+                chosen_pts = last.1;
+            }
+        }
+
+        io.seek(chosen_offset as u64)?;
+        self.pending.clear();
+        self.eof = false;
+        self.in_progress = None;
+        self.next_pts = chosen_pts;
+        Ok(())
     }
 }
 
