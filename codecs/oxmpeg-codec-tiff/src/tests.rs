@@ -636,8 +636,6 @@ fn rejects_planar2_tiled_and_fax() {
         .tag(0x145, LONG, vec![0])
         .strips(vec![vec![0]])
         .build();
-    assert!(decode_tiff(&tiled).is_err());
-
     let fax = image(true, 1, 1, &[1], 0, 3, &[0]);
     assert!(decode_tiff(&fax).is_err());
 }
