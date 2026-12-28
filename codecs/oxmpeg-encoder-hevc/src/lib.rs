@@ -53,7 +53,9 @@
 //!   output bit for bit.
 //! - `max_cu_depth` (0..=log2(ctu_size)-3, default the full depth): deepest
 //!   coding-tree split the rate-distortion search may try below a CTB
-//!   (0 = one CU per CTB). At the default 32 CTB the full depth is 2.
+//!   (0 = one CU per CTB; with ctu_size = 64 a CTB still splits to 32x32
+//!   CUs because the coding kernels top out at 32x32). At the default 32
+//!   CTB the full depth is 2.
 //! - `bframes` (0..=3, default 0): B pictures between two anchors. Nonzero
 //!   turns on IBBP coding with a B pyramid, two active reference entries per
 //!   list, temporal MVP and display reordering; 0 keeps the low-delay P
