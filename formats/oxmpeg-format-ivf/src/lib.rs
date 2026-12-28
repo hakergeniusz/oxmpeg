@@ -60,6 +60,8 @@ struct IvfDemuxer {
     frame_count: i64,
     /// Whether the file header has been read.
     header_read: bool,
+    /// Byte offset where the first frame begins (end of file header).
+    data_offset: usize,
 }
 
 impl IvfDemuxer {
@@ -67,6 +69,7 @@ impl IvfDemuxer {
         Self {
             frame_count: 0,
             header_read: false,
+            data_offset: IVF_FILE_HEADER_LEN,
         }
     }
 }
@@ -104,6 +107,11 @@ impl Demuxer for IvfDemuxer {
         // Parse fields.
         let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         let header_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+        let header_len = if header_len < IVF_FILE_HEADER_LEN {
+            IVF_FILE_HEADER_LEN
+        } else {
+            header_len
+        };
         let fourcc: [u8; 4] = [hdr[8], hdr[9], hdr[10], hdr[11]];
         let width = u16::from_le_bytes([hdr[12], hdr[13]]) as u32;
         let height = u16::from_le_bytes([hdr[14], hdr[15]]) as u32;
@@ -160,6 +168,7 @@ impl Demuxer for IvfDemuxer {
         stream.duration = num_frames as i64;
 
         self.header_read = true;
+        self.data_offset = header_len;
 
         Ok(DemuxerHeader {
             streams: vec![stream],
@@ -226,12 +235,58 @@ impl Demuxer for IvfDemuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
+        io: &mut BufferedIo,
         _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        let backward = flags.contains(SeekFlags::BACKWARD);
+        io.seek(self.data_offset as u64)?;
+        let mut frame_idx: i64 = 0;
+        let mut cand_pos: Option<u64> = None;
+        let mut cand_idx: i64 = 0;
+        loop {
+            let pos = io.tell()? as usize;
+            let mut fhdr = [0u8; IVF_FRAME_HEADER_LEN];
+            match io.read_exact(&mut fhdr) {
+                Ok(()) => {}
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+            let frame_size = u32::from_le_bytes([fhdr[0], fhdr[1], fhdr[2], fhdr[3]]) as usize;
+            let pts = i64::from_le_bytes([
+                fhdr[4], fhdr[5], fhdr[6], fhdr[7], fhdr[8], fhdr[9], fhdr[10], fhdr[11],
+            ]);
+            if backward {
+                if pts <= timestamp {
+                    cand_pos = Some(pos as u64);
+                    cand_idx = frame_idx;
+                } else {
+                    if cand_pos.is_none() {
+                        cand_pos = Some(pos as u64);
+                        cand_idx = frame_idx;
+                    }
+                    break;
+                }
+            } else if pts >= timestamp {
+                cand_pos = Some(pos as u64);
+                cand_idx = frame_idx;
+                break;
+            } else {
+                cand_pos = Some(pos as u64);
+                cand_idx = frame_idx;
+            }
+            let next = pos + IVF_FRAME_HEADER_LEN + frame_size;
+            if frame_size == 0 {
+                break;
+            }
+            io.seek(next as u64)?;
+            frame_idx += 1;
+        }
+        let target_pos = cand_pos.unwrap_or(self.data_offset as u64);
+        io.seek(target_pos)?;
+        self.frame_count = cand_idx;
+        Ok(())
     }
 }
 
@@ -324,6 +379,7 @@ mod tests {
     fn ivf_header(num_frames: u32) -> Vec<u8> {
         let mut h = [0u8; IVF_FILE_HEADER_LEN];
         h[0..4].copy_from_slice(IVF_MAGIC);
+        h[6..8].copy_from_slice(&(IVF_FILE_HEADER_LEN as u16).to_le_bytes());
         h[8..12].copy_from_slice(b"VP90");
         h[12..14].copy_from_slice(&640u16.to_le_bytes());
         h[14..16].copy_from_slice(&360u16.to_le_bytes());
@@ -365,5 +421,90 @@ mod tests {
 
         assert_eq!(header.streams[0].nb_frames, 0);
         assert_eq!(header.streams[0].duration, 0);
+    }
+
+    /// Build an IVF file from explicit per-frame PTS values. Each frame carries
+    /// a small payload so the frame headers are real.
+    fn ivf_from_pts(fps_num: u32, fps_den: u32, pts: &[u64]) -> Vec<u8> {
+        let mut out = ivf_header(pts.len() as u32);
+        out[16..20].copy_from_slice(&fps_num.to_le_bytes());
+        out[20..24].copy_from_slice(&fps_den.to_le_bytes());
+        for &p in pts {
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&p.to_le_bytes());
+            out.extend_from_slice(&[1, 2, 3, 4]);
+        }
+        out
+    }
+
+    fn seek_and_next(data: Vec<u8>, timestamp: i64, flags: SeekFlags) -> Result<Packet> {
+        let mut io = BufferedIo::new(Box::new(MemIo { data, pos: 0 }));
+        let mut dmx = IvfDemuxer::new();
+        dmx.read_header(&mut io).expect("IVF header must parse");
+        dmx.seek(&mut io, 0, timestamp, flags)
+            .expect("seek must succeed");
+        dmx.read_packet(&mut io)
+    }
+
+    #[test]
+    fn seek_forward_lands_on_first_frame_at_or_after_target() {
+        let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
+        let data = ivf_from_pts(30, 1, &pts);
+        let pkt = seek_and_next(data, 50, SeekFlags::ANY).expect("seek");
+        assert_eq!(pkt.pts, 50, "forward seek to 50 should land on frame 50");
+    }
+
+    #[test]
+    fn seek_to_zero_returns_first_packet() {
+        let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
+        let data = ivf_from_pts(30, 1, &pts);
+        let pkt = seek_and_next(data, 0, SeekFlags::ANY).expect("seek");
+        assert_eq!(pkt.pts, 0);
+    }
+
+    #[test]
+    fn seek_backward_lands_on_last_frame_at_or_before_target() {
+        let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
+        let data = ivf_from_pts(30, 1, &pts);
+        let pkt = seek_and_next(data, 50, SeekFlags::BACKWARD).expect("seek");
+        assert_eq!(pkt.pts, 50, "backward seek to 50 should land on frame 50");
+    }
+
+    #[test]
+    fn seek_past_end_returns_last_frame() {
+        let pts: Vec<u64> = (0..100).map(|i| i as u64).collect();
+        let data = ivf_from_pts(30, 1, &pts);
+        let pkt = seek_and_next(data, 1000, SeekFlags::ANY).expect("seek");
+        assert_eq!(
+            pkt.pts, 99,
+            "seek past the end should land on the last frame"
+        );
+    }
+
+    #[test]
+    fn seek_then_continuous_stream_matches_sequential() {
+        let pts: Vec<u64> = (0..200).map(|i| i as u64).collect();
+        let data = ivf_from_pts(30, 1, &pts);
+        // Baseline: a fresh demuxer that skips the first 100 frames.
+        let mut dmx2 = IvfDemuxer::new();
+        let mut io2 = BufferedIo::new(Box::new(MemIo {
+            data: data.clone(),
+            pos: 0,
+        }));
+        dmx2.read_header(&mut io2).unwrap();
+        for _ in 0..100 {
+            dmx2.read_packet(&mut io2).unwrap();
+        }
+        // Seek to 100 and compare the next 5 packets.
+        let mut dmx = IvfDemuxer::new();
+        let mut io = BufferedIo::new(Box::new(MemIo { data, pos: 0 }));
+        dmx.read_header(&mut io).unwrap();
+        dmx.seek(&mut io, 0, 100, SeekFlags::ANY).unwrap();
+        for k in 0..5 {
+            let a = dmx.read_packet(&mut io).unwrap();
+            let b = dmx2.read_packet(&mut io2).unwrap();
+            assert_eq!(a.pts, b.pts, "packet {} mismatch", k);
+            assert_eq!(a.data.data().to_vec(), b.data.data().to_vec());
+        }
     }
 }

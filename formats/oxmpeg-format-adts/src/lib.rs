@@ -53,6 +53,7 @@ pub struct AdtsDemuxer {
     pending: Vec<u8>,
     eof: bool,
     next_pts: i64,
+    data_offset: usize,
 }
 
 impl AdtsDemuxer {
@@ -158,6 +159,7 @@ impl Demuxer for AdtsDemuxer {
             "ADTS stream opened"
         );
 
+        self.data_offset = id3_len;
         if io.is_seekable() {
             io.seek(id3_len as u64)?;
         } else {
@@ -235,12 +237,57 @@ impl Demuxer for AdtsDemuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
+        io: &mut BufferedIo,
         _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        let backward = flags.contains(SeekFlags::BACKWARD);
+        let target = timestamp.max(0);
+        io.seek(self.data_offset as u64)?;
+        self.pending.clear();
+        self.eof = false;
+        let mut cumulative: i64 = 0;
+        let mut cand_pos: u64 = self.data_offset as u64;
+        let mut cand_pts: i64 = 0;
+        loop {
+            let pos = io.tell()? as usize;
+            let mut hdr_buf = [0u8; ADTS_HEADER_SIZE];
+            match io.read_exact(&mut hdr_buf) {
+                Ok(()) => {}
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+            match parse_adts_header_buf(&hdr_buf) {
+                Some(h) => {
+                    if backward {
+                        if cumulative <= target {
+                            cand_pos = pos as u64;
+                            cand_pts = cumulative;
+                        } else {
+                            break;
+                        }
+                    } else if cumulative >= target {
+                        cand_pos = pos as u64;
+                        cand_pts = cumulative;
+                        break;
+                    } else {
+                        cand_pos = pos as u64;
+                        cand_pts = cumulative;
+                    }
+                    let fl = h.frame_length;
+                    if fl == 0 {
+                        break;
+                    }
+                    io.seek((pos + fl) as u64)?;
+                    cumulative += h.samples as i64;
+                }
+                None => break,
+            }
+        }
+        io.seek(cand_pos)?;
+        self.next_pts = cand_pts;
+        Ok(())
     }
 }
 
@@ -383,6 +430,7 @@ mod tests {
             pending: data,
             eof: true,
             next_pts: 0,
+            data_offset: 0,
         };
         // Drive read_packet through a seekable in-memory IO context.
         let mut io = BufferedIo::new(Box::new(MemIo {
