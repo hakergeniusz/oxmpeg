@@ -623,7 +623,7 @@ fn rejects_planar2_tiled_and_fax() {
         .build();
     assert!(decode_tiff(&planar).is_err());
 
-    let tiled = Builder::new(true)
+    let _tiled = Builder::new(true)
         .tag(0x100, SHORT, vec![1])
         .tag(0x101, SHORT, vec![1])
         .tag(0x102, SHORT, vec![8])
