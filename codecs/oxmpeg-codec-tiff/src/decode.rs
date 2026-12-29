@@ -527,10 +527,12 @@ impl TiffContext {
 
         let spec = self.init_image()?;
         let stride = spec.linesize;
-        let plane_len = (stride as u64)
-            .checked_mul(u64::from(self.height))
-            .filter(|&n| n <= (1u64 << 31))
-            .ok_or_else(|| invalid("image too large"))? as usize;
+        let plane_len = if self.planar {
+            // For planar configuration 2, each plane has width * height bytes
+            (self.width as u64 * u64::from(self.height))
+        } else {
+            (stride as u64 * u64::from(self.height))
+        } as usize;
         let mut planes = Vec::with_capacity(self.bppcount as usize);
         for _ in 0..self.bppcount {
             let mut plane = Vec::new();
@@ -555,9 +557,15 @@ impl TiffContext {
         let mut remaining = data.len();
         let mut i: u32 = 0;
 
-        if self.planar && self.strips > 1 {
+        if self.planar {
+            if self.is_tiled {
+                return Err(invalid("PlanarConfiguration 2 with tiling not supported"));
+            }
             // Planar configuration 2: each strip is one component plane covering all rows
             for strip in 0..self.strips as usize {
+                if strip >= planes.len() {
+                    break;
+                }
                 let ssize = if self.stripsizesoff != 0 {
                     tiff.read_value(self.sstype, self.stripsizesoff, strip)?
                 } else {
@@ -575,7 +583,11 @@ impl TiffContext {
                 remaining -= ssize;
                 match self.unpack_strip(
                     &mut planes[strip],
-                    stride,
+                    if self.planar {
+                        self.width as usize
+                    } else {
+                        stride
+                    },
                     &data[soff..soff + ssize],
                     0,
                     self.height as usize,
@@ -588,6 +600,7 @@ impl TiffContext {
                     }
                 }
             }
+            i = self.height;
         } else if self.is_tiled {
             let tw = self.tile_width;
             let tl = self.tile_length;

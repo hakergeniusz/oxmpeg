@@ -641,6 +641,120 @@ fn rejects_tiled_and_fax() {
 }
 
 #[test]
+fn planar_single_strip() {
+    // Single strip, planar config 2 (bppcount=1)
+    let file = Builder::new(true)
+        .tag(0x100, SHORT, vec![2]) // width
+        .tag(0x101, SHORT, vec![2]) // height
+        .tag(0x102, SHORT, vec![8]) // bpp
+        .tag(0x103, SHORT, vec![1]) // compression
+        .tag(0x106, SHORT, vec![1]) // black-is-zero (default)
+        .tag(0x115, SHORT, vec![1]) // samples per pixel
+        .tag(0x116, SHORT, vec![1]) // rows per strip
+        .tag(0x11C, SHORT, vec![2]) // planar
+        .strips(vec![vec![10u8, 20u8, 30u8, 40u8]]) // 4 rows
+        .build();
+
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Gray8);
+    assert_eq!(v.width, 2);
+    assert_eq!(v.height, 2);
+
+    // Check all planes (should be 1 plane)
+    let plane_data = &v.planes[0].buffer.data()[v.planes[0].offset..];
+    assert_eq!(plane_data.len(), v.planes[0].linesize * v.height as usize);
+    assert_eq!(
+        plane_data,
+        &[10u8, 20u8, 30u8, 40u8][..v.planes[0].linesize * v.height as usize]
+    );
+}
+
+#[test]
+fn planar_multi_strip_rgb() {
+    // 2x2 RGB image: 3 strips (R, G, B planes)
+    // R plane: 255, 0, 0, 0
+    // G plane: 0, 255, 0, 0
+    // B plane: 0, 0, 255, 255
+    let r_plane = vec![255, 0, 0, 0];
+    let g_plane = vec![0, 255, 0, 0];
+    let b_plane = vec![0, 0, 255, 255];
+
+    let file = Builder::new(true)
+        .tag(0x100, SHORT, vec![2]) // width
+        .tag(0x101, SHORT, vec![2]) // height
+        .tag(0x102, SHORT, vec![8]) // bpp
+        .tag(0x103, SHORT, vec![1]) // compression
+        .tag(0x106, SHORT, vec![1]) // black-is-zero (default)
+        .tag(0x115, SHORT, vec![3]) // samples per pixel
+        .tag(0x116, SHORT, vec![2]) // rows per strip
+        .tag(0x11C, SHORT, vec![2]) // planar
+        .strips(vec![r_plane.clone(), g_plane.clone(), b_plane.clone()])
+        .build();
+
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Rgb24);
+    assert_eq!(v.width, 2);
+    assert_eq!(v.height, 2);
+
+    // Check each plane separately
+    let plane_data = &v.planes[0].buffer.data()[v.planes[0].offset..];
+    let g_plane_data = &v.planes[1].buffer.data()[v.planes[1].offset..];
+    let b_plane_data = &v.planes[2].buffer.data()[v.planes[2].offset..];
+
+    assert_eq!(plane_data, &r_plane);
+    assert_eq!(g_plane_data, &g_plane);
+    assert_eq!(b_plane_data, &b_plane);
+
+    // Total data check
+    let total_bytes = plane_data.len() + g_plane_data.len() + b_plane_data.len();
+    assert_eq!(total_bytes, 12);
+}
+
+#[test]
+fn planar_multi_strip_with_different_sizes() {
+    // 3x2 RGB image: 3 strips, 2 rows each
+    // R plane: 10, 20, 30, 40
+    // G plane: 100, 200, 300, 400
+    // B plane: 30, 40, 50, 60  (values fit in u8)
+    let r_plane = vec![10u8, 20u8, 30u8, 40u8, 10u8, 20u8, 30u8, 40u8];
+    let g_plane = vec![10u8, 20u8, 30u8, 40u8, 10u8, 20u8, 30u8, 40u8];
+    let b_plane = vec![30u8, 40u8, 50u8, 60u8, 30u8, 40u8, 50u8, 60u8];
+
+    let file = Builder::new(true)
+        .tag(0x100, SHORT, vec![4]) // width
+        .tag(0x101, SHORT, vec![2]) // height
+        .tag(0x102, SHORT, vec![8]) // bpp
+        .tag(0x103, SHORT, vec![1]) // compression
+        .tag(0x106, SHORT, vec![1]) // black-is-zero (default)
+        .tag(0x115, SHORT, vec![3]) // samples per pixel
+        .tag(0x116, SHORT, vec![2]) // rows per strip
+        .tag(0x11C, SHORT, vec![2]) // planar
+        .strips(vec![r_plane.clone(), g_plane.clone(), b_plane.clone()])
+        .build();
+
+    let frame = decode(&file);
+    let v = video(&frame);
+    assert_eq!(v.format, PixelFormat::Rgb24);
+    assert_eq!(v.width, 4);
+    assert_eq!(v.height, 2);
+
+    // Check each plane
+    let plane_data = &v.planes[0].buffer.data()[v.planes[0].offset..];
+    let g_plane_data = &v.planes[1].buffer.data()[v.planes[1].offset..];
+    let b_plane_data = &v.planes[2].buffer.data()[v.planes[2].offset..];
+
+    assert_eq!(plane_data, &r_plane);
+    assert_eq!(g_plane_data, &g_plane);
+    assert_eq!(b_plane_data, &b_plane);
+
+    // Verify total data
+    let total_bytes = plane_data.len() + g_plane_data.len() + b_plane_data.len();
+    assert_eq!(total_bytes, 24);
+}
+
+#[test]
 fn truncated_strip_keeps_partial_image() {
     // FFmpeg without AV_EF_EXPLODE outputs the partially decoded frame:
     // the first strip lands, the truncated second one stops the loop.
