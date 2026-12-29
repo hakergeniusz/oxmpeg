@@ -285,6 +285,8 @@ fn parse_uint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
 /// Parse `HH:MM:SS<sep>mmm` where `<sep>` is `,` or `.`. Returns the time in
 /// milliseconds and the index past the last digit.
 pub(crate) fn parse_ms_timestamp(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
+    // C stores each `%d` conversion into an `int`, so values above INT_MAX
+    // wrap before the 64-bit arithmetic. Ported from rustmpeg (LGPL-2.1).
     let (hh, i) = parse_int(bytes, start)?;
     if i >= bytes.len() || bytes[i] != b':' {
         return None;
@@ -298,6 +300,12 @@ pub(crate) fn parse_ms_timestamp(bytes: &[u8], start: usize) -> Option<(i64, usi
         return None;
     }
     let (ms, i) = parse_int(bytes, i + 1)?;
+    let (hh, mm, ss, ms) = (
+        hh as i32 as i64,
+        mm as i32 as i64,
+        ss as i32 as i64,
+        ms as i32 as i64,
+    );
     Some(((hh * 3600 + mm * 60 + ss) * 1000 + ms, i))
 }
 
@@ -318,11 +326,23 @@ pub(crate) fn parse_vtt_timestamp(text: &str) -> Option<i64> {
             return None;
         }
         let (ms, _) = parse_uint(bytes, i + 1)?;
-        Some(((a * 3600 + b * 60 + s) * 1000 + ms) as i64)
+        // C stores each %u into an int; wrap to reproduce rustmpeg semantics.
+        let (a, b, s, ms) = (
+            a as u32 as i32 as i64,
+            b as u32 as i32 as i64,
+            s as u32 as i32 as i64,
+            ms as u32 as i32 as i64,
+        );
+        Some((a * 3600 + b * 60 + s) * 1000 + ms)
     } else if i < bytes.len() && bytes[i] == b'.' {
         // MM:SS.mmm
         let (ms, _) = parse_uint(bytes, i + 1)?;
-        Some(((a * 60 + b) * 1000 + ms) as i64)
+        let (a, b, ms) = (
+            a as u32 as i32 as i64,
+            b as u32 as i32 as i64,
+            ms as u32 as i32 as i64,
+        );
+        Some((a * 60 + b) * 1000 + ms)
     } else {
         None
     }
