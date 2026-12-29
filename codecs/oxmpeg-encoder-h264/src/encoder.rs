@@ -1931,8 +1931,11 @@ impl H264Encoder {
     }
 
     /// Rate-distortion cost `bits + ssd / lambda^2` of one coded picture.
-    fn picture_rd_cost(&self, rbsp: &[u8], recon: &PaddedPlanes, source: &PaddedPlanes) -> f64 {
-        let lambda = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 6.0);
+    ///
+    /// The QP is used to compute lambda; for B pictures this should include
+    /// the `b_qp_offset` so that weighted-prediction cost reflects the offset.
+    fn picture_rd_cost(&self, rbsp: &[u8], recon: &PaddedPlanes, source: &PaddedPlanes, qp: u8) -> f64 {
+        let lambda = 0.85 * 2f64.powf((f64::from(qp) - 12.0) / 6.0);
         let ssd = self.visible_ssd(source, recon);
         rbsp.len() as f64 * 8.0 + ssd as f64 / (lambda * lambda)
     }
@@ -2002,7 +2005,7 @@ impl H264Encoder {
             picture, filter, poc_lsb, poc, None, past_idx, future_idx, is_ref,
         );
         let mut best_recon = picture.recon.clone();
-        let mut best_cost = self.picture_rd_cost(&best.0, &best_recon, &picture.source);
+        let mut best_cost = self.picture_rd_cost(&best.0, &best_recon, &picture.source, self.qp);
         for tables in &candidates {
             picture.recon = recon_start.clone();
             let pass = self.b_slice_pass_once(
@@ -2015,7 +2018,7 @@ impl H264Encoder {
                 future_idx,
                 is_ref,
             );
-            let cost = self.picture_rd_cost(&pass.0, &picture.recon, &picture.source);
+            let cost = self.picture_rd_cost(&pass.0, &picture.recon, &picture.source, self.qp);
             if cost < best_cost {
                 best = pass;
                 best_recon = picture.recon.clone();

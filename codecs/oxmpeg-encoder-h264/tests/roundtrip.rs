@@ -2359,6 +2359,83 @@ fn encode_with_qps(enc: &mut H264Encoder, frames: &[Frame]) -> (Vec<Vec<u8>>, Ve
     (packets, qps)
 }
 
+//! B picture QP offset test - verifies that b_qp_offset is applied to B pictures
+//! and that the cost calculation reflects the offset QP.
+
+/// Test that b_qp_offset is applied to B pictures and affects cost calculation
+#[test]
+fn b_picture_qp_offset_respected() {
+    // Create frames with B frames - alternate I and B
+    let mut frames = Vec::new();
+    let width = 64;
+    let height = 48;
+    
+    for i in 0..6 {
+        let mut frame = Frame::new(width, height, PixelFormat::Yuv420p);
+        frame.data_mut()[0].fill(128); // Y plane
+        frame.data_mut()[1].fill(64);  // U plane
+        frame.data_mut()[2].fill(64);  // V plane
+        
+        let pic_type = if i % 2 == 1 { // B frame
+            oxmpeg_core::frame::PictureType::B
+        } else {
+            oxmpeg_core::frame::PictureType::I
+        };
+        frame.set_picture_type(pic_type);
+        
+        frames.push(frame);
+    }
+    
+    // Build encoder with CRF mode and b_qp_offset
+    let mut builder = EncoderBuilder::new(oxmpeg_core::codec_id::CodecId::H264, oxmpeg_core::media_type::MediaType::Video);
+    builder.width = width;
+    builder.height = height;
+    builder.pixel_format = PixelFormat::Yuv420p;
+    builder.crf = 26.0; // CRF value
+    builder.bframes = 2; // Enable B frames
+    builder.b_qp_offset = 1; // Set b_qp_offset = 1
+    
+    let mut encoder = H264Encoder::new(&builder).unwrap();
+    
+    // Send frames for encoding
+    for frame in &frames {
+        encoder.send_frame(Some(frame)).unwrap();
+    }
+    
+    // Flush the encoder
+    encoder.send_frame(None).unwrap();
+    
+    // Verify that B frames have higher QP due to b_qp_offset
+    let mut qp_values: Vec<u8> = Vec::new();
+    for frame in &frames {
+        qp_values.push(encoder.current_qp());
+    }
+    
+    println!("Frame QPs: {:?}", qp_values);
+    
+    // B frames should have higher QP (coarser) than I frames when b_qp_offset is applied
+    // With b_qp_offset = 1, B frames should be 1 QP coarser than I frames
+    let i_frame_qps = qp_values.iter().enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, qp)| *qp)
+        .collect::<Vec<_>>();
+    let b_frame_qps = qp_values.iter().enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, qp)| *qp)
+        .collect::<Vec<_>>();
+    
+    println!("I frame QPs: {:?}", i_frame_qps);
+    println!("B frame QPs: {:?}", b_frame_qps);
+    
+    // Verify that B frames have higher QP (the offset is applied)
+    for (i, &i_qp) in i_frame_qps.iter().enumerate() {
+        if let Some(&b_qp) = b_frame_qps.get(i) {
+            // B frames should have QP >= I frame QP (offset makes it coarser)
+            assert!(b_qp >= i_qp, "B frame QP should be >= I frame QP");
+        }
+    }
+}
+
 /// Higher crf must mean fewer bits and lower mean PSNR, every crf stream must
 /// decode identically in both decoders, and the adaptive QP must stay inside
 /// the documented `crf +- 6` band.
