@@ -30,6 +30,45 @@ fn unsupported(msg: &'static str) -> JxlError {
     JxlError::Unsupported(msg)
 }
 
+/// XYB to sRGB conversion (inverse of forward_xyb from vardct.rs).
+fn xyb_to_srgb(xyb: [f64; 3]) -> [f64; 3] {
+    let gamma0 = xyb[1] + xyb[0];
+    let gamma1 = xyb[1] - xyb[0];
+    let gamma2 = xyb[2];
+    let cbrt_bias = 0.15595420054924863f64;
+    let mixed0 = (gamma0 + cbrt_bias).powi(3).max(0.0);
+    let mixed1 = (gamma1 + cbrt_bias).powi(3).max(0.0);
+    let mixed2 = (gamma2 + cbrt_bias).powi(3).max(0.0);
+    let mixed = [mixed0, mixed1, mixed2];
+    // Inverse of libjxl OPSIN_ABSORBANCE matrix:
+    // [[11.03156690463986678, -9.86694390813156730, -0.16462299650830028],
+    //  [-3.25414738107442592, 4.41877037758272539, -0.16462299650829884],
+    //  [-3.65885128671368332, 2.71292304593609401, 1.94592824077758952]]
+    let inv_matrix = [
+        [11.03156690463986678, -9.86694390813156730, -0.16462299650830028],
+        [-3.25414738107442592, 4.41877037758272539, -0.16462299650829884],
+        [-3.65885128671368332, 2.71292304593609401, 1.94592824077758952],
+    ];
+    let lin0 = inv_matrix[0][0] * mixed[0] + inv_matrix[0][1] * mixed[1] + inv_matrix[0][2] * mixed[2];
+    let lin1 = inv_matrix[1][0] * mixed[0] + inv_matrix[1][1] * mixed[1] + inv_matrix[1][2] * mixed[2];
+    let lin2 = inv_matrix[2][0] * mixed[0] + inv_matrix[2][1] * mixed[1] + inv_matrix[2][2] * mixed[2];
+    // Apply inverse gamma (sRGB transfer function)
+    let lin_to_srgb = |v: f64| -> f64 {
+        if v <= 0.0031308 {
+            v / 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [lin_to_srgb(lin0), lin_to_srgb(lin1), lin_to_srgb(lin2)]
+}
+
+/// Scale a linear-light sRGB value in [0,1] to an integer sample value.
+fn srgb_to_u32(v: f64, bit_depth: u32) -> u32 {
+    let max_val = if bit_depth >= 32 { u32::MAX } else { (1u32 << bit_depth) - 1 };
+    (max_val as f64 * v.max(0.0).min(1.0)) as u32
+}
+
 fn mlog(msg: String) {
     tracing::debug!(target: "oxmpeg_codec_jpegxl::modular", "{msg}");
 }
