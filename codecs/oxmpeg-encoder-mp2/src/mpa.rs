@@ -24,6 +24,7 @@ pub const MPA_MAX_CHANNELS: usize = 2;
 /// `MPA_STEREO` / `MPA_MONO` channel mode codes.
 const MPA_STEREO: u32 = 0;
 const MPA_MONO: u32 = 3;
+const MPA_JSTEREO: u32 = 1;
 
 /// Subband allocation states of `compute_bit_allocation`.
 const SB_NOTALLOCATED: u8 = 0;
@@ -57,6 +58,9 @@ pub struct MpaEncoder {
     scale_diff_table: [u8; 128],
     /// Total number of bits per allocation group.
     total_quant_bits: [u16; 17],
+    /// Mode extension bits for joint stereo intensity bands:
+    /// bit 0 = intensity stereo for upper bands, bit 1 = for lower bands; 0 = no joint stereo.
+    mode_extension: u8,
 }
 
 /// `ff_mpa_l2_select_table`: pick the layer II allocation table.
@@ -170,7 +174,6 @@ impl MpaEncoder {
             let v = if v < 0 { -v } else { v * 3 };
             total_quant_bits[i] = (12 * v) as u16;
         }
-
         Ok(Self {
             nb_channels: channels,
             lsf,
@@ -191,6 +194,7 @@ impl MpaEncoder {
             scale_factor_mult,
             scale_diff_table,
             total_quant_bits,
+            mode_extension: 0,
         })
     }
 
@@ -499,12 +503,16 @@ impl MpaEncoder {
         bw.put_bits(
             2,
             if self.nb_channels == 2 {
-                MPA_STEREO
+                if self.mode_extension != 0 {
+                    MPA_JSTEREO
+                } else {
+                    MPA_STEREO
+                }
             } else {
                 MPA_MONO
             },
         );
-        bw.put_bits(2, 0); // mode extension
+        bw.put_bits(2, self.mode_extension as u32);
         bw.put_bits(1, 0); // no copyright
         bw.put_bits(1, 1); // original
         bw.put_bits(2, 0); // no emphasis
