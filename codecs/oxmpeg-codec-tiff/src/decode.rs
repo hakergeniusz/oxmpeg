@@ -83,6 +83,10 @@ pub(crate) struct TiffContext {
     tile_length: u32,
     tile_offsets_offset: usize,
     tile_byte_counts_offset: usize,
+    /// Current IFD/page being processed (0 = first IFD)
+    pub cur_page: u32,
+    /// IFD to decode (0 = first IFD, otherwise specific IFD index)
+    pub get_page: u32,
 }
 
 impl TiffContext {
@@ -116,24 +120,45 @@ impl TiffContext {
             tile_length: 0,
             tile_offsets_offset: 0,
             tile_byte_counts_offset: 0,
+            cur_page: 0,
+            get_page: 0,
         }
     }
 
     /// Parse a complete TIFF file into the fields needed by the decoder.
+    ///
+    /// Iterates over the IFD chain, respecting `get_page`. When `get_page` is
+    /// non-zero, decoding stops at that page index (0 = first IFD). Otherwise
+    /// the first IFD is decoded, matching FFmpeg's default behavior.
     pub fn read<'a>(&mut self, data: &'a [u8]) -> Result<Tiff<'a>> {
         let tiff = Tiff::parse(data)?;
         self.le = tiff.le;
-        let ifd_offset = tiff.first_ifd()?;
+        let mut ifd_offset = tiff.first_ifd()?;
         if ifd_offset as usize >= data.len() {
             return Err(invalid("IFD offset is greater than image size"));
         }
-        let ifd = tiff.read_ifd(ifd_offset)?;
-        if ifd.next != 0 {
-            // FFmpeg decodes the first page unless the caller asks for a
-            // later one; this baseline always decodes the first IFD.
-            debug!(next_ifd = ifd.next, "tiff: ignoring additional IFDs");
+
+        let mut page_idx: u32 = 0;
+        loop {
+            let ifd = tiff.read_ifd(ifd_offset)?;
+            self.parse_ifd(&tiff, &ifd)?;
+            self.cur_page = page_idx;
+
+            // If get_page is specified and we've reached that page, stop.
+            if self.get_page != 0 && page_idx == self.get_page {
+                break;
+            }
+
+            // If there's no next IFD or we're decoding all pages (get_page == 0),
+            // stop after the first IFD.
+            if ifd.next == 0 || self.get_page == 0 {
+                break;
+            }
+
+            ifd_offset = ifd.next;
+            page_idx += 1;
         }
-        self.parse_ifd(&tiff, &ifd)?;
+
         // Tiff is Copy; the caller needs it for strip-array reads.
         Ok(tiff)
     }
