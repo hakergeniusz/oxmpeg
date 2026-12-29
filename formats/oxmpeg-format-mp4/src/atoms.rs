@@ -1074,7 +1074,9 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             | CodecId::SubSrt
             | CodecId::SubWebvtt
             | CodecId::SubSsa
-            | CodecId::SubText => write_tx3g_entry(track),
+            | CodecId::SubText
+            | CodecId::Vp9 => write_vp09_entry(track),
+            CodecId::Flac => write_fLaC_entry(track),
             _ => write_generic_audio_entry(track),
         }
     };
@@ -1654,6 +1656,91 @@ fn write_opus_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&mp4_box(b"dOps", &dops));
 
     mp4_box(b"Opus", &c)
+}
+
+fn write_vp09_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(86 + track.extradata.len());
+
+    // Reserved 6 bytes
+    c.extend_from_slice(&[0u8; 6]);
+    // data_reference_index = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // pre_defined = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // reserved = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // pre_defined = 12 bytes of zeros
+    c.extend_from_slice(&[0u8; 12]);
+    // width and height
+    c.extend_from_slice(&(track.width as u16).to_be_bytes());
+    c.extend_from_slice(&(track.height as u16).to_be_bytes());
+    // horiz resolution 72 dpi
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    // vert resolution 72 dpi
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    // reserved 4 bytes
+    c.extend_from_slice(&0u32.to_be_bytes());
+    // frame_count = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // compressor name = 32 bytes of zeros
+    c.extend_from_slice(&[0u8; 32]);
+    // depth = 24
+    c.extend_from_slice(&0x0018u16.to_be_bytes());
+    // pre_defined = -1 (i16)
+    c.extend_from_slice(&(-1i16).to_be_bytes());
+
+    // If we have extradata (VP9 sequence header), write vpcC box
+    if !track.extradata.is_empty() {
+        // For simplicity, we write the extradata directly as the vpcC payload.
+        // In a full implementation, we would parse the VP9 sequence header
+        // and fill a VPCC struct, but for now this placeholder should suffice.
+        c.extend_from_slice(&mp4_box(b"vpcC", &track.extradata));
+    }
+
+    // Write the vp09 box
+    mp4_box(b"vp09", &c)
+}
+
+fn write_fLaC_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(36 + 64);
+
+    // Reserved 6 bytes
+    c.extend_from_slice(&[0u8; 6]);
+    // data_reference_index = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // Reserved 8 bytes
+    c.extend_from_slice(&[0u8; 8]);
+    // Channel count
+    c.extend_from_slice(&track.channels.to_be_bytes());
+    // Sample size = 16 (FLAC typically 16-bit)
+    c.extend_from_slice(&16u16.to_be_bytes());
+    // Pre_defined = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // Reserved = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // Sample rate in 16.16 fixed point
+    c.extend_from_slice(&(track.sample_rate.min(65535) << 16).to_be_bytes());
+
+    // dfLa box (child) containing FLAC STREAMINFO extradata
+    // dfLa box format:
+    //   size (u32) = total size of box (including header)
+    //   version (u8) = 0
+    //   flags (u8) = 0
+    //   length (u32) = length of STREAMINFO data (34 bytes)
+    //   data (variable) = FLAC STREAMINFO block (34 bytes)
+    let dfLa_data = &track.extradata;
+    let dfLa_len = dfLa_data.len(); // expected 34 for STREAMINFO
+    let dfLa_box_size = 10 + dfLa_len; // 4 (size) + 1 (version) + 1 (flags) + 4 (length) + data
+
+    // Write dfLa box header
+    c.extend_from_slice(&dfLa_box_size.to_be_bytes()); // size
+    c.extend_from_slice(&0u8); // version
+    c.extend_from_slice(&0u8); // flags
+    c.extend_from_slice(&dfLa_len.to_be_bytes()); // length
+    c.extend_from_slice(dfLa_data); // data (STREAMINFO)
+
+    // Write the fLaC box
+    mp4_box(b"fLaC", &c)
 }
 
 /// mp4a sample entry for AAC.
