@@ -333,7 +333,7 @@ pub(crate) fn parse_vtt_timestamp(text: &str) -> Option<i64> {
             s as u32 as i32 as i64,
             ms as u32 as i32 as i64,
         );
-        Some(((a * 3600 + b * 60 + s) * 1000 + ms))
+        Some((a * 3600 + b * 60 + s) * 1000 + ms)
     } else if i < bytes.len() && bytes[i] == b'.' {
         // MM:SS.mmm
         let (ms, _) = parse_uint(bytes, i + 1)?;
@@ -342,7 +342,7 @@ pub(crate) fn parse_vtt_timestamp(text: &str) -> Option<i64> {
             b as u32 as i32 as i64,
             ms as u32 as i32 as i64,
         );
-        Some(((a * 60 + b) * 1000 + ms))
+        Some((a * 60 + b) * 1000 + ms)
     } else {
         None
     }
