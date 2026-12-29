@@ -1,5 +1,6 @@
 //! Unit tests: hand-built baseline TIFF files, one per supported feature.
 
+use crate::decode::TiffContext;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use std::io::Write;
@@ -678,4 +679,17 @@ fn missing_strip_data_is_an_error() {
         .expect("StripOffsets entry");
     file[pos + 8..pos + 12].fill(0);
     assert!(decode_tiff(&file).is_err());
+}
+
+#[test]
+fn multi_ifd_basic() {
+    // Test that cur_page and get_page fields are properly initialized.
+    let mut ctx = TiffContext::new();
+    assert_eq!(ctx.cur_page, 0);
+    assert_eq!(ctx.get_page, 0);
+
+    // Test that we can set get_page.
+    ctx.get_page = 1;
+    assert_eq!(ctx.get_page, 1);
+    assert_eq!(ctx.cur_page, 0);  // cur_page should be 0 initially
 }
