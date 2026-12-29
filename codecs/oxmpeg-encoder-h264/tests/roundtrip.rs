@@ -2460,6 +2460,73 @@ fn crf_out_of_range_is_rejected() {
     assert!(H264Encoder::new(&b).is_ok());
 }
 
+/// CRF with B pictures: verify that constant-quality mode works alongside
+/// B-picture QP offset, that the stream still decodes identically in both
+/// decoders, and that higher CRF still means fewer bits and lower PSNR.
+#[test]
+fn crf_with_bframes_monotonic_and_decodes_identically() {
+    let frames = moving_clip(96, 64, 30);
+    let mut results: Vec<(u8, usize, f64)> = Vec::new();
+    for crf in [18u8, 26, 34] {
+        let mut enc = H264Encoder::new(&builder_with(
+            96,
+            64,
+            &[
+                ("crf", &crf.to_string()),
+                ("bframes", "2"),
+                ("framerate", "30"),
+            ],
+        ))
+        .unwrap();
+        // Encode all frames using the reordering lookahead (handles B pictures).
+        let mut packets = Vec::new();
+        for frame in &frames {
+            enc.send_frame(Some(frame)).unwrap();
+            while let Ok(pkt) = enc.receive_packet() {
+                packets.push(pkt.data.data().to_vec());
+            }
+        }
+        enc.send_frame(None).unwrap();
+        while let Ok(pkt) = enc.receive_packet() {
+            packets.push(pkt.data.data().to_vec());
+        }
+        let stream: Vec<u8> = packets.concat();
+        // Verify B pictures are present.
+        assert!(
+            count_b_pictures(&stream) > 0,
+            "crf {crf}: no B pictures in the stream"
+        );
+        let decoded = decode(&stream);
+        assert_eq!(
+            decoded.len(),
+            frames.len(),
+            "crf {crf}: frame count mismatch"
+        );
+        let psnr_db = mean_psnr(&frames, &decoded);
+        println!(
+            "crf {crf} with bframes=2: {} bytes, mean PSNR {psnr_db:.2} dB",
+            stream.len()
+        );
+        if let Some(bin) = ffmpeg_bin() {
+            let ff_frames = ffmpeg_framecrc(&bin, &stream, &format!("crf{crf}-bf2"));
+            let ox_frames = oxmpeg_framecrc(&stream);
+            assert_eq!(ff_frames, ox_frames, "crf {crf}: framecrc differs");
+        }
+        results.push((crf, stream.len(), psnr_db));
+    }
+    // Higher CRF must produce fewer bits and lower PSNR.
+    for pair in results.windows(2) {
+        assert!(
+            pair[1].1 < pair[0].1,
+            "bits must fall as crf rises: {results:?}"
+        );
+        assert!(
+            pair[1].2 < pair[0].2,
+            "PSNR must fall as crf rises: {results:?}"
+        );
+    }
+}
+
 /// PAFF field coding bypasses the CRF/VBV controllers, so asking for either
 /// with `interlaced=paff` is rejected instead of silently coding at the base
 /// QP (crf would also have cleared the bitrate target first).
