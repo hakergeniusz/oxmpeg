@@ -529,9 +529,9 @@ impl TiffContext {
         let stride = spec.linesize;
         let plane_len = if self.planar {
             // For planar configuration 2, each plane has width * height bytes
-            (self.width as u64 * u64::from(self.height))
+            self.width as u64 * u64::from(self.height)
         } else {
-            (stride as u64 * u64::from(self.height))
+            stride as u64 * u64::from(self.height)
         } as usize;
         let mut planes = Vec::with_capacity(self.bppcount as usize);
         for _ in 0..self.bppcount {
