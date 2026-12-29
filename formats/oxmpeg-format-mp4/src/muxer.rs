@@ -1577,6 +1577,8 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF64be
             | CodecId::PcmF64le
             | CodecId::Opus
+            | CodecId::Vp9
+            | CodecId::Flac
             // Text subtitle codecs are converted to mov_text (tx3g) samples
             // at the muxer level; see tx3g_sample_for_packet().
             | CodecId::SubMovText
