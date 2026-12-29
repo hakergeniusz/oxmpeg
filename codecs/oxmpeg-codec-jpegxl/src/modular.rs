@@ -1738,7 +1738,7 @@ pub fn decode_input(input: &[u8]) -> Result<DecodedImage> {
     let meta = &parsed.metadata;
     let frame = &parsed.frames[0];
     let prefix = &frame.prefix;
-    if prefix.encoding != FrameEncoding::Modular {
+    if !matches!(prefix.encoding, FrameEncoding::Modular | FrameEncoding::VarDct) {
         return Err(unsupported("VarDCT JPEG XL frame"));
     }
     if prefix.frame_type != FrameType::Regular {
@@ -1768,6 +1768,10 @@ pub fn decode_input(input: &[u8]) -> Result<DecodedImage> {
         if ec.channel_type != ExtraChannelType::Alpha {
             return Err(unsupported("modular frame with non-alpha extra channel"));
         }
+    }
+    // Handle VarDCT encoding
+    if prefix.encoding == FrameEncoding::VarDct {
+        return Err(unsupported("VarDCT encoding not yet implemented"));
     }
     let is_gray = matches!(meta.color_space, ColorSpace::Gray);
     if !is_gray && !matches!(meta.color_space, ColorSpace::Rgb) {
