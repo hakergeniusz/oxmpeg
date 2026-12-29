@@ -1577,6 +1577,8 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF64be
             | CodecId::PcmF64le
             | CodecId::Opus
+            | CodecId::Vp9
+            | CodecId::Flac
             // Text subtitle codecs are converted to mov_text (tx3g) samples
             // at the muxer level; see tx3g_sample_for_packet().
             | CodecId::SubMovText
@@ -4579,7 +4581,7 @@ mod tests {
 
     #[test]
     fn test_reject_unsupported_codec() {
-        let mut params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+        let mut params = CodecParameters::new(CodecId::Mp2, MediaType::Video);
         params.width = 320;
         params.height = 240;
         params.time_base = Rational::new(1, 25);

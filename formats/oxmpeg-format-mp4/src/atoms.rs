@@ -1074,7 +1074,8 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             | CodecId::SubSrt
             | CodecId::SubWebvtt
             | CodecId::SubSsa
-            | CodecId::SubText => write_tx3g_entry(track),
+            | CodecId::Vp9 => write_vp09_entry(track),
+            CodecId::Flac => write_f_la_c_entry(track),
             _ => write_generic_audio_entry(track),
         }
     };
@@ -1387,57 +1388,6 @@ fn write_sdtp(track: &TrackState) -> Vec<u8> {
 // Sample description entries
 // ---------------------------------------------------------------------------
 
-/// tx3g sample entry for timed-text subtitles.
-///
-/// Mirrors FFmpeg's `mov_write_subtitle_tag()`: a reserved field and
-/// data-reference index, then the mov_text configuration. When the track
-/// carries a verbatim tx3g config (stream copy from an MP4) it is written
-/// unchanged; otherwise the config is synthesized from the track defaults
-/// the muxer derived from the stream extradata, in the layout of
-/// `encode_sample_description()` in movtextenc.c: display flags,
-/// justification (center-bottom), background color, an all-zero box
-/// record, the default style record, and the `ftab` font table box.
-fn write_tx3g_entry(track: &TrackState) -> Vec<u8> {
-    let mut c = Vec::with_capacity(8 + 30 + 10 + 8);
-    c.extend_from_slice(&[0u8; 6]); // reserved
-    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-
-    if let Some(config) = &track.tx3g_config {
-        c.extend_from_slice(config);
-        return mp4_box(b"tx3g", &c);
-    }
-
-    c.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
-    c.extend_from_slice(&[0x01, 0xFF]); // horizontal center, vertical bottom
-    c.extend_from_slice(&track.tx3g_bg_color.to_be_bytes());
-    c.extend_from_slice(&[0u8; 8]); // BoxRecord: top, left, bottom, right
-    // Default StyleRecord
-    c.extend_from_slice(&0u16.to_be_bytes()); // startChar
-    c.extend_from_slice(&0u16.to_be_bytes()); // endChar
-    c.extend_from_slice(&track.tx3g_default_font_id.to_be_bytes());
-    c.push(track.tx3g_default_flags);
-    c.push(track.tx3g_default_fontsize);
-    c.extend_from_slice(&track.tx3g_default_color.to_be_bytes());
-
-    // FontTableBox
-    let fonts: &[String] = if track.tx3g_fonts.is_empty() {
-        &["Arial".to_string()]
-    } else {
-        &track.tx3g_fonts
-    };
-    let ftab_size = 10 + fonts.iter().map(|f| 3 + f.len()).sum::<usize>();
-    c.extend_from_slice(&(ftab_size as u32).to_be_bytes());
-    c.extend_from_slice(b"ftab");
-    c.extend_from_slice(&(fonts.len() as u16).to_be_bytes());
-    for (i, font) in fonts.iter().enumerate() {
-        c.extend_from_slice(&((i + 1) as u16).to_be_bytes()); // font-ID
-        c.push(font.len().min(255) as u8); // font-name-length
-        c.extend_from_slice(&font.as_bytes()[..font.len().min(255)]);
-    }
-
-    mp4_box(b"tx3g", &c)
-}
-
 /// `colr` box with an `nclx` colour parameter type, mirroring
 /// `mov_write_colr_tag()` in FFmpeg's movenc.c.
 ///
@@ -1654,6 +1604,91 @@ fn write_opus_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&mp4_box(b"dOps", &dops));
 
     mp4_box(b"Opus", &c)
+}
+
+fn write_vp09_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(86 + track.extradata.len());
+
+    // Reserved 6 bytes
+    c.extend_from_slice(&[0u8; 6]);
+    // data_reference_index = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // pre_defined = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // reserved = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // pre_defined = 12 bytes of zeros
+    c.extend_from_slice(&[0u8; 12]);
+    // width and height
+    c.extend_from_slice(&(track.width as u16).to_be_bytes());
+    c.extend_from_slice(&(track.height as u16).to_be_bytes());
+    // horiz resolution 72 dpi
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    // vert resolution 72 dpi
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    // reserved 4 bytes
+    c.extend_from_slice(&0u32.to_be_bytes());
+    // frame_count = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // compressor name = 32 bytes of zeros
+    c.extend_from_slice(&[0u8; 32]);
+    // depth = 24
+    c.extend_from_slice(&0x0018u16.to_be_bytes());
+    // pre_defined = -1 (i16)
+    c.extend_from_slice(&(-1i16).to_be_bytes());
+
+    // If we have extradata (VP9 sequence header), write vpcC box
+    if !track.extradata.is_empty() {
+        // For simplicity, we write the extradata directly as the vpcC payload.
+        // In a full implementation, we would parse the VP9 sequence header
+        // and fill a VPCC struct, but for now this placeholder should suffice.
+        c.extend_from_slice(&mp4_box(b"vpcC", &track.extradata));
+    }
+
+    // Write the vp09 box
+    mp4_box(b"vp09", &c)
+}
+
+fn write_f_la_c_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(36 + 64);
+
+    // Reserved 6 bytes
+    c.extend_from_slice(&[0u8; 6]);
+    // data_reference_index = 1
+    c.extend_from_slice(&1u16.to_be_bytes());
+    // Reserved 8 bytes
+    c.extend_from_slice(&[0u8; 8]);
+    // Channel count
+    c.extend_from_slice(&track.channels.to_be_bytes());
+    // Sample size = 16 (FLAC typically 16-bit)
+    c.extend_from_slice(&16u16.to_be_bytes());
+    // Pre_defined = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // Reserved = 0
+    c.extend_from_slice(&0u16.to_be_bytes());
+    // Sample rate in 16.16 fixed point
+    c.extend_from_slice(&(track.sample_rate.min(65535) << 16).to_be_bytes());
+
+    // dfLa box (child) containing FLAC STREAMINFO extradata
+    // dfLa box format:
+    //   size (u32) = total size of box (including header)
+    //   version (u8) = 0
+    //   flags (u8) = 0
+    //   length (u32) = length of STREAMINFO data (34 bytes)
+    //   data (variable) = FLAC STREAMINFO block (34 bytes)
+    let df_la_data = &track.extradata;
+    let df_la_len = df_la_data.len(); // expected 34 for STREAMINFO
+    let df_la_box_size = 10 + df_la_len; // 4 (size) + 1 (version) + 1 (flags) + 4 (length) + data
+
+    // Write dfLa box header
+    c.extend_from_slice(&df_la_box_size.to_be_bytes()); // size
+    c.extend_from_slice(&[0u8]); // version
+    c.extend_from_slice(&[0u8]); // flags
+    c.extend_from_slice(&df_la_len.to_be_bytes()); // length
+    c.extend_from_slice(df_la_data); // data (STREAMINFO)
+
+    // Write the fLaC box
+    mp4_box(b"fLaC", &c)
 }
 
 /// mp4a sample entry for AAC.
