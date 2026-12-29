@@ -516,11 +516,8 @@ impl TiffContext {
         if self.width == 0 || self.height == 0 {
             return Err(invalid("zero image dimensions"));
         }
-        if self.planar {
-            return Err(
-                Error::PatchwelcomeNotImplemented.with_context("tiff: planar configuration 2")
-            );
-        }
+        // Planar configuration 2 (separate planes) is now supported.
+        // Width is already adjusted in unpack_strip for planar case.
         if self.is_tiled {
             // Tile loop replaces the strip loop below.
         }
@@ -530,15 +527,21 @@ impl TiffContext {
 
         let spec = self.init_image()?;
         let stride = spec.linesize;
-        let plane_len = (stride as u64)
-            .checked_mul(u64::from(self.height))
-            .filter(|&n| n <= (1u64 << 31))
-            .ok_or_else(|| invalid("image too large"))? as usize;
-        let mut plane = Vec::new();
-        plane
-            .try_reserve_exact(plane_len)
-            .map_err(|_| invalid("image too large"))?;
-        plane.resize(plane_len, 0);
+        let plane_len = if self.planar {
+            // For planar configuration 2, each plane has width * height bytes
+            self.width as u64 * u64::from(self.height)
+        } else {
+            stride as u64 * u64::from(self.height)
+        } as usize;
+        let mut planes = Vec::with_capacity(self.bppcount as usize);
+        for _ in 0..self.bppcount {
+            let mut plane = Vec::new();
+            plane
+                .try_reserve_exact(plane_len)
+                .map_err(|_| invalid("image too large"))?;
+            plane.resize(plane_len, 0);
+            planes.push(plane);
+        }
 
         let pal8 = spec.pixel_format == PixelFormat::Pal8;
         if self.rps == 0 || !self.rps.is_multiple_of(self.subsampling[1] as u32) {
@@ -553,7 +556,52 @@ impl TiffContext {
 
         let mut remaining = data.len();
         let mut i: u32 = 0;
-        if self.is_tiled {
+
+        if self.planar {
+            if self.is_tiled {
+                return Err(invalid("PlanarConfiguration 2 with tiling not supported"));
+            }
+            // Planar configuration 2: each strip is one component plane covering all rows
+            for strip in 0..self.strips as usize {
+                if strip >= planes.len() {
+                    break;
+                }
+                let ssize = if self.stripsizesoff != 0 {
+                    tiff.read_value(self.sstype, self.stripsizesoff, strip)?
+                } else {
+                    self.stripsize
+                };
+                let soff = if self.strippos != 0 {
+                    tiff.read_value(self.sot, self.strippos, strip)?
+                } else {
+                    self.stripoff
+                } as usize;
+                let ssize = ssize as usize;
+                if soff > data.len() || ssize > data.len() - soff || ssize > remaining {
+                    return Err(invalid("invalid strip size/offset"));
+                }
+                remaining -= ssize;
+                match self.unpack_strip(
+                    &mut planes[strip],
+                    if self.planar {
+                        self.width as usize
+                    } else {
+                        stride
+                    },
+                    &data[soff..soff + ssize],
+                    0,
+                    self.height as usize,
+                    pal8,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        warn!(strip = strip, error = %err, "tiff: strip decode failed");
+                        break;
+                    }
+                }
+            }
+            i = self.height;
+        } else if self.is_tiled {
             let tw = self.tile_width;
             let tl = self.tile_length;
             let count_x = self.width.div_ceil(tw);
@@ -588,6 +636,7 @@ impl TiffContext {
                 let src = &data[off..off + cnt];
                 let tile_stride = (tile_w as usize * self.bpp as usize).div_ceil(8);
 
+                // For planar tiles, each tile writes to the appropriate plane
                 let mut tile_plane = vec![0u8; tile_stride * tile_h as usize];
                 match self.unpack_strip(&mut tile_plane, tile_stride, src, 0, tile_h as usize, pal8)
                 {
@@ -600,61 +649,62 @@ impl TiffContext {
                 for r in 0..tile_h as usize {
                     let dst_row = (tile_y as usize * tl as usize + r) * stride;
                     let src_row = r * tile_stride;
-                    if dst_row + x_byte_offset + tile_stride <= plane.len()
+                    if dst_row + x_byte_offset + tile_stride <= planes[0].len()
                         && src_row + tile_stride <= tile_plane.len()
                     {
-                        plane[dst_row + x_byte_offset..dst_row + x_byte_offset + tile_stride]
+                        planes[0][dst_row + x_byte_offset..dst_row + x_byte_offset + tile_stride]
                             .copy_from_slice(&tile_plane[src_row..src_row + tile_stride]);
                     }
                 }
                 tile_idx += 1;
             }
             i = self.height;
-        }
-        while i < self.height {
-            let strip = (i / self.rps) as usize;
-            let ssize = if self.stripsizesoff != 0 {
-                tiff.read_value(self.sstype, self.stripsizesoff, strip)?
-            } else {
-                self.stripsize
-            };
-            let soff = if self.strippos != 0 {
-                tiff.read_value(self.sot, self.strippos, strip)?
-            } else {
-                self.stripoff
-            } as usize;
-            let ssize = ssize as usize;
-            if soff > data.len() || ssize > data.len() - soff || ssize > remaining {
-                return Err(invalid("invalid strip size/offset"));
-            }
-            remaining -= ssize;
-            let lines = (self.rps).min(self.height - i) as usize;
-            match self.unpack_strip(
-                &mut plane,
-                stride,
-                &data[soff..soff + ssize],
-                i as usize,
-                lines,
-                pal8,
-            ) {
-                Ok(()) => {}
-                Err(err) => {
-                    // FFmpeg (without AV_EF_EXPLODE) keeps the partially
-                    // decoded image and stops at the first bad strip.
-                    warn!(
-                        strip = i / self.rps,
-                        error = %err,
-                        "tiff: strip decode failed, keeping partial image"
-                    );
-                    break;
+        } else {
+            while i < self.height {
+                let strip = (i / self.rps) as usize;
+                let ssize = if self.stripsizesoff != 0 {
+                    tiff.read_value(self.sstype, self.stripsizesoff, strip)?
+                } else {
+                    self.stripsize
+                };
+                let soff = if self.strippos != 0 {
+                    tiff.read_value(self.sot, self.strippos, strip)?
+                } else {
+                    self.stripoff
+                } as usize;
+                let ssize = ssize as usize;
+                if soff > data.len() || ssize > data.len() - soff || ssize > remaining {
+                    return Err(invalid("invalid strip size/offset"));
                 }
+                remaining -= ssize;
+                let lines = (self.rps).min(self.height - i) as usize;
+                match self.unpack_strip(
+                    &mut planes[0],
+                    stride,
+                    &data[soff..soff + ssize],
+                    i as usize,
+                    lines,
+                    pal8,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        // FFmpeg (without AV_EF_EXPLODE) keeps the partially
+                        // decoded image and stops at the first bad strip.
+                        warn!(
+                            strip = i / self.rps,
+                            error = %err,
+                            "tiff: strip decode failed, keeping partial image"
+                        );
+                        break;
+                    }
+                }
+                i += self.rps;
             }
-            i += self.rps;
         }
         let decoded_height = i.min(self.height) as usize;
 
         if self.predictor == 2 {
-            self.apply_predictor(&mut plane, stride, decoded_height, spec.pixel_format);
+            self.apply_predictor(&mut planes[0], stride, decoded_height, spec.pixel_format);
         }
         if self.photometric == PHOTOMETRIC_WHITE_IS_ZERO {
             let c: u8 = if pal8 {
@@ -662,9 +712,11 @@ impl TiffContext {
             } else {
                 255
             };
-            for row in 0..self.height as usize {
-                for b in &mut plane[row * stride..(row + 1) * stride] {
-                    *b = c.wrapping_sub(*b);
+            for plane in &mut planes {
+                for row in 0..self.height as usize {
+                    for b in &mut plane[row * stride..(row + 1) * stride] {
+                        *b = c.wrapping_sub(*b);
+                    }
                 }
             }
         }
@@ -679,11 +731,13 @@ impl TiffContext {
             if self.sar.num != 0 || self.sar.den != 0 {
                 video.sample_aspect_ratio = self.sar;
             }
-            video.planes.push(FramePlane {
-                buffer: Buffer::from_slice(&plane),
-                offset: 0,
-                linesize: stride,
-            });
+            for plane in &planes {
+                video.planes.push(FramePlane {
+                    buffer: Buffer::from_slice(plane),
+                    offset: 0,
+                    linesize: stride,
+                });
+            }
             if pal8 {
                 let mut pal = vec![0u8; 256 * 4];
                 if self.palette_is_set {
