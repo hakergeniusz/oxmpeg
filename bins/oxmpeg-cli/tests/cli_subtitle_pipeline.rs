@@ -6,16 +6,12 @@
 
 use std::process::Command;
 
-const SRT_CONTENT: &str =
-    "1\n00:00:01,000 --> 00:00:04,000\nHello world\n\n\
+const SRT_CONTENT: &str = "1\n00:00:01,000 --> 00:00:04,000\nHello world\n\n\
      2\n00:00:05,000 --> 00:00:08,000\nSecond cue\n";
 
 #[test]
 fn map_0s_to_matroska_with_copy_codec_succeeds() {
-    let dir = std::env::temp_dir().join(format!(
-        "oxmpeg-cli-sub-pipeline-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-sub-pipeline-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let input = dir.join("in.srt");
