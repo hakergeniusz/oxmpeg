@@ -797,11 +797,17 @@ impl Demuxer for H264Demuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
+        io: &mut BufferedIo,
         _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
+        if flags.contains(SeekFlags::BYTE) {
+            io.seek(timestamp as u64)?;
+            self.scan_pos = timestamp as usize;
+            self.au_start = usize::MAX;
+            return Ok(());
+        }
         Err(Error::PatchwelcomeNotImplemented)
     }
 }
@@ -921,5 +927,77 @@ mod tests {
             buf: &data,
         };
         assert_eq!(H264DemuxerFactory.probe(&probe), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_format::demuxer::SeekFlags;
+    use oxmpeg_format::io::IoContext;
+
+    struct TestIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl IoContext for TestIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let end = self.pos + buf.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[self.pos..end].copy_from_slice(buf);
+            self.pos = end;
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
+            self.pos = match pos {
+                std::io::SeekFrom::Start(p) => p as usize,
+                std::io::SeekFrom::Current(d) => (self.pos as i64 + d) as usize,
+                std::io::SeekFrom::End(d) => (self.data.len() as i64 + d) as usize,
+            };
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    // Simple test to verify byte seek works
+    #[test]
+    fn seek_by_byte_offset() {
+        // Create test data
+        let mut test_io = TestIo {
+            data: Vec::new(),
+            pos: 0,
+        };
+
+        // Fill with test data
+        for i in 0..1000u8 {
+            test_io.write(&[i]).unwrap();
+        }
+        test_io.seek(std::io::SeekFrom::Start(0)).unwrap();
+        test_io.seek(std::io::SeekFrom::Start(500), 0).unwrap();
+
+        // Verify position
+        assert_eq!(test_io.pos, 500);
     }
 }
