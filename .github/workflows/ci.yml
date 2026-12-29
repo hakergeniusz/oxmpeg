@@ -386,7 +386,6 @@ jobs:
       - name: Skipped (no H.264 changes)
         if: needs.plan.outputs.suites != 'true'
         run: echo "No H.264-relevant changes; JVT regression runs in the nightly workflow."
-
   macos:
     name: macOS build
     runs-on: macos-latest
