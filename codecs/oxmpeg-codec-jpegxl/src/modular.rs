@@ -1738,7 +1738,10 @@ pub fn decode_input(input: &[u8]) -> Result<DecodedImage> {
     let meta = &parsed.metadata;
     let frame = &parsed.frames[0];
     let prefix = &frame.prefix;
-    if !matches!(prefix.encoding, FrameEncoding::Modular | FrameEncoding::VarDct) {
+    if !matches!(
+        prefix.encoding,
+        FrameEncoding::Modular | FrameEncoding::VarDct
+    ) {
         return Err(unsupported("VarDCT JPEG XL frame"));
     }
     if prefix.frame_type != FrameType::Regular {
