@@ -4581,7 +4581,7 @@ mod tests {
 
     #[test]
     fn test_reject_unsupported_codec() {
-        let mut params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+        let mut params = CodecParameters::new(CodecId::Mp2, MediaType::Video);
         params.width = 320;
         params.height = 240;
         params.time_base = Rational::new(1, 25);

@@ -1076,7 +1076,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             | CodecId::SubSsa
             | CodecId::SubText
             | CodecId::Vp9 => write_vp09_entry(track),
-            CodecId::Flac => write_fLaC_entry(track),
+            CodecId::Flac => write_f_la_c_entry(track),
             _ => write_generic_audio_entry(track),
         }
     };
@@ -1701,7 +1701,7 @@ fn write_vp09_entry(track: &TrackState) -> Vec<u8> {
     mp4_box(b"vp09", &c)
 }
 
-fn write_fLaC_entry(track: &TrackState) -> Vec<u8> {
+fn write_f_la_c_entry(track: &TrackState) -> Vec<u8> {
     let mut c = Vec::with_capacity(36 + 64);
 
     // Reserved 6 bytes
@@ -1728,16 +1728,16 @@ fn write_fLaC_entry(track: &TrackState) -> Vec<u8> {
     //   flags (u8) = 0
     //   length (u32) = length of STREAMINFO data (34 bytes)
     //   data (variable) = FLAC STREAMINFO block (34 bytes)
-    let dfLa_data = &track.extradata;
-    let dfLa_len = dfLa_data.len(); // expected 34 for STREAMINFO
-    let dfLa_box_size = 10 + dfLa_len; // 4 (size) + 1 (version) + 1 (flags) + 4 (length) + data
+    let df_la_data = &track.extradata;
+    let df_la_len = df_la_data.len(); // expected 34 for STREAMINFO
+    let df_la_box_size = 10 + df_la_len; // 4 (size) + 1 (version) + 1 (flags) + 4 (length) + data
 
     // Write dfLa box header
-    c.extend_from_slice(&dfLa_box_size.to_be_bytes()); // size
-    c.extend_from_slice(&0u8); // version
-    c.extend_from_slice(&0u8); // flags
-    c.extend_from_slice(&dfLa_len.to_be_bytes()); // length
-    c.extend_from_slice(dfLa_data); // data (STREAMINFO)
+    c.extend_from_slice(&df_la_box_size.to_be_bytes()); // size
+    c.extend_from_slice(&[0u8]); // version
+    c.extend_from_slice(&[0u8]); // flags
+    c.extend_from_slice(&df_la_len.to_be_bytes()); // length
+    c.extend_from_slice(df_la_data); // data (STREAMINFO)
 
     // Write the fLaC box
     mp4_box(b"fLaC", &c)
