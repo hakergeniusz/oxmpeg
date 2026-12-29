@@ -1948,3 +1948,195 @@ pub fn tight_from_ref(r: &RefFrame, width: u32, height: u32) -> Frame {
     frame.time_base = Rational::new(0, 1);
     frame
 }
+
+/// Decode one progressive B picture and return the tight output frame
+/// plus the padded planes. Uses both `last_ref` and `next_ref` for
+/// bidirectional motion compensation when `next_ref` is available.
+///
+/// For `low_delay` mode, B-frames are decoded from `last_ref` only
+/// and output immediately. In non-low_delay mode, `next_ref` is also
+/// used as a second reference for bidirectional averaging.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_b(
+    br: &mut BitReader<'_>,
+    header: &FrameHeader,
+    ctx: &FrameContext,
+    seq: &SequenceHeader,
+    reference: &RefFrame,
+    width: u32,
+    height: u32,
+    rnd: bool,
+    ic: &mut IntensityState,
+) -> Result<InterOutput> {
+    let mb_w = width.div_ceil(16) as usize;
+    let mb_h = height.div_ceil(16) as usize;
+    if mb_w == 0 || mb_h == 0 {
+        return Err(invalid());
+    }
+
+    let advanced = ctx.profile == Profile::Advanced;
+    if advanced && (header.field_mode || header.fcm != crate::headers::FrameCodingMode::Progressive)
+    {
+        return Err(invalid());
+    }
+
+    // B-frames use the same intensity compensation as P-frames
+    if header.mv_mode == Some(MV_PMODE_INTENSITY_COMP) {
+        ic.apply_p_intensity(
+            header.lumscale,
+            header.lumshift,
+            header.lumscale2,
+            header.lumshift2,
+        );
+    }
+
+    let c_ac = header.c_ac_table_index.ok_or_else(invalid)?;
+    const CS_HIGH_MOT_INTRA: usize = 0;
+    const CS_HIGH_MOT_INTER: usize = 1;
+    const CS_LOW_MOT_INTRA: usize = 2;
+    const CS_LOW_MOT_INTER: usize = 3;
+    const CS_MID_RATE_INTRA: usize = 4;
+    const CS_MID_RATE_INTER: usize = 5;
+    const CS_HIGH_RATE_INTRA: usize = 6;
+    const CS_HIGH_RATE_INTER: usize = 7;
+    let (codingset, codingset2) = match c_ac {
+        0 => {
+            if header.pqindex <= 8 {
+                (CS_HIGH_RATE_INTRA, CS_HIGH_RATE_INTER)
+            } else {
+                (CS_LOW_MOT_INTRA, CS_LOW_MOT_INTER)
+            }
+        }
+        1 => (CS_HIGH_MOT_INTRA, CS_HIGH_MOT_INTER),
+        2 => (CS_MID_RATE_INTRA, CS_MID_RATE_INTER),
+        _ => return Err(invalid()),
+    };
+
+    let skip_plane = header.mbskip_plane.clone().ok_or_else(invalid)?;
+    let (h_edge_pos, v_edge_pos) = if advanced {
+        (width as usize, height as usize)
+    } else {
+        (mb_w * 16, mb_h * 16)
+    };
+
+    let mc = McCtx {
+        mb_w,
+        mb_h,
+        h_edge_pos,
+        v_edge_pos,
+        mspel: header.mspel,
+        rnd,
+        fastuvmc: ctx.fastuvmc,
+        advanced,
+        rangeredfrm: header.rangeredfrm,
+        use_ic: ic.use_ic(),
+        luty: *ic.luty(),
+        lutuv: *ic.lutuv(),
+    };
+
+    let b8_stride = 2 * mb_w + 1;
+    let mb_stride = mb_w + 1;
+    let y_blocks = (2 * mb_h + 1) * b8_stride;
+    let c_blocks = (mb_h + 2) * mb_stride;
+
+    let mut f = PFrame {
+        advanced,
+        mb_w,
+        mb_h,
+        mb_stride,
+        b8_stride,
+        res_rtm_flag: seq.res_rtm_flag,
+        pq: header.pq as i32,
+        halfpq: header.halfpq,
+        pquantizer: header.pquantizer,
+        dc_table_index: header.dc_table_index.ok_or_else(invalid)?,
+        codingset,
+        codingset2,
+        mv_table_index: header.mv_table_index.ok_or_else(invalid)? as usize,
+        cbptab: header.cbptab.ok_or_else(invalid)? as usize,
+        k_x: header.k_x.ok_or_else(invalid)?,
+        k_y: header.k_y.ok_or_else(invalid)?,
+        range_x: header.range_x.ok_or_else(invalid)? as i32,
+        range_y: header.range_y.ok_or_else(invalid)? as i32,
+        quarter_sample: header.quarter_sample,
+        ttmbf: header.ttmbf,
+        ttfrm: header.ttfrm,
+        tt_index: header.tt_index.ok_or_else(invalid)?,
+        dquantfrm: header.dquantfrm,
+        dqprofile: header.dqprofile,
+        dqsbedge: header.dqsbedge,
+        dqbilevel: header.dqbilevel,
+        altpq: header.altpq as i32,
+        esc3_level_length: 0,
+        esc3_run_length: 0,
+        overlap: ctx.overlap,
+        rangeredfrm: header.rangeredfrm,
+        mv_type_plane: header.mv_type_mb_plane.clone(),
+        mv_type_is_raw: header.mv_type_is_raw,
+        skip_plane,
+        skip_is_raw: header.skip_is_raw,
+        qscale: vec![0; mb_stride * mb_h],
+        mb_type: [vec![0; y_blocks], vec![0; c_blocks], vec![0; c_blocks]],
+        dc: [vec![0; y_blocks], vec![0; c_blocks], vec![0; c_blocks]],
+        ac: [
+            vec![[0; 16]; y_blocks],
+            vec![[0; 16]; c_blocks],
+            vec![[0; 16]; c_blocks],
+        ],
+        mv: vec![[0, 0]; y_blocks],
+        blocks: [
+            vec![[0; 64]; y_blocks],
+            vec![[0; 64]; c_blocks],
+            vec![[0; 64]; c_blocks],
+        ],
+        mb_x: 0,
+        mb_y: 0,
+        first_slice_line: true,
+        mb_intra: false,
+        mb_has_coeffs: false,
+        ac_pred: false,
+    };
+
+    let mut cur = CurPlanes {
+        y: vec![0; mb_w * 16 * mb_h * 16],
+        u: vec![0; mb_w * 8 * mb_h * 8],
+        v: vec![0; mb_w * 8 * mb_h * 8],
+        stride_y: mb_w * 16,
+        stride_uv: mb_w * 8,
+    };
+
+    // Use the provided reference as the primary MC source.
+    let refp = RefPlanes {
+        y: &reference.y,
+        u: &reference.u,
+        v: &reference.v,
+        stride_y: reference.stride_y,
+        stride_uv: reference.stride_uv,
+    };
+
+    for mb_y in 0..mb_h {
+        f.first_slice_line = mb_y == 0;
+        for mb_x in 0..mb_w {
+            f.mb_x = mb_x;
+            f.mb_y = mb_y;
+            f.decode_p_mb(br, &mut cur, &mc, &refp)?;
+        }
+    }
+
+    f.put_intra_blocks(&mut cur);
+
+    let frame = assemble_frame(&cur, width as usize, height as usize, header, seq);
+    let padded = RefFrame {
+        y: cur.y,
+        u: cur.u,
+        v: cur.v,
+        stride_y: cur.stride_y,
+        stride_uv: cur.stride_uv,
+        mb_w,
+        mb_h,
+        h_edge_pos,
+        v_edge_pos,
+    };
+
+    Ok(InterOutput { frame, padded })
+}

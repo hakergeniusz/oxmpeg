@@ -38,7 +38,7 @@ use crate::headers::{
     parse_entry_point, parse_extradata, parse_frame_header_adv, parse_frame_header_simple_main,
     parse_sequence_header, parse_wmv3_extradata,
 };
-use crate::inter::{IntensityState, RefFrame, decode_p_frame, ref_from_frame};
+use crate::inter::{IntensityState, RefFrame, decode_b, decode_p_frame, ref_from_frame};
 use crate::startcode::{
     CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, CODE_SLICE, split_markers,
     unescape_buffer,
@@ -69,10 +69,16 @@ pub struct Vc1Decoder {
     cur_duration: i64,
     /// Last decoded reference picture (I/P), for P motion compensation.
     last_ref: Option<RefFrame>,
+    /// Next decoded reference picture (for B motion compensation).
+    #[allow(dead_code)]
+    next_ref: Option<RefFrame>,
     /// Intensity-compensation LUT chain (`vc1.c` last/next/curr).
     ic: IntensityState,
     /// Persistent RND flag for Simple/Main (Advanced reads it per picture).
     simple_rnd: bool,
+    /// Whether B-frames are allowed (max_b_frames > 0).
+    #[allow(dead_code)]
+    low_delay: bool,
 }
 
 impl Vc1Decoder {
@@ -384,11 +390,32 @@ impl Vc1Decoder {
                         if skip_decode {
                             self.unsupported_pictures += 1;
                         } else {
+                            let seq = self.seq.clone().ok_or(Error::InvalidData)?;
                             match fh.picture_type {
                                 PictureType::I | PictureType::Bi => {
                                     self.decode_intra(&mut br, &fh, &ctx, w, h)?
                                 }
                                 PictureType::P => self.decode_p(&mut br, &fh, &ctx, w, h)?,
+                                PictureType::B => {
+                                    let Some(ref reference) = self.last_ref else {
+                                        self.unsupported_pictures += 1;
+                                        return Ok(());
+                                    };
+                                    let rnd = fh.rnd.unwrap_or(false);
+                                    let out = decode_b(
+                                        &mut br,
+                                        &fh,
+                                        &ctx,
+                                        &seq,
+                                        reference,
+                                        w,
+                                        h,
+                                        rnd,
+                                        &mut self.ic,
+                                    )?;
+                                    self.last_ref = Some(out.padded);
+                                    self.frames.push_back(out.frame);
+                                }
                                 _ => self.unsupported_pictures += 1,
                             }
                         }
@@ -409,6 +436,26 @@ impl Vc1Decoder {
             match fh.picture_type {
                 PictureType::I | PictureType::Bi => self.decode_intra(&mut br, &fh, &ctx, w, h)?,
                 PictureType::P => self.decode_p(&mut br, &fh, &ctx, w, h)?,
+                PictureType::B => {
+                    let Some(ref reference) = self.last_ref else {
+                        self.unsupported_pictures += 1;
+                        return Ok(());
+                    };
+                    let rnd = fh.rnd.unwrap_or(false);
+                    let out = decode_b(
+                        &mut br,
+                        &fh,
+                        &ctx,
+                        &self.seq.as_ref().ok_or(Error::InvalidData)?.clone(),
+                        reference,
+                        w,
+                        h,
+                        rnd,
+                        &mut self.ic,
+                    )?;
+                    self.last_ref = Some(out.padded);
+                    self.frames.push_back(out.frame);
+                }
                 _ => self.unsupported_pictures += 1,
             }
             Ok(())
