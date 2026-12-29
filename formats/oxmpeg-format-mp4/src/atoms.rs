@@ -1734,8 +1734,8 @@ fn write_fLaC_entry(track: &TrackState) -> Vec<u8> {
 
     // Write dfLa box header
     c.extend_from_slice(&dfLa_box_size.to_be_bytes()); // size
-    c.extend_from_slice(&0u8); // version
-    c.extend_from_slice(&0u8); // flags
+    c.extend_from_slice(&[0u8]); // version
+    c.extend_from_slice(&[0u8]); // flags
     c.extend_from_slice(&dfLa_len.to_be_bytes()); // length
     c.extend_from_slice(dfLa_data); // data (STREAMINFO)
 
