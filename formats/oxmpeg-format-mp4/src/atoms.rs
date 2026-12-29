@@ -1074,7 +1074,6 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             | CodecId::SubSrt
             | CodecId::SubWebvtt
             | CodecId::SubSsa
-            | CodecId::SubText
             | CodecId::Vp9 => write_vp09_entry(track),
             CodecId::Flac => write_f_la_c_entry(track),
             _ => write_generic_audio_entry(track),
@@ -1388,57 +1387,6 @@ fn write_sdtp(track: &TrackState) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Sample description entries
 // ---------------------------------------------------------------------------
-
-/// tx3g sample entry for timed-text subtitles.
-///
-/// Mirrors FFmpeg's `mov_write_subtitle_tag()`: a reserved field and
-/// data-reference index, then the mov_text configuration. When the track
-/// carries a verbatim tx3g config (stream copy from an MP4) it is written
-/// unchanged; otherwise the config is synthesized from the track defaults
-/// the muxer derived from the stream extradata, in the layout of
-/// `encode_sample_description()` in movtextenc.c: display flags,
-/// justification (center-bottom), background color, an all-zero box
-/// record, the default style record, and the `ftab` font table box.
-fn write_tx3g_entry(track: &TrackState) -> Vec<u8> {
-    let mut c = Vec::with_capacity(8 + 30 + 10 + 8);
-    c.extend_from_slice(&[0u8; 6]); // reserved
-    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-
-    if let Some(config) = &track.tx3g_config {
-        c.extend_from_slice(config);
-        return mp4_box(b"tx3g", &c);
-    }
-
-    c.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
-    c.extend_from_slice(&[0x01, 0xFF]); // horizontal center, vertical bottom
-    c.extend_from_slice(&track.tx3g_bg_color.to_be_bytes());
-    c.extend_from_slice(&[0u8; 8]); // BoxRecord: top, left, bottom, right
-    // Default StyleRecord
-    c.extend_from_slice(&0u16.to_be_bytes()); // startChar
-    c.extend_from_slice(&0u16.to_be_bytes()); // endChar
-    c.extend_from_slice(&track.tx3g_default_font_id.to_be_bytes());
-    c.push(track.tx3g_default_flags);
-    c.push(track.tx3g_default_fontsize);
-    c.extend_from_slice(&track.tx3g_default_color.to_be_bytes());
-
-    // FontTableBox
-    let fonts: &[String] = if track.tx3g_fonts.is_empty() {
-        &["Arial".to_string()]
-    } else {
-        &track.tx3g_fonts
-    };
-    let ftab_size = 10 + fonts.iter().map(|f| 3 + f.len()).sum::<usize>();
-    c.extend_from_slice(&(ftab_size as u32).to_be_bytes());
-    c.extend_from_slice(b"ftab");
-    c.extend_from_slice(&(fonts.len() as u16).to_be_bytes());
-    for (i, font) in fonts.iter().enumerate() {
-        c.extend_from_slice(&((i + 1) as u16).to_be_bytes()); // font-ID
-        c.push(font.len().min(255) as u8); // font-name-length
-        c.extend_from_slice(&font.as_bytes()[..font.len().min(255)]);
-    }
-
-    mp4_box(b"tx3g", &c)
-}
 
 /// `colr` box with an `nclx` colour parameter type, mirroring
 /// `mov_write_colr_tag()` in FFmpeg's movenc.c.
