@@ -8,6 +8,8 @@ and prints either a human summary or GitHub Actions outputs:
     code=true|false            any non-documentation change
     suites=true|false          FATE/JVT H.264 suites are relevant
     shard_count=<n>            number of crate-check shards to run
+    affected=<crates>          space-separated affected crate names (all members on --all)
+    affected_count=<n>         number of affected crates
     matrix={"include": [...]}  shard matrix (name + space separated crates)
 
 The plan is conservative: anything that is not clearly documentation counts
@@ -207,6 +209,9 @@ def main() -> None:
         suites = suites_relevant(files)
         affected = affected_packages(files) if code else set()
 
+    affected_list = sorted(affected)
+    affected_str = " ".join(affected_list)
+
     include = []
     for index, group in enumerate(shard_groups(args.groups), start=1):
         selected = [crate["name"] for crate in group if crate["name"] in affected]
@@ -218,11 +223,14 @@ def main() -> None:
         print(f"code={'true' if code else 'false'}")
         print(f"suites={'true' if suites else 'false'}")
         print(f"shard_count={len(include)}")
+        print(f"affected={affected_str}")
+        print(f"affected_count={len(affected_list)}")
         print(f"matrix={matrix}")
     else:
         print(f"code: {code}")
         print(f"suites: {suites}")
         print(f"shards: {len(include)} of {args.groups} groups")
+        print(f"affected crates ({len(affected_list)}): {affected_str}")
         for entry in include:
             print(f"  {entry['name']}: {entry['crates']}")
         print(f"matrix: {matrix}")
